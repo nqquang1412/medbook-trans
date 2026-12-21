@@ -937,3 +937,148 @@ def test_compute_vi_parity_digest_is_order_independent_and_detects_diffs() -> No
     }
     assert compute_vi_parity_digest(a) == compute_vi_parity_digest(b)
     assert compute_vi_parity_digest(a) != compute_vi_parity_digest(c)
+
+
+def test_pages_meta_preserves_all_legacy_page_fields_and_surfaces_protected_refs(tmp_path: Path) -> None:
+    # 1. Synthetic unit testing all 6 previously-dropped page-level fields plus dict/str dedup
+    bdir = tmp_path / "src" / "oxford_5th"
+    write_json_utf8(
+        bdir / "raw" / "book_toc.json",
+        {
+            "book_id": "oxford_5th",
+            "title_en": "Oxford 5th",
+            "units": [{"kind": "chapter", "number": 2, "slug": "ch02", "title_en": "Ch2", "start_p1": 1, "end_p1": 2}],
+        },
+    )
+    write_json_utf8(
+        bdir / "output" / "ch02" / "layout_manifest.json",
+        {
+            "book_id": "oxford_5th",
+            "slug": "ch02",
+            "title_en": "Ch2",
+            "page_count": 2,
+            "reference_entries_en": ["Existing Ref 1."],
+            "pages": [
+                {
+                    "page_no": 1,
+                    "protected_refs_en": [
+                        "Existing Ref 1.",
+                        "<strong>Further reading</strong>",
+                        {"id": "pr_2", "text_en": "Smith J. 2022.", "note": "keep"},
+                    ],
+                    "running_header": "Preoperative considerations",
+                    "ended_in_refs": True,
+                    "is_references": True,
+                    "master_p1": 42,
+                    "partial_ref_y": 512.5,
+                    "custom_unknown_flag": "preserved",
+                    "elements": [{"kind": "p", "uid": "u1", "bbox": [10, 10, 100, 30]}],
+                },
+                {
+                    "page_no": 2,
+                    "protected_refs_en": ["<strong>Further reading</strong>"],
+                    "elements": [],
+                },
+            ],
+        },
+    )
+    write_json_utf8(
+        bdir / "output" / "ch02" / "batches" / "batch_01_vi.json",
+        {
+            "slug": "ch02",
+            "batch_no": 1,
+            "pages": [1, 2],
+            "units": [{"uid": "u1", "page": 1, "kind": "p", "en": "Hello", "vi": "Xin chào"}],
+        },
+    )
+
+    out_dir = tmp_path / "out_syn"
+    migrate_legacy_book(bdir, out_dir, profile=_make_profile("oxford_5th", language_variant="uk"))
+    lm = json.loads((out_dir / "ch02" / "layout_manifest.json").read_text(encoding="utf-8"))
+    validate_book_ir(lm)
+
+    pm1 = lm["raw_extra"]["pages_meta"]["1"]
+    assert "elements" not in pm1
+    assert pm1["running_header"] == "Preoperative considerations"
+    assert pm1["ended_in_refs"] is True
+    assert pm1["is_references"] is True
+    assert pm1["master_p1"] == 42
+    assert pm1["partial_ref_y"] == 512.5
+    assert pm1["custom_unknown_flag"] == "preserved"
+    assert len(pm1["protected_refs_en"]) == 3
+
+    ref_texts = [r if isinstance(r, str) else r["text_en"] for r in lm["references_en"]]
+    assert ref_texts == ["Existing Ref 1.", "<strong>Further reading</strong>", "Smith J. 2022."]
+    assert lm["references_en"][2]["id"] == "pr_2"
+    assert lm["references_en"][2]["raw_extra"]["note"] == "keep"
+
+    # 2. Verify real samples across all 5 affected legacy books retain those fields
+    if not BOOKS_ROOT.is_dir():
+        return
+    checks = [
+        ("oxford_5th", "ch02", ("protected_refs_en", "running_header", "ended_in_refs")),
+        ("barash_9th", "ch02", ("is_references",)),
+        ("jaffe_6th", "ch01_2", ("master_p1",)),
+        ("mgh_10th", "ch02", ("partial_ref_y",)),
+        ("morgan_7th", "ch02", ("partial_ref_y",)),
+    ]
+    for bid, slug, req_keys in checks:
+        real_bdir = BOOKS_ROOT / bid
+        if not (real_bdir / "output" / slug).is_dir():
+            continue
+        real_out = tmp_path / "real_meta" / bid
+        migrate_legacy_book(
+            real_bdir,
+            real_out,
+            unit_slugs=[slug],
+            profile=_make_profile(bid, language_variant="uk" if bid == "oxford_5th" else "us"),
+        )
+        real_lm = json.loads((real_out / slug / "layout_manifest.json").read_text(encoding="utf-8"))
+        validate_book_ir(real_lm)
+        pmeta_vals = list(real_lm["raw_extra"]["pages_meta"].values())
+        for rk in req_keys:
+            assert any(rk in pm for pm in pmeta_vals), f"Missing {rk} in {bid}/{slug} pages_meta"
+        if bid == "oxford_5th":
+            assert real_lm["references_en"], "Expected protected_refs_en surfaced into references_en for oxford_5th/ch02"
+
+
+def test_missing_barash_frozen_asset_raises_file_not_found(tmp_path: Path) -> None:
+    books = _build_synthetic_books(tmp_path / "src")
+    br = books["barash_9th"]
+
+    # Remove one declared frozen PNG from app05 source assets
+    missing_png = br / "output" / "app05" / "assets" / BARASH_FROZEN_ASSETS["app05"][0]
+    missing_png.unlink()
+
+    with pytest.raises(FileNotFoundError, match=BARASH_FROZEN_ASSETS["app05"][0]):
+        migrate_legacy_book(
+            br,
+            tmp_path / "out_barash_missing_app05",
+            unit_slugs=["app05"],
+            profile=_make_profile("barash_9th"),
+        )
+
+    # Restore app05 and verify app03 missing frozen PNG also raises loudly
+    write_json_utf8(
+        br / "output" / "app03" / "layout_manifest.json",
+        {"book_id": "barash_9th", "slug": "app03", "title_en": "App 03", "pages": []},
+    )
+    write_json_utf8(
+        br / "output" / "app03" / "batches" / "batch_01_vi.json",
+        {
+            "book_id": "barash_9th",
+            "slug": "app03",
+            "batch_index": 1,
+            "page_range": [1, 1],
+            "units": [{"uid": "a3_01", "kind": "p", "page": 1, "en": "A", "vi": "B"}],
+        },
+    )
+    (br / "output" / "app03" / "assets" / BARASH_FROZEN_ASSETS["app03"][1]).unlink()
+
+    with pytest.raises(FileNotFoundError, match=BARASH_FROZEN_ASSETS["app03"][1]):
+        migrate_legacy_book(
+            br,
+            tmp_path / "out_barash_missing_app03",
+            unit_slugs=["app03"],
+            profile=_make_profile("barash_9th"),
+        )

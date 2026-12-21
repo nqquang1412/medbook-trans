@@ -1166,23 +1166,9 @@ def _convert_layout_manifest(
                 }
             )
 
-        pmeta: dict[str, Any] = {}
-        for mk in (
-            "book_page",
-            "printed_page",
-            "global_pdf_page",
-            "rotation",
-            "accent_color",
-            "page_type",
-            "is_reference_page",
-            "is_suggested_readings_page",
-            "width",
-            "height",
-            "x_mid",
-            "is_blank",
-        ):
-            if mk in pg and pg[mk] is not None:
-                pmeta[mk] = pg[mk]
+        pmeta: dict[str, Any] = {
+            k: v for k, v in pg.items() if k not in ("elements", "regions", "blocks")
+        }
         if pmeta:
             pages_meta[str(p1)] = pmeta
 
@@ -1233,6 +1219,48 @@ def _convert_layout_manifest(
         ):
             extra[k] = v
 
+    references_en = _convert_references_en(lm_dict)
+    seen_ref_texts: set[str] = {
+        r if isinstance(r, str) else str(r["text_en"])
+        for r in references_en
+    }
+    for p1_str, pmeta in pages_meta.items():
+        prot_refs = pmeta.get("protected_refs_en")
+        if not isinstance(prot_refs, list):
+            continue
+        p1_int = _coerce_pos_int(p1_str, 1)
+        for entry in prot_refs:
+            if isinstance(entry, str) and entry.strip():
+                if entry not in seen_ref_texts:
+                    references_en.append(
+                        {
+                            "text_en": entry,
+                            "page_1based": p1_int,
+                            "raw_extra": {"source": "protected_refs_en"},
+                        }
+                    )
+                    seen_ref_texts.add(entry)
+            elif isinstance(entry, dict):
+                txt = entry.get("text_en") or entry.get("text")
+                if isinstance(txt, str) and txt.strip() and txt not in seen_ref_texts:
+                    rec_extra = {
+                        k: v
+                        for k, v in entry.items()
+                        if k not in ("id", "num", "text_en", "text", "page_1based")
+                    }
+                    rec_extra["source"] = "protected_refs_en"
+                    rec: dict[str, Any] = {
+                        "text_en": txt,
+                        "page_1based": p1_int,
+                        "raw_extra": rec_extra,
+                    }
+                    if entry.get("id") is not None:
+                        rec["id"] = str(entry["id"])
+                    if isinstance(entry.get("num"), (int, str)) and not isinstance(entry.get("num"), bool):
+                        rec["num"] = entry["num"]
+                    references_en.append(rec)
+                    seen_ref_texts.add(txt)
+
     layout_ir: dict[str, Any] = {
         "schema_version": "1.0",
         "book_id": book_id,
@@ -1243,7 +1271,7 @@ def _convert_layout_manifest(
         "reading_order": reading_order,
         "callout_containers": callout_containers,
         "page_slots": page_slots,
-        "references_en": _convert_references_en(lm_dict),
+        "references_en": references_en,
         "xrefs": [],
         "raw_extra": extra,
     }
@@ -1447,8 +1475,14 @@ def _copy_assets_and_verify_frozen(
         for fname in BARASH_FROZEN_ASSETS[slug]:
             src_png = src_assets / fname
             dst_png = dst_assets / fname
-            if not src_png.is_file() or not dst_png.is_file():
-                continue
+            if not src_png.is_file():
+                raise FileNotFoundError(
+                    f"Missing declared frozen asset in source: {book_id}/{slug}/{fname} ({src_png})"
+                )
+            if not dst_png.is_file():
+                raise FileNotFoundError(
+                    f"Missing declared frozen asset in destination: {book_id}/{slug}/{fname} ({dst_png})"
+                )
             src_sha = _sha256_file(src_png)
             dst_sha = _sha256_file(dst_png)
             if src_sha != dst_sha:
