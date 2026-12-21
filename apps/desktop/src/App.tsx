@@ -1,12 +1,13 @@
 import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
 import { DashboardScreen } from "./screens/DashboardScreen";
+import { GlossaryScreen } from "./screens/GlossaryScreen";
 import { PdfWizardScreen } from "./screens/PdfWizardScreen";
 import { Tier1EditorScreen } from "./screens/Tier1EditorScreen";
 import { WorkbenchScreen } from "./screens/WorkbenchScreen";
 import type { TauriApi } from "./types/contracts";
 
-export type StudioRoute = "dashboard" | "wizard" | "tier1" | "workbench";
+export type StudioRoute = "dashboard" | "wizard" | "glossary" | "tier1" | "workbench";
 
 export interface SelectedUnit {
   bookId: string;
@@ -27,6 +28,11 @@ const ROUTE_ITEMS: { id: StudioRoute; label: string; description: string }[] = [
     id: "wizard",
     label: "Wizard PDF",
     description: "Khảo sát PDF vector/ảnh ghép, gán vai trò trực quan và tạo book_profile.json.",
+  },
+  {
+    id: "glossary",
+    label: "Glossary",
+    description: "Quản trị từ điển 3 tầng (Global / US-UK / Book), duyệt xung đột, thử QA Lớp 1 và xuất bản có sao lưu .bak.",
   },
   {
     id: "tier1",
@@ -120,6 +126,8 @@ export function App({ api }: AppProps) {
             onOpenWorkbench={handleOpenWorkbench}
             onBack={handleBackToDashboard}
           />
+        ) : route === "glossary" ? (
+          <GlossaryScreen api={studioApi} onBack={handleBackToDashboard} />
         ) : route === "tier1" ? (
           selectedUnit ? (
             <Tier1EditorScreen
