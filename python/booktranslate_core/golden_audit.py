@@ -648,8 +648,7 @@ def _audit_deliverables(
             for slug in slugs:
                 old_u = _find_unit_file(old_dir, slug, variant)
                 new_u = _find_unit_file(new_dir, slug, variant)
-                if old_u is not None or new_u is not None:
-                    pairs.append((slug, old_u, new_u))
+                pairs.append((slug, old_u, new_u))
 
         if not pairs:
             deliverables[variant] = _empty_deliverable_result(
@@ -683,6 +682,15 @@ def _audit_deliverables(
                 first_new = str(new_p) if new_p is not None else None
             lbl = f"{variant}[{slug_label}]" if len(pairs) > 1 else variant
 
+            if old_p is None and new_p is None:
+                errors_all.append(f"{lbl}: missing deliverable '{variant}' in both old_dir and new_dir")
+                pass_all = False
+                if is_pdf:
+                    pages_ok_all = False
+                    roundtrip_all = False
+                else:
+                    xml_ok_all = False
+                continue
             if old_p is None:
                 errors_all.append(f"{lbl}: missing baseline file in old_dir")
                 pass_all = False

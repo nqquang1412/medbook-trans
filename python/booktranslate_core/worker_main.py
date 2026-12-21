@@ -597,10 +597,12 @@ def _resolve_optional_profile(
     if raw_path is not None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             raise RpcError(ERR_INVALID_PARAMS, "Parameter 'profile_path' must be a non-empty string")
+        from booktranslate_core.golden_audit import _validate_safe_path_str
         from booktranslate_core.models import load_profile
 
         try:
-            return load_profile(Path(raw_path.strip()))
+            safe_path = _validate_safe_path_str(raw_path.strip(), "profile_path")
+            return load_profile(Path(safe_path))
         except Exception as exc:
             raise RpcError(ERR_INVALID_PARAMS, f"Failed to load profile_path: {exc}") from exc
 
@@ -797,10 +799,17 @@ def _handle_merge_book(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
 
 
 def _handle_migrate_legacy_book(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
+    from booktranslate_core.golden_audit import _validate_book_id, _validate_safe_path_str
+
+    raw_book_id = params.get("book_id")
+    if raw_book_id is not None:
+        try:
+            _validate_book_id(raw_book_id)
+        except ValueError as exc:
+            raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
     book_dir = _resolve_book_dir(params, required=True)
     assert book_dir is not None
-
-    from booktranslate_core.golden_audit import _validate_safe_path_str
 
     try:
         book_dir = Path(_validate_safe_path_str(str(book_dir), "book_dir"))

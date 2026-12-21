@@ -1806,16 +1806,25 @@ def test_worker_handles_migrate_legacy_book_and_verify_golden_diff(tmp_path: Pat
         assert Path(aud["result"]["sample_previews"][0]["old_png"]).is_file()
         assert len(aud_prog) >= 2
 
-        # 5. Path traversal / UNC rejection across new RPC params and output_dir
+        # 5. Path traversal / UNC / ADS / invalid book_id rejection across new RPC params and output_dir
         bad_unc = r"\\server\share\evil"
         bad_trav = str(tmp_path / "safe" / ".." / "escape")
+        bad_ads = str(staged_profile) + ":stream"
         for idx, (method, params) in enumerate(
             [
                 ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": bad_unc, "new_dir": str(out_migrated)}),
                 ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": str(book_dir / "output"), "new_dir": bad_trav}),
+                ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": str(book_dir / "output"), "new_dir": str(out_migrated), "profile_path": bad_unc}),
+                ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": str(book_dir / "output"), "new_dir": str(out_migrated), "profile_path": bad_trav}),
+                ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": str(book_dir / "output"), "new_dir": str(out_migrated), "profile_path": bad_ads}),
                 ("build_unit", {"mode": "core", "book_dir": str(book_dir), "output_dir": bad_unc, "profile_path": str(staged_profile), "slug": "ch01", "variants": ["pdf_1to1"]}),
                 ("merge_book", {"book_dir": str(book_dir), "output_dir": bad_trav, "profile_path": str(staged_profile), "variants": ["pdf_1to1"]}),
                 ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": bad_unc}),
+                ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": str(out_migrated), "profile_path": bad_unc}),
+                ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": str(out_migrated), "profile_path": bad_trav}),
+                ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": str(out_migrated), "profile_path": bad_ads}),
+                ("migrate_legacy_book", {"workspace_root": str(tmp_path), "book_id": "C:/elsewhere"}),
+                ("migrate_legacy_book", {"workspace_root": str(tmp_path), "book_id": "other/book"}),
             ]
         ):
             err_resp, _ = _rpc_roundtrip(proc, f"r_bad_{idx}", method, params)

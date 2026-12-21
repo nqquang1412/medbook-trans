@@ -414,3 +414,33 @@ def test_compute_ssim_72dpi_identical_and_different_pages(tmp_path: Path):
     assert 0.0 <= diff["ssim_score"] < 0.99
     assert diff["old_png"] is None
     assert diff["new_png"] is None
+
+
+def test_verify_golden_diff_unit_scope_fails_when_unit_missing_deliverable_in_both_dirs(tmp_path: Path):
+    old_dir, new_dir, profile = _build_matching_pair(tmp_path, slug="ch01")
+    vi_txt = "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân."
+
+    # ch02 has valid matching batches and assets, and valid epub3,
+    # but is missing pdf_1to1 in BOTH old_dir and new_dir.
+    for base, mode in ((old_dir, "legacy"), (new_dir, "ir")):
+        unit_dir = base / "ch02"
+        _write_unit_batches(unit_dir, book_id="golden_demo", slug="ch02", vi_text=vi_txt, schema_mode=mode)
+        asset = unit_dir / "assets" / "fig_02_vi.png"
+        _make_vi_png(asset, mode="RGB")
+        _make_vi_epub(unit_dir / "ch02_Reader.epub", vi_txt, asset_png=asset)
+
+    report = golden_audit.verify_golden_diff(
+        "golden_demo",
+        old_dir,
+        new_dir,
+        profile=profile,
+        unit_slugs=["ch01", "ch02"],
+    )
+    _get_validator("golden_audit.v1.schema.json").validate(report)
+    assert report["uid_parity"]["pass"] is True
+    assert report["qa_gate"]["pass"] is True
+    assert report["assets_parity"]["pass"] is True
+    assert report["deliverables"]["epub3"]["pass"] is True
+    assert report["deliverables"]["pdf_1to1"]["pass"] is False
+    assert any("ch02" in err and "both" in err for err in report["deliverables"]["pdf_1to1"]["errors"])
+    assert report["pass"] is False
