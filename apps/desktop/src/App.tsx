@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
 import { DashboardScreen } from "./screens/DashboardScreen";
 import { Tier1EditorScreen } from "./screens/Tier1EditorScreen";
+import { WorkbenchScreen } from "./screens/WorkbenchScreen";
 import type { TauriApi } from "./types/contracts";
 
 export type StudioRoute = "dashboard" | "tier1" | "workbench";
@@ -120,29 +121,31 @@ export function App({ api }: AppProps) {
               </div>
             </section>
           )
+        ) : selectedUnit ? (
+          <WorkbenchScreen
+            api={studioApi}
+            bookId={selectedUnit.bookId}
+            slug={selectedUnit.slug}
+            onBack={handleBackToDashboard}
+            onOpenTier1={handleOpenTier1}
+          />
         ) : (
           <section className="studio-placeholder-card">
             <div className="studio-placeholder-header">
               <h2>{activeRouteMeta.label}</h2>
-              {selectedUnit && (
-                <span className="studio-chip">
-                  {selectedUnit.bookId} / {selectedUnit.slug}
-                </span>
-              )}
             </div>
-            <p className="studio-placeholder-desc">{activeRouteMeta.description}</p>
+            <p className="studio-placeholder-desc">
+              Chưa chọn chương để đối chiếu và kiểm định QA. Hãy chọn một chương từ Dashboard và
+              nhấn <strong>Soi &amp; Sửa</strong>.
+            </p>
             <div className="studio-placeholder-meta">
-              <span>Giao thức xem trước: <code>medbook-img://localhost/...</code></span>
-              <span>Cầu nối IPC: 12 lệnh Tauri v2 đã sẵn sàng</span>
-              {selectedUnit && (
-                <button
-                  type="button"
-                  className="studio-secondary-btn"
-                  onClick={() => setSelectedUnit(null)}
-                >
-                  Bỏ chọn chương
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleBackToDashboard}
+              >
+                Quay lại Dashboard
+              </button>
             </div>
           </section>
         )}
