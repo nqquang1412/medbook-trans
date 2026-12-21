@@ -1,0 +1,607 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/book_ir.v1.schema.json",
+  "title": "MedBook Studio Full Book IR v1",
+  "description": "Canonical 4-layer Book Intermediate Representation unifying BookManifestIR, UnitLayoutIR, BatchIR (with UnitIR), and UnitSidecarsIR across Rust, Python, and TypeScript.",
+  "oneOf": [
+    { "$ref": "#/$defs/BookManifestIR" },
+    { "$ref": "#/$defs/UnitLayoutIR" },
+    { "$ref": "#/$defs/BatchIR" },
+    { "$ref": "#/$defs/UnitSidecarsIR" }
+  ],
+  "$defs": {
+    "BBox4": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "PageRange1Based": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1 },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Inclusive 1-based [start_page, end_page] range."
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "ManifestPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title_en"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title_en": { "type": "string", "minLength": 1 },
+        "title_vi": { "type": ["string", "null"] },
+        "order": { "type": "integer", "minimum": 0 },
+        "unit_slugs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "ManifestUnit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slug", "kind", "title_en", "pdf_pages_1based"],
+      "properties": {
+        "slug": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "front_matter",
+            "abbreviations",
+            "chapter",
+            "appendix",
+            "glossary",
+            "index",
+            "custom"
+          ]
+        },
+        "title_en": { "type": "string", "minLength": 1 },
+        "title_vi": { "type": ["string", "null"] },
+        "pdf_pages_1based": { "$ref": "#/$defs/PageRange1Based" },
+        "part_id": { "type": ["string", "null"] },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "BookManifestIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "book_id",
+        "title_en",
+        "title_vi",
+        "language_variant",
+        "parts",
+        "units"
+      ],
+      "description": "Layer 1: Book-level metadata, part hierarchy, and unit catalog (replaces book_toc.json dialects).",
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "book_id": { "type": "string", "minLength": 1 },
+        "title_en": { "type": "string", "minLength": 1 },
+        "title_vi": { "type": "string" },
+        "language_variant": {
+          "type": "string",
+          "enum": ["us", "uk"]
+        },
+        "parts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ManifestPart" }
+        },
+        "units": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ManifestUnit" }
+        },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "CalloutContainer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "unit_uids"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "key_points",
+            "clinical_pearls",
+            "block_at_a_glance",
+            "chapter_toc",
+            "clinical_box",
+            "warning_box",
+            "summary_box",
+            "custom"
+          ]
+        },
+        "title_en": { "type": ["string", "null"] },
+        "title_vi": { "type": ["string", "null"] },
+        "unit_uids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "parent_id": { "type": ["string", "null"] },
+        "page_1based": { "type": "integer", "minimum": 1 },
+        "bbox_pt": { "$ref": "#/$defs/BBox4" },
+        "style": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "object" },
+            { "type": "null" }
+          ]
+        },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "PageSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uid", "page_1based", "bbox_pt", "column_idx"],
+      "properties": {
+        "uid": { "type": "string", "minLength": 1 },
+        "page_1based": { "type": "integer", "minimum": 1 },
+        "bbox_pt": { "$ref": "#/$defs/BBox4" },
+        "column_idx": { "type": "integer", "minimum": 0 },
+        "recto_verso": {
+          "type": "string",
+          "enum": ["recto", "verso"]
+        },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "ReferenceEntry": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text_en"],
+          "properties": {
+            "id": { "type": "string" },
+            "num": { "type": ["integer", "string"] },
+            "text_en": { "type": "string" },
+            "page_1based": { "type": "integer", "minimum": 1 },
+            "bbox_pt": { "$ref": "#/$defs/BBox4" },
+            "raw_extra": { "type": "object" }
+          }
+        }
+      ]
+    },
+    "XrefEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_uid", "target_type", "target_id"],
+      "properties": {
+        "source_uid": { "type": "string", "minLength": 1 },
+        "target_type": {
+          "type": "string",
+          "enum": ["unit", "figure", "table", "equation", "reference", "section", "external"]
+        },
+        "target_id": { "type": "string", "minLength": 1 },
+        "target_slug": { "type": ["string", "null"] },
+        "label_en": { "type": ["string", "null"] },
+        "label_vi": { "type": ["string", "null"] },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "UnitLayoutIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "slug", "reading_order"],
+      "description": "Layer 2: Per-unit reading order, semantic callout containers, 1:1 page slots, preserved English references, and cross-references (replaces layout_manifest.json dialects).",
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "book_id": { "type": "string", "minLength": 1 },
+        "slug": { "type": "string", "minLength": 1 },
+        "title_en": { "type": ["string", "null"] },
+        "title_vi": { "type": ["string", "null"] },
+        "page_count": { "type": "integer", "minimum": 1 },
+        "reading_order": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "callout_containers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CalloutContainer" }
+        },
+        "page_slots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PageSlot" }
+        },
+        "references_en": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ReferenceEntry" }
+        },
+        "xrefs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/XrefEntry" }
+        },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "SplitSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_uids", "ratios"],
+      "description": "Cross-column / cross-page ||SPLIT|| continuation mapping.",
+      "properties": {
+        "target_uids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "ratios": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "TableCellSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["row", "col", "rowspan", "colspan"],
+      "properties": {
+        "row": { "type": "integer", "minimum": 0 },
+        "col": { "type": "integer", "minimum": 0 },
+        "rowspan": { "type": "integer", "minimum": 1 },
+        "colspan": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "TableData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rows_en"],
+      "properties": {
+        "rows_en": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "rows_vi": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "cell_spans": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TableCellSpan" }
+        },
+        "col_widths_pct": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 100 }
+        },
+        "header_rows": { "type": "integer", "minimum": 0 },
+        "rotated": { "type": "boolean" },
+        "is_continuation": { "type": "boolean" },
+        "is_raster_table": { "type": "boolean" },
+        "style": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "object" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "FigureRef": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fig_id"],
+          "properties": {
+            "fig_id": { "type": "string", "minLength": 1 },
+            "asset_relpath": { "type": ["string", "null"] },
+            "caption_uid": { "type": ["string", "null"] },
+            "page_1based": { "type": "integer", "minimum": 1 },
+            "bbox_pt": { "$ref": "#/$defs/BBox4" }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "UnitIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uid", "kind", "page_1based"],
+      "description": "Single translatable semantic unit inside a BatchIR.",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "chapter_banner",
+            "chapter_title",
+            "chapter_authors",
+            "section_h1",
+            "section_h2",
+            "section_h3",
+            "paragraph",
+            "list_item",
+            "outline_item",
+            "key_point",
+            "callout_box",
+            "table_title",
+            "table_rows",
+            "table_footnote",
+            "figure_caption",
+            "equation",
+            "flowchart_node",
+            "vector_label",
+            "reference_item",
+            "custom"
+          ]
+        },
+        "page_1based": { "type": "integer", "minimum": 1 },
+        "bbox_pt": {
+          "oneOf": [
+            { "$ref": "#/$defs/BBox4" },
+            { "type": "null" }
+          ]
+        },
+        "en": { "type": ["string", "null"] },
+        "vi": { "type": ["string", "null"] },
+        "split": {
+          "oneOf": [
+            { "$ref": "#/$defs/SplitSpec" },
+            { "type": "null" }
+          ]
+        },
+        "table": {
+          "oneOf": [
+            { "$ref": "#/$defs/TableData" },
+            { "type": "null" }
+          ]
+        },
+        "figure_ref": { "$ref": "#/$defs/FigureRef" },
+        "raw_extra": {
+          "type": "object",
+          "description": "Opaque preservation bag for legacy dialect fields enabling lossless round-trips."
+        }
+      }
+    },
+    "BatchIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "book_id",
+        "slug",
+        "batch_index",
+        "pages_1based",
+        "units"
+      ],
+      "description": "Layer 3: Single translation batch (batch_XX_en.json / batch_XX_vi.json).",
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "book_id": { "type": "string", "minLength": 1 },
+        "slug": { "type": "string", "minLength": 1 },
+        "batch_index": { "type": "integer", "minimum": 1 },
+        "pages_1based": { "$ref": "#/$defs/PageRange1Based" },
+        "units": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UnitIR" }
+        },
+        "raw_top_extra": {
+          "type": "object",
+          "description": "Opaque preservation bag for legacy top-level batch fields."
+        }
+      }
+    },
+    "EquationEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["html_vi"],
+      "properties": {
+        "html_vi": { "type": ["string", "null"] },
+        "en_text": { "type": ["string", "null"] },
+        "asset_relpath": { "type": ["string", "null"] },
+        "inline_in_table": { "type": "boolean" },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "EndnoteEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "num": { "type": ["integer", "string"] },
+        "text_en": { "type": ["string", "null"] },
+        "text_vi": { "type": ["string", "null"] },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "LabelDir": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["ltr", "rtl", "ttb", "btt", "horizontal", "vertical"]
+        },
+        {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        { "type": "null" }
+      ]
+    },
+    "LabelAlign": {
+      "type": "string",
+      "enum": ["left", "center", "right", "justify"]
+    },
+    "PdfVectorFill": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/HexColor" },
+        { "type": "string", "pattern": "^shape_flat:#[0-9a-fA-F]{6}$" },
+        {
+          "type": "string",
+          "enum": [
+            "shape_vgrad",
+            "shape_vgrad_dark",
+            "auto_vgrad",
+            "auto_vgrad_dark"
+          ]
+        }
+      ]
+    },
+    "RasterPngFill": {
+      "oneOf": [
+        { "$ref": "#/$defs/HexColor" },
+        {
+          "type": "string",
+          "enum": ["auto", "sample", "auto_vgrad", "none"]
+        }
+      ]
+    },
+    "Tier1FigureSpec": {
+      "description": "Self-contained mirror of tier1_spec.v1.schema.json for standalone Draft 2020-12 validation.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "fig_id", "source", "coord_mode", "target_dpi", "labels"],
+          "properties": {
+            "schema_version": { "const": "1.0" },
+            "fig_id": { "type": "string", "minLength": 1 },
+            "source": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "pdf_path", "page_1based", "crop_rect_pt"],
+              "properties": {
+                "type": { "const": "pdf_vector" },
+                "pdf_path": { "type": "string", "minLength": 1 },
+                "page_1based": { "type": "integer", "minimum": 1 },
+                "crop_rect_pt": { "$ref": "#/$defs/BBox4" }
+              }
+            },
+            "coord_mode": { "const": "pdf_pt" },
+            "target_dpi": { "type": "integer", "minimum": 72, "maximum": 1200 },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "bbox", "text_vi", "fill"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "bbox": { "$ref": "#/$defs/BBox4" },
+                  "redact_bbox": { "oneOf": [{ "$ref": "#/$defs/BBox4" }, { "type": "null" }] },
+                  "redact_bboxes": { "type": "array", "items": { "$ref": "#/$defs/BBox4" } },
+                  "text_vi": { "type": "string" },
+                  "html_vi": { "type": ["string", "null"] },
+                  "fill": { "$ref": "#/$defs/PdfVectorFill" },
+                  "size_vi": { "type": "number", "exclusiveMinimum": 0 },
+                  "pad": { "type": "number", "minimum": 0 },
+                  "angle": { "type": "number", "minimum": -360, "maximum": 360 },
+                  "dir": { "$ref": "#/$defs/LabelDir" },
+                  "align": { "$ref": "#/$defs/LabelAlign" },
+                  "bold": { "type": "boolean" },
+                  "italic": { "type": "boolean" },
+                  "color": { "$ref": "#/$defs/HexColor" },
+                  "family": { "type": "string", "minLength": 1 },
+                  "max_width": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+                }
+              }
+            },
+            "out_relpath": { "type": "string", "minLength": 1 },
+            "notes": { "type": "string" },
+            "raw_extra": { "type": "object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "fig_id", "source", "coord_mode", "target_dpi", "labels"],
+          "properties": {
+            "schema_version": { "const": "1.0" },
+            "fig_id": { "type": "string", "minLength": 1 },
+            "source": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "asset_relpath"],
+              "properties": {
+                "type": { "const": "raster_png" },
+                "asset_relpath": { "type": "string", "minLength": 1 }
+              }
+            },
+            "coord_mode": { "type": "string", "enum": ["px", "norm"] },
+            "target_dpi": { "type": "integer", "minimum": 72, "maximum": 1200 },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "bbox", "text_vi", "fill"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "bbox": { "$ref": "#/$defs/BBox4" },
+                  "redact_bbox": { "oneOf": [{ "$ref": "#/$defs/BBox4" }, { "type": "null" }] },
+                  "redact_bboxes": { "type": "array", "items": { "$ref": "#/$defs/BBox4" } },
+                  "text_vi": { "type": "string" },
+                  "fill": { "$ref": "#/$defs/RasterPngFill" },
+                  "size_vi": { "type": "number", "exclusiveMinimum": 0 },
+                  "pad": { "type": "number", "minimum": 0 },
+                  "angle": { "type": "number", "minimum": -360, "maximum": 360 },
+                  "dir": { "$ref": "#/$defs/LabelDir" },
+                  "align": { "$ref": "#/$defs/LabelAlign" },
+                  "bold": { "type": "boolean" },
+                  "italic": { "type": "boolean" },
+                  "color": { "$ref": "#/$defs/HexColor" },
+                  "family": { "type": "string", "minLength": 1 },
+                  "max_width": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+                }
+              }
+            },
+            "out_relpath": { "type": "string", "minLength": 1 },
+            "notes": { "type": "string" },
+            "raw_extra": { "type": "object" }
+          }
+        }
+      ]
+    },
+    "UnitSidecarsIR": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "equations", "endnotes", "figures"],
+      "description": "Layer 4: Unified unit sidecars replacing eq_vi.json, endnotes_vi.json, and tier1_specs.json.",
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "book_id": { "type": "string", "minLength": 1 },
+        "slug": { "type": "string", "minLength": 1 },
+        "equations": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/EquationEntry" }
+        },
+        "endnotes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/EndnoteEntry" }
+        },
+        "figures": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Tier1FigureSpec" }
+        },
+        "raw_extra": { "type": "object" }
+      }
+    }
+  }
+}

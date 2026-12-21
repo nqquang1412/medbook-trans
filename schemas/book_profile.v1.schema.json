@@ -1,0 +1,356 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/book_profile.v1.schema.json",
+  "title": "MedBook Studio Book Profile v1",
+  "description": "Declarative book profile configuring publisher presets, PDF ingestion class, page geometry, canonical deliverables, and Tier-1 localization policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "book_id",
+    "title_en",
+    "title_vi",
+    "source_pdf",
+    "pdf_class",
+    "publisher_preset",
+    "language_variant",
+    "geometry",
+    "deliverables",
+    "tier1_policy"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Schema contract version."
+    },
+    "book_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "Stable lowercase book identifier matching books/<book_id>/."
+    },
+    "title_en": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Canonical English textbook title."
+    },
+    "title_vi": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Canonical Vietnamese textbook title."
+    },
+    "source_pdf": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path or filename of the original source PDF (never committed to Git)."
+    },
+    "pdf_class": {
+      "type": "string",
+      "enum": [
+        "vector_born_digital",
+        "flattened_raster_synthetic_fonts"
+      ],
+      "description": "PDF structural class determining analyzer strategy (Phase 1: vector_born_digital; Phase 2: flattened_raster_synthetic_fonts)."
+    },
+    "publisher_preset": {
+      "type": "string",
+      "enum": [
+        "elsevier",
+        "lww",
+        "mcgraw_hill",
+        "oxford",
+        "custom"
+      ],
+      "description": "Built-in publisher layout/color/callout preset."
+    },
+    "language_variant": {
+      "type": "string",
+      "enum": ["us", "uk"],
+      "description": "Source medical nomenclature convention (USAN vs BAN/UK)."
+    },
+    "geometry": {
+      "$ref": "#/$defs/PageGeometry"
+    },
+    "deliverables": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "pdf_1to1",
+          "pdf_reflow_a4",
+          "epub3",
+          "epub3_lite"
+        ]
+      },
+      "description": "Strict subset of the 4 canonical publishing deliverables."
+    },
+    "tier1_policy": {
+      "$ref": "#/$defs/Tier1Policy"
+    },
+    "profile_hooks_path": {
+      "type": ["string", "null"],
+      "description": "Optional relative path to book-specific Python hook overrides (e.g., books/<book_id>/profile_hooks.py)."
+    },
+    "glossary_override_path": {
+      "type": ["string", "null"],
+      "description": "Optional relative path to book-level glossary override rules."
+    },
+    "font_classifier": {
+      "$ref": "#/$defs/FontClassifier"
+    },
+    "palette": {
+      "type": "object",
+      "description": "Publisher/book semantic color palette (hex strings or nested section color maps).",
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/$defs/HexColor" },
+          {
+            "type": "array",
+            "items": { "$ref": "#/$defs/HexColor" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": { "$ref": "#/$defs/HexColor" }
+          }
+        ]
+      }
+    },
+    "callout_rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CalloutRule"
+      },
+      "description": "Declarative rules mapping visual boxes/headers to semantic callout kinds."
+    },
+    "char_cleanup_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Character/ligature/symbol substitution table applied during PDF text extraction."
+    },
+    "keep_english_sections": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Section headings preserved verbatim in English (e.g., REFERENCES, SUGGESTED READINGS)."
+    },
+    "exclude_ranges": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 1 },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start", "end"],
+            "properties": {
+              "start": { "type": "integer", "minimum": 1 },
+              "end": { "type": "integer", "minimum": 1 },
+              "reason": { "type": "string" }
+            }
+          }
+        ]
+      },
+      "description": "1-based PDF page ranges excluded from extraction/publishing."
+    },
+    "reflow_theme": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "A4 Reflow Print PDF typography, accent color, and gutter badge settings.",
+      "properties": {
+        "font_family": { "type": "string", "minLength": 1 },
+        "font_size_pt": { "type": "number", "exclusiveMinimum": 0 },
+        "page_size": { "type": "string", "minLength": 1 },
+        "primary_color": { "$ref": "#/$defs/HexColor" },
+        "gutter_badges": { "type": "boolean" },
+        "css_overrides": { "type": "string" }
+      }
+    },
+    "blank_page_policy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["keep", "drop_in_reflow", "drop_all"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["keep", "drop_in_reflow", "drop_all"]
+            },
+            "min_text_chars": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "ignore_headers_footers": {
+              "type": "boolean"
+            }
+          }
+        }
+      ],
+      "description": "Policy controlling blank/spacer PDF pages across 1:1 and Reflow deliverables."
+    }
+  },
+  "$defs": {
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "PageGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "page_size_pt",
+        "columns",
+        "recto_verso_offset_pt",
+        "page_number_offset"
+      ],
+      "properties": {
+        "page_size_pt": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0 },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Source page dimensions [width_pt, height_pt] in PDF points."
+        },
+        "columns": {
+          "type": "integer",
+          "enum": [1, 2],
+          "description": "Primary body column count."
+        },
+        "recto_verso_offset_pt": {
+          "type": "number",
+          "description": "Horizontal inner/outer margin shift in points between odd (recto) and even (verso) pages."
+        },
+        "page_number_offset": {
+          "type": "integer",
+          "description": "Offset added to printed book page number to obtain 1-based PDF page index."
+        },
+        "margins_pt": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0 },
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "Optional [left, top, right, bottom] margins in points."
+        },
+        "gutter_pt": {
+          "type": "number",
+          "minimum": 0
+        },
+        "header_y_pt": {
+          "type": "number",
+          "minimum": 0
+        },
+        "footer_y_pt": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "Tier1Policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vector_fill_false",
+        "raster_default_dpi",
+        "force_srgb",
+        "transcode_jpx"
+      ],
+      "properties": {
+        "vector_fill_false": {
+          "type": "boolean",
+          "description": "Use non-destructive fill=False vector redaction (PDF_REDACT_LINE_ART_NONE) on born-digital vector figures."
+        },
+        "raster_default_dpi": {
+          "type": "integer",
+          "minimum": 72,
+          "maximum": 1200,
+          "description": "Target DPI for extracted and localized Tier-1 figure assets (standard: 300)."
+        },
+        "force_srgb": {
+          "type": "boolean",
+          "description": "Convert all output figure assets strictly to 3-channel sRGB (0 alpha, 0 DeviceCMYK)."
+        },
+        "transcode_jpx": {
+          "type": "boolean",
+          "description": "Transcode /JPXDecode (JPEG2000) streams so jpx_remaining == 0."
+        }
+      }
+    },
+    "FontClassifier": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["prefix", "style_attributes", "hybrid"]
+        },
+        "body_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "heading_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "artwork_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "italic_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "bold_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "symbol_prefixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "style_rules": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "CalloutRule": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "fill_hex": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "border_hex": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "style": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
