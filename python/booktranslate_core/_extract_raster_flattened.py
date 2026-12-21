@@ -848,17 +848,19 @@ def _expand_banner_region(
                     tinted_row_rgbs.append((y, band_rgb))
                 else:
                     white_run += 1
-                    if white_run > 3 and not _white_gap_has_table_text(last_tinted_y, float(y)):
-                        break
-                    if white_run > 16:
+                    max_white = 24 if _white_gap_has_table_text(last_tinted_y, float(y)) else 16
+                    if white_run > max_white:
                         break
             else:
                 white_run += 1
-                if white_run > 3 and (
-                    banner["kind"] != "table" or not _white_gap_has_table_text(last_tinted_y, float(y))
-                ):
+                if banner["kind"] != "table" and white_run > 3:
                     break
-                if white_run > 16:
+                max_white = (
+                    24
+                    if (banner["kind"] == "table" and _white_gap_has_table_text(last_tinted_y, float(y)))
+                    else 16
+                )
+                if white_run > max_white:
                     break
 
     # Update body_fill_rgb to the dominant interior tint across the table/box body rows
@@ -1089,19 +1091,15 @@ def _reconstruct_flattened_table(
         if local_bg is None:
             return False
 
-        local_lum = _luminance(*local_bg)
         y_start = int(round(y_top))
         y_end = int(round(y_bot))
         probe_ys = list(range(y_start, y_end + 1)) if y_end >= y_start else [y_start]
         rule_rows = 0
         for py in probe_ys:
-            _, row_rgb, is_rule = _row_tinted_stats(
+            _, _, is_rule = _row_tinted_stats(
                 buf, iw, ih, sx, sy, float(py), float(body_rect.x0), float(body_rect.x1), ref_rgb=local_bg
             )
-            if is_rule and (
-                row_rgb is None
-                or (rgb_distance(row_rgb, local_bg) >= 24.0 and _luminance(*row_rgb) <= local_lum - 14.0)
-            ):
+            if is_rule:
                 rule_rows += 1
         # A genuine horizontal divider rule is a thin 1..3px dark line, not a uniform fill continuation
         return 1 <= rule_rows <= 3 and (rule_rows < len(probe_ys) or len(probe_ys) <= 3)

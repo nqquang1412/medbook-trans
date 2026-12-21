@@ -1157,4 +1157,109 @@ def test_table_and_callout_stop_before_nearby_tinted_figure_across_8pt_white_gap
             assert im_fig.height >= 200
 
 
+def test_dark_neutral_black_divider_rule_splits_tight_same_fill_table_rows(tmp_path: Path) -> None:
+    """Round-3 Finding 1: thin #333333 / #000000 horizontal rule splits same-fill rows at v_gap ~ 2.0pt."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    d.rectangle((54, 66, 558, 86), fill=(0x23, 0x54, 0x27))  # dark green banner
+    d.rectangle((54, 86, 558, 170), fill=(0xEB, 0xF0, 0xEA))  # uniform light green table fill
+    # Thin dark-neutral #333333 rule between body row 1 (y1~127.63) and body row 2 (y0~129.64 -> v_gap=2.01pt)
+    d.line([(54, 129), (558, 129)], fill=(0x33, 0x33, 0x33), width=1)
+    # Thin pure-black #000000 rule between body row 2 (y1~141.73) and body row 3 (y0~143.74 -> v_gap=2.01pt)
+    d.line([(54, 143), (558, 143)], fill=(0x00, 0x00, 0x00), width=1)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "black_rule_table.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((60, 80), "Table 4.10 Neutral Dark Divider Rules", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        # Colored header row
+        p.insert_text((62, 102), "Agent", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((220, 102), "Dose", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        # Three same-fill body rows separated by exact v_gap ~ 2.01pt (< 2.6pt gap_break!) with #333333 & #000000 rules
+        p.insert_text((62, 125.0), "Midazolam", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 125.0), "1-2 mg IV", fontsize=8.8, fontname="helv")
+        p.insert_text((62, 139.1), "Fentanyl", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 139.1), "50 mcg IV", fontsize=8.8, fontname="helv")
+        p.insert_text((62, 153.2), "Lidocaine", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 153.2), "60 mg IV", fontsize=8.8, fontname="helv")
+        p.insert_text((54, 210), "Body prose continuing below table.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "black_rule_table", columns=1)
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    tbl_units = [u for u in batch["units"] if u["kind"] == "table_rows"]
+    assert len(tbl_units) == 1
+    rows = tbl_units[0]["table"]["rows_en"]
+    assert rows == [
+        ["Agent", "Dose"],
+        ["Midazolam", "1-2 mg IV"],
+        ["Fentanyl", "50 mcg IV"],
+        ["Lidocaine", "60 mg IV"],
+    ], f"Dark neutral divider rules failed to split tight same-fill rows: {rows}"
+
+
+def test_alternating_white_tinted_zebra_table_with_5pt_padding_captures_all_rows(tmp_path: Path) -> None:
+    """Round-3 Finding 2: alternating white/tinted zebra table with ~5pt top cell padding must not truncate."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    d.rectangle((54, 66, 558, 86), fill=(0x23, 0x54, 0x27))  # dark green banner
+    d.rectangle((54, 86, 558, 108), fill=(0xEB, 0xF0, 0xEA))  # tinted header row (y=86..108)
+    # Alternating white body row 1 (y=108..126, 18pt tall with ~5pt top cell padding!)
+    d.rectangle((54, 126, 558, 146), fill=(0xEB, 0xF0, 0xEA))  # tinted body row 2 (y=126..146)
+    # Alternating white body row 3 (y=146..164, 18pt tall with ~5pt top cell padding!)
+    d.rectangle((54, 164, 558, 184), fill=(0xEB, 0xF0, 0xEA))  # tinted body row 4 (y=164..184)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "white_tinted_zebra.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((60, 80), "Table 4.11 Alternating White and Tinted Rows", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        # Row 0 (tinted y=86..108)
+        p.insert_text((62, 100), "Drug", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((220, 100), "Class", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        # Row 1 (white y=108..126, text y0 ~ 113 -> ~5pt top padding!)
+        p.insert_text((62, 121), "Propofol", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 121), "Alkylphenol", fontsize=8.8, fontname="helv")
+        # Row 2 (tinted y=126..146)
+        p.insert_text((62, 139), "Ketamine", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 139), "NMDA antagonist", fontsize=8.8, fontname="helv")
+        # Row 3 (white y=146..164, text y0 ~ 151 -> ~5pt top padding!)
+        p.insert_text((62, 159), "Etomidate", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 159), "Imidazole", fontsize=8.8, fontname="helv")
+        # Row 4 (tinted y=164..184)
+        p.insert_text((62, 177), "Dexmedetomidine", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 177), "Alpha-2 agonist", fontsize=8.8, fontname="helv")
+        p.insert_text((54, 224), "Body prose continuing cleanly below table.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "white_tinted_zebra", columns=1)
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    tbl_units = [u for u in batch["units"] if u["kind"] == "table_rows"]
+    assert len(tbl_units) == 1
+    rows = tbl_units[0]["table"]["rows_en"]
+    assert rows == [
+        ["Drug", "Class"],
+        ["Propofol", "Alkylphenol"],
+        ["Ketamine", "NMDA antagonist"],
+        ["Etomidate", "Imidazole"],
+        ["Dexmedetomidine", "Alpha-2 agonist"],
+    ], f"Alternating white/tinted zebra table truncated rows: {rows}"
+
+
+
 
