@@ -48,7 +48,7 @@ ABBREV_END_RE = re.compile(
 
 
 def strip_tags(text: str) -> str:
-    return html.unescape(HTML_TAG_RE.sub("", text)).strip()
+    return html.unescape(HTML_TAG_RE.sub("", text)).replace("\xad", "").strip()
 
 
 def sanitize_text(
@@ -100,8 +100,14 @@ def spans_to_rich_html(
     char_cleanup_map: dict[str, str] | None = None,
     publisher_preset: str = "custom",
     base_size: float | None = None,
+    preserve_trailing_shy: bool = False,
 ) -> str:
-    """Converts PyMuPDF line spans into sanitized inline HTML (strong/em/sup/sub)."""
+    """Converts PyMuPDF line spans into sanitized inline HTML (strong/em/sup/sub).
+
+    When ``preserve_trailing_shy`` is True, a trailing soft hyphen (``\\xad``) is
+    preserved *only* on the final non-empty span of the line so ``merge_html_lines``
+    can join wrapped words cleanly without leaking mid-line soft hyphens.
+    """
     if not spans:
         return ""
 
@@ -121,21 +127,30 @@ def spans_to_rich_html(
     out: list[str] = []
     prev_x1: float | None = None
     prev_plain_end = ""
+    prev_raw_ended_shy = False
 
     sorted_spans = sorted(spans, key=lambda sp: float(sp["bbox"][0]))
-    for sp in sorted_spans:
+    last_non_empty_idx = -1
+    for idx, sp in enumerate(sorted_spans):
+        if sp.get("text", "").replace("\r", "").replace("\n", "").strip():
+            last_non_empty_idx = idx
+
+    for idx, sp in enumerate(sorted_spans):
         raw_t = sp.get("text", "")
         if not raw_t:
             continue
         fn = str(sp.get("font", ""))
+        keep_shy_here = preserve_trailing_shy and (idx == last_non_empty_idx)
+        raw_ended_shy = raw_t.rstrip("\r\n").endswith("\xad")
         cleaned = sanitize_text(
             raw_t,
             font_name=fn,
             char_cleanup_map=char_cleanup_map,
             publisher_preset=publisher_preset,
-            preserve_trailing_shy=True,
+            preserve_trailing_shy=keep_shy_here,
         )
         if not cleaned:
+            prev_raw_ended_shy = raw_ended_shy
             continue
 
         x0 = float(sp["bbox"][0])
@@ -148,6 +163,7 @@ def spans_to_rich_html(
             and prev_plain_end
             and not prev_plain_end[-1].isspace()
             and not prev_plain_end.endswith("\xad")
+            and not prev_raw_ended_shy
             and not cleaned[0].isspace()
             and cleaned[0] not in ",.;:!?)]}%"
             and sz > base_size - 2.0
@@ -188,6 +204,7 @@ def spans_to_rich_html(
         out.append(seg)
         prev_x1 = x1
         prev_plain_end = cleaned
+        prev_raw_ended_shy = raw_ended_shy
 
     joined = "".join(out)
     for tag in ("strong", "em", "sup", "sub"):

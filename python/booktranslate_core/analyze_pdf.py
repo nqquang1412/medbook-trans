@@ -59,7 +59,7 @@ def _build_fixed_items(
     for fg, ln in fig_live_labels:
         fixed.append({
             "kind": "vector_label",
-            "en": ln["html"],
+            "en": merge_html_lines([ln["html"]]),
             "rect": ln["rect"],
             "column_idx": 0,
             "page_1based": page_1based,
@@ -94,7 +94,7 @@ def _build_fixed_items(
         cb_lines.sort(key=lambda ln: (ln["rect"].y0, ln["rect"].x0))
         if not cb_lines:
             continue
-        first_plain = cb_lines[0]["plain"]
+        first_plain = cb_lines[0]["plain"].replace("\xad", "").strip()
         title_en: str | None = None
         body_cb_lines = cb_lines
         if any(re.search(p, first_plain, re.IGNORECASE) for p in cb["title_patterns"]) or (
@@ -102,11 +102,7 @@ def _build_fixed_items(
         ):
             title_en = first_plain
             body_cb_lines = cb_lines[1:]
-        cb_html = (
-            merge_html_lines([ln["html"] for ln in body_cb_lines])
-            if body_cb_lines
-            else cb_lines[0]["html"]
-        )
+        cb_html = merge_html_lines([ln["html"] for ln in (body_cb_lines or cb_lines[:1])])
         callout_counter_box[0] += 1
         fixed.append({
             "kind": "key_point" if cb["kind"] == "key_points" else "callout_box",

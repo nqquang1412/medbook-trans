@@ -134,10 +134,20 @@ def test_analyze_unit_vector_emits_valid_book_ir_and_300dpi_srgb_assets(tmp_path
     assert len(batch1["units"]) > 0
 
     # Verify sanitization (zero soft hyphens or fi/fl ligatures in emitted English text)
+    raw_layout_text = (tmp_path / "ch02" / "layout_manifest.json").read_text(encoding="utf-8")
+    assert "\xad" not in raw_layout_text and "\\u00ad" not in raw_layout_text
+    for bf in batch_files:
+        raw_batch_text = bf.read_text(encoding="utf-8")
+        assert "\xad" not in raw_batch_text and "\\u00ad" not in raw_batch_text
     for u in all_units:
         if u.get("en"):
             assert "\xad" not in u["en"], f"Soft hyphen leaked in {u['uid']}"
             assert "\ufb01" not in u["en"] and "\ufb02" not in u["en"], f"Ligature leaked in {u['uid']}"
+
+    # Verify consecutive first-line-indented paragraphs are not glued into mega-paragraphs
+    para_lengths = [len(u["en"] or "") for u in all_units if u["kind"] == "paragraph"]
+    assert len(para_lengths) >= 55
+    assert max(para_lengths) < 1800, f"Glued mega-paragraph detected ({max(para_lengths)} chars)"
 
     # Verify native tables were reconstructed from ch02 (pages 8 and 11)
     table_units = [u for u in all_units if u["kind"] == "table_rows"]
@@ -418,6 +428,12 @@ def test_analyze_unit_synthetic_split_cleanup_table_references_and_flowchart(tmp
     assert len(sp["ratios"]) == len(sp["target_uids"]) + 1
     assert abs(sum(sp["ratios"]) - 1.0) <= 0.02
 
+    # Callout box under McGraw-Hill preset matched by title_patterns ("KEY POINTS"), not shared-color rule 0
+    assert len(layout["callout_containers"]) >= 1
+    assert layout["callout_containers"][0]["kind"] == "key_points"
+    assert layout["callout_containers"][0]["title_en"] == "KEY POINTS"
+    assert any(u["kind"] == "key_point" for u in units)
+
     # Native table detected
     table_units = [u for u in units if u["kind"] == "table_rows"]
     assert len(table_units) == 1
@@ -478,4 +494,287 @@ def test_text_sanitization_and_1col_analyze_unit(tmp_path: Path):
     split_u = next(u for u in batch["units"] if u.get("split") is not None)
     assert "continues across the boundary to page two seamlessly" in split_u["en"]
     assert len(split_u["split"]["target_uids"]) == 1
+
+
+def test_order_page_items_by_bands_retains_beside_and_overlapping_items(tmp_path: Path):
+    from booktranslate_core._layout_flow import order_page_items_by_bands
+
+    # Direct unit test: 57%-width table divider [40, 200, 390, 400] on 612pt page
+    # plus a right-column line beside it (y0=250) and a line directly below overlapping by 0.5pt (y0=399.5)
+    divider_table = {
+        "kind": "table_rows",
+        "en": None,
+        "table": {"rows_en": [["A", "B"], ["1", "2"]]},
+        "rect": pymupdf.Rect(40, 200, 390, 400),
+        "column_idx": 0,
+        "page_1based": 1,
+    }
+    beside_line = {
+        "rect": pymupdf.Rect(420, 250, 560, 262),
+        "html": "Right column note beside table.",
+        "plain": "Right column note beside table.",
+        "font": "Helvetica",
+        "size": 10.0,
+        "is_bold": False,
+        "is_italic": False,
+    }
+    below_line = {
+        "rect": pymupdf.Rect(50, 399.5, 280, 411.5),
+        "html": "Line directly below table border.",
+        "plain": "Line directly below table border.",
+        "font": "Helvetica",
+        "size": 10.0,
+        "is_bold": False,
+        "is_italic": False,
+    }
+    ordered = order_page_items_by_bands(
+        fixed_items=[divider_table],
+        prose_lines=[beside_line, below_line],
+        columns=2,
+        mid_x=306.0,
+        page_width=612.0,
+        body_size=10.0,
+        page_1based=1,
+        has_chapter_title=True,
+    )
+    assert len(ordered) == 3
+    assert any(it["kind"] == "table_rows" for it in ordered)
+    texts = [it.get("plain") or "" for it in ordered]
+    assert "Right column note beside table." in texts
+    assert "Line directly below table border." in texts
+
+    # End-to-end verification through analyze_unit
+    pdf_path = tmp_path / "band_overlap.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=612, height=792)
+        p.draw_rect(pymupdf.Rect(40, 200, 390, 400), color=(0, 0, 0), width=0.8)
+        p.draw_line((40, 300), (390, 300), color=(0, 0, 0), width=0.6)
+        p.draw_line((215, 200), (215, 400), color=(0, 0, 0), width=0.6)
+        p.insert_text((50, 250), "Header A", fontsize=10, fontname="hebo")
+        p.insert_text((225, 250), "Header B", fontsize=10, fontname="hebo")
+        p.insert_text((50, 350), "Value 1", fontsize=10, fontname="helv")
+        p.insert_text((225, 350), "Value 2", fontsize=10, fontname="helv")
+        # Right column prose beside the 57%-width table (y0 ~ 250)
+        p.insert_text((420, 259), "Side note beside wide table.", fontsize=10, fontname="helv")
+        # Left column prose directly below table with ~0.5pt y0 overlap (y0 ~ 399.2 < 400)
+        p.insert_text((50, 408.5), "Paragraph directly below border.", fontsize=10, fontname="helv")
+        doc.save(pdf_path)
+
+    profile = _base_profile(
+        str(pdf_path),
+        book_id="band_overlap_test",
+        geometry={"page_size_pt": [612.0, 792.0], "columns": 2, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    out_dir = tmp_path / "band_out"
+    analyze_unit(pdf_path, "ch01", profile, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+    units = batch["units"]
+    assert any(u["kind"] == "table_rows" for u in units)
+    joined = " ".join(u.get("en") or "" for u in units)
+    assert "Side note beside wide table." in joined
+    assert "Paragraph directly below border." in joined
+
+
+def test_extract_tables_rowspan_and_colspan_geometry(tmp_path: Path):
+    pdf_path = tmp_path / "table_spans.pdf"
+    with pymupdf.open() as doc:
+        # Page 1: 3x2 ruled table where (1, 1) spans rows 1-2
+        p1 = doc.new_page(width=612, height=792)
+        p1.draw_rect(pymupdf.Rect(50, 100, 450, 220), color=(0, 0, 0), width=1.0)
+        p1.draw_line((50, 140), (450, 140), color=(0, 0, 0), width=1.0)
+        p1.draw_line((50, 180), (250, 180), color=(0, 0, 0), width=1.0)  # only col 0 split -> (1, 1) has rowspan=2
+        p1.draw_line((250, 100), (250, 220), color=(0, 0, 0), width=1.0)
+        p1.insert_text((60, 125), "Col A", fontsize=10, fontname="hebo")
+        p1.insert_text((260, 125), "Col B", fontsize=10, fontname="hebo")
+        p1.insert_text((60, 165), "R1C0", fontsize=10, fontname="helv")
+        p1.insert_text((260, 185), "Merged R1-R2", fontsize=10, fontname="helv")
+        p1.insert_text((60, 205), "R2C0", fontsize=10, fontname="helv")
+
+        # Page 2: 3x3 ruled table where (0, 1) spans cols 1-2
+        p2 = doc.new_page(width=612, height=792)
+        p2.draw_rect(pymupdf.Rect(50, 100, 500, 220), color=(0, 0, 0), width=1.0)
+        p2.draw_line((50, 140), (500, 140), color=(0, 0, 0), width=1.0)
+        p2.draw_line((50, 180), (500, 180), color=(0, 0, 0), width=1.0)
+        p2.draw_line((200, 100), (200, 220), color=(0, 0, 0), width=1.0)
+        p2.draw_line((350, 140), (350, 220), color=(0, 0, 0), width=1.0)  # (0, 1) spans cols 1-2
+        p2.insert_text((60, 125), "Drug", fontsize=10, fontname="hebo")
+        p2.insert_text((260, 125), "Dosage Span", fontsize=10, fontname="hebo")
+        p2.insert_text((60, 165), "Lido", fontsize=10, fontname="helv")
+        p2.insert_text((210, 165), "Low", fontsize=10, fontname="helv")
+        p2.insert_text((360, 165), "High", fontsize=10, fontname="helv")
+        p2.insert_text((60, 205), "Bupi", fontsize=10, fontname="helv")
+        p2.insert_text((210, 205), "0.25%", fontsize=10, fontname="helv")
+        p2.insert_text((360, 205), "0.5%", fontsize=10, fontname="helv")
+        doc.save(pdf_path)
+
+    profile = _base_profile(
+        str(pdf_path),
+        book_id="table_spans_test",
+        geometry={"page_size_pt": [612.0, 792.0], "columns": 1, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    out_dir = tmp_path / "spans_out"
+    analyze_unit(pdf_path, "ch01", profile, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    tables = [u for u in batch["units"] if u["kind"] == "table_rows"]
+    assert len(tables) == 2
+
+    rowspan_spans = tables[0]["table"]["cell_spans"]
+    assert {"row": 1, "col": 1, "rowspan": 2, "colspan": 1} in rowspan_spans
+    assert not any(sp["row"] == 2 and sp["col"] == 0 for sp in rowspan_spans)
+    assert rowspan_spans == [{"row": 1, "col": 1, "rowspan": 2, "colspan": 1}]
+
+    colspan_spans = tables[1]["table"]["cell_spans"]
+    assert colspan_spans == [{"row": 0, "col": 1, "rowspan": 1, "colspan": 2}]
+
+
+def test_callout_title_pattern_priority_over_shared_fill_color(tmp_path: Path):
+    pdf_path = tmp_path / "shared_fill_callouts.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=612, height=792)
+        lavender = (0.953, 0.929, 0.969)  # #F3EDF7 shared by block_at_a_glance and key_points
+        border = (0.357, 0.173, 0.435)
+
+        p.draw_rect(pymupdf.Rect(50, 90, 290, 170), color=border, fill=lavender)
+        p.insert_text((60, 112), "KEY POINTS", fontsize=11, fontname="hebo")
+        p.insert_text((60, 134), "Aspirate gently prior to injection.", fontsize=10, fontname="helv")
+
+        p.draw_rect(pymupdf.Rect(320, 90, 560, 170), color=border, fill=lavender)
+        p.insert_text((330, 112), "BLOCK AT A GLANCE", fontsize=11, fontname="hebo")
+        p.insert_text((330, 134), "Target: C5-C6 roots in interscalene groove.", fontsize=10, fontname="helv")
+        doc.save(pdf_path)
+
+    profile = _base_profile(
+        str(pdf_path),
+        book_id="shared_fill_test",
+        publisher_preset="mcgraw_hill",
+        geometry={"page_size_pt": [612.0, 792.0], "columns": 2, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    out_dir = tmp_path / "callout_out"
+    analyze_unit(pdf_path, "ch01", profile, out_dir, batch_size=5)
+    layout = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(layout)
+    validate_book_ir(batch)
+
+    by_title = {c["title_en"]: c for c in layout["callout_containers"]}
+    assert by_title["KEY POINTS"]["kind"] == "key_points"
+    assert by_title["BLOCK AT A GLANCE"]["kind"] == "block_at_a_glance"
+
+    unit_by_uid = {u["uid"]: u for u in batch["units"]}
+    assert unit_by_uid[by_title["KEY POINTS"]["unit_uids"][0]]["kind"] == "key_point"
+    assert unit_by_uid[by_title["BLOCK AT A GLANCE"]["unit_uids"][0]]["kind"] == "callout_box"
+
+
+def test_consecutive_indented_paragraphs_split_cleanly(tmp_path: Path):
+    pdf_path = tmp_path / "indented_paras.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=612, height=792)
+        # Paragraph 1 (indented first line at x0=62, continuation at x0=50)
+        p.insert_text((62, 100), "First indented paragraph introduces sodium channel blockade", fontsize=10, fontname="helv")
+        p.insert_text((50, 113), "and finishes cleanly with a terminal period.", fontsize=10, fontname="helv")
+        # Paragraph 2 (also indented at x0=62, continuation at x0=50)
+        p.insert_text((62, 126), "Second indented paragraph describes nerve fiber sensitivity", fontsize=10, fontname="helv")
+        p.insert_text((50, 139), "across myelinated and unmyelinated axons.", fontsize=10, fontname="helv")
+        # Paragraph 3 (also indented at x0=62, continuation at x0=50)
+        p.insert_text((62, 152), "Third indented paragraph explains clinical onset latency", fontsize=10, fontname="helv")
+        p.insert_text((50, 165), "as a function of drug pKa and local tissue pH.", fontsize=10, fontname="helv")
+        doc.save(pdf_path)
+
+    profile = _base_profile(
+        str(pdf_path),
+        book_id="indented_para_test",
+        geometry={"page_size_pt": [612.0, 792.0], "columns": 2, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    out_dir = tmp_path / "para_out"
+    analyze_unit(pdf_path, "ch01", profile, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    paras = [u for u in batch["units"] if u["kind"] == "paragraph"]
+    assert len(paras) == 3
+    assert paras[0]["en"].startswith("First indented paragraph")
+    assert paras[1]["en"].startswith("Second indented paragraph")
+    assert paras[2]["en"].startswith("Third indented paragraph")
+
+
+def test_no_soft_hyphen_leak_across_vector_label_callout_title_and_midline_spans(tmp_path: Path):
+    from booktranslate_core._text_utils import spans_to_rich_html
+
+    # Direct unit test: mid-line span ending with \xad must NEVER preserve \xad
+    mid_spans = [
+        {"text": "electro\xad", "font": "Arial", "size": 10.0, "flags": 0, "bbox": [50.0, 100.0, 90.0, 112.0], "origin": [50.0, 110.0]},
+        {"text": "physiology\xad", "font": "Arial-Bold", "size": 10.0, "flags": 16, "bbox": [90.0, 100.0, 150.0, 112.0], "origin": [90.0, 110.0]},
+    ]
+    assert "\xad" not in spans_to_rich_html(mid_spans)
+    with_trail = spans_to_rich_html(mid_spans, preserve_trailing_shy=True)
+    assert with_trail == "electro<strong>physiology\xad</strong>"
+    assert with_trail.count("\xad") == 1
+
+    # End-to-end PDF test with Unicode TTF font so \xad is stored literally in PDF spans
+    ttf_candidates = [Path("C:/Windows/Fonts/arial.ttf"), Path("C:/Windows/Fonts/times.ttf")]
+    ttf_bold_candidates = [Path("C:/Windows/Fonts/arialbd.ttf"), Path("C:/Windows/Fonts/timesbd.ttf")]
+    unicode_font = next((str(p) for p in ttf_candidates if p.is_file()), None)
+    unicode_bold = next((str(p) for p in ttf_bold_candidates if p.is_file()), unicode_font)
+    assert unicode_font is not None, "Expected system Unicode TTF font on Windows for soft-hyphen PDF test"
+
+    fig_img = tmp_path / "bg_fig.png"
+    Image.new("RGB", (240, 160), color=(235, 240, 245)).save(fig_img)
+
+    pdf_path = tmp_path / "shy_leak.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=612, height=792)
+        # 1. Raster figure with overlaid vector_label containing interior and trailing \xad
+        p.insert_image(pymupdf.Rect(50, 80, 290, 240), filename=str(fig_img))
+        p.insert_text((80, 150), "Axil\xadlary\xad", fontsize=10, fontname="u_reg", fontfile=unicode_font)
+
+        # 2. Single-line callout box matching title_patterns with trailing \xad
+        p.draw_rect(pymupdf.Rect(310, 80, 560, 125), color=(0.36, 0.17, 0.44), fill=(0.953, 0.929, 0.969))
+        p.insert_text((320, 108), "KEY POINTS: Aspi\xadrate\xad", fontsize=10, fontname="u_bld", fontfile=unicode_bold)
+
+        # 3. Two-line callout box with \xad in title_en and trailing \xad in body
+        p.draw_rect(pymupdf.Rect(310, 145, 560, 215), color=(0.36, 0.17, 0.44), fill=(0.953, 0.929, 0.969))
+        p.insert_text((320, 168), "CLINICAL PEARLS\xad", fontsize=10.5, fontname="u_bld", fontfile=unicode_bold)
+        p.insert_text((320, 190), "Confirm spread\xad", fontsize=10, fontname="u_reg", fontfile=unicode_font)
+
+        # 4. Single line with mid-line span split (regular + bold) containing \xad at span boundary
+        p.insert_text((50, 280), "electro\xad", fontsize=10, fontname="u_reg", fontfile=unicode_font)
+        p.insert_text((83.5, 280), "physiology study.", fontsize=10, fontname="u_bld", fontfile=unicode_bold)
+        doc.save(pdf_path)
+
+    profile = _base_profile(
+        str(pdf_path),
+        book_id="shy_leak_test",
+        publisher_preset="mcgraw_hill",
+        geometry={"page_size_pt": [612.0, 792.0], "columns": 2, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    out_dir = tmp_path / "shy_out"
+    analyze_unit(pdf_path, "ch01", profile, out_dir, batch_size=5)
+
+    raw_layout = (out_dir / "layout_manifest.json").read_text(encoding="utf-8")
+    raw_batch = (out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8")
+    assert "\xad" not in raw_layout and "\\u00ad" not in raw_layout
+    assert "\xad" not in raw_batch and "\\u00ad" not in raw_batch
+
+    layout = json.loads(raw_layout)
+    batch = json.loads(raw_batch)
+    validate_book_ir(layout)
+    validate_book_ir(batch)
+
+    units = batch["units"]
+    vlabels = [u for u in units if u["kind"] == "vector_label"]
+    assert len(vlabels) >= 1
+    assert any("Axillary" in (u.get("en") or "") for u in vlabels)
+
+    callouts = layout["callout_containers"]
+    assert len(callouts) == 2
+    titles = [c["title_en"] for c in callouts]
+    assert "KEY POINTS: Aspirate" in titles
+    assert "CLINICAL PEARLS" in titles
+
+    joined_en = " ".join(u.get("en") or "" for u in units)
+    assert "electro<strong>physiology study.</strong>" in joined_en or "electrophysiology study." in joined_en
+
 

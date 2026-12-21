@@ -346,18 +346,25 @@ def detect_callout_boxes_on_page(
         head_plain = inside_lines[0]["plain"]
 
         matched_rule: dict[str, Any] | None = None
+        # Pass 1: Match explicit title_patterns across all rules before falling back to fill color
         for rule in callout_rules:
             patterns = rule.get("title_patterns") or []
-            pattern_hit = any(re.search(pat, head_plain, re.IGNORECASE) for pat in patterns)
-            color_hit = False
-            rule_fill = rule.get("fill_hex")
-            if isinstance(rule_fill, str):
-                target_rgb = hex_to_rgb255(rule_fill)
-                if target_rgb and rgb_distance(fill_rgb, target_rgb) <= 28.0:
-                    color_hit = True
-            if pattern_hit or (color_hit and len(inside_lines) >= 2):
+            if any(re.search(pat, head_plain, re.IGNORECASE) for pat in patterns):
                 matched_rule = rule
                 break
+
+        # Pass 2: Fall back to fill_hex color matching only when no title pattern matched
+        if matched_rule is None and len(inside_lines) >= 2:
+            best_dist = 28.0001
+            for rule in callout_rules:
+                rule_fill = rule.get("fill_hex")
+                if isinstance(rule_fill, str):
+                    target_rgb = hex_to_rgb255(rule_fill)
+                    if target_rgb:
+                        dist = rgb_distance(fill_rgb, target_rgb)
+                        if dist <= 28.0 and dist < best_dist:
+                            best_dist = dist
+                            matched_rule = rule
 
         if matched_rule is None:
             continue

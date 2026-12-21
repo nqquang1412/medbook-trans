@@ -56,6 +56,7 @@ def extract_page_lines(
                 spans,
                 char_cleanup_map=char_cleanup_map,
                 publisher_preset=publisher_preset,
+                preserve_trailing_shy=True,
             )
             plain = strip_tags(rich)
             if not plain:
@@ -163,6 +164,8 @@ def group_column_lines(
     cur_kind = ""
     found_ch_title = has_chapter_title
     tbls = table_rects or []
+    col_left = min(float(ln["rect"].x0) for ln in ordered)
+    col_right = max(float(ln["rect"].x1) for ln in ordered)
 
     def is_table_footnote_line(ln: dict[str, Any]) -> bool:
         if ln["size"] > body_size - 0.6:
@@ -208,7 +211,17 @@ def group_column_lines(
         prev = cur_lines[-1]
         v_gap = float(ln["rect"].y0) - float(prev["rect"].y1)
         line_h = max(8.0, float(prev["rect"].height))
-        x_indent_shift = float(ln["rect"].x0) - float(cur_lines[0]["rect"].x0)
+        para_left = min(float(x["rect"].x0) for x in cur_lines)
+        x_indent_shift = float(ln["rect"].x0) - para_left
+        single_line_indented_para = (
+            len(cur_lines) == 1
+            and (float(prev["rect"].x0) - col_left) >= 7.0
+            and (float(ln["rect"].x0) - col_left) >= 7.0
+            and float(prev["rect"].x1) < col_right - 25.0
+        )
+        is_new_indented_para = (x_indent_shift >= 7.0 or single_line_indented_para) and ends_complete_sentence(
+            prev["plain"]
+        )
         same_style = abs(ln["size"] - prev["size"]) <= 1.0 and ln["is_bold"] == prev["is_bold"]
 
         same_heading = (
@@ -229,7 +242,7 @@ def group_column_lines(
             cur_kind == "paragraph"
             and ln_kind == "paragraph"
             and v_gap <= line_h * 0.75
-            and not (x_indent_shift >= 8.0 and ends_complete_sentence(prev["plain"]))
+            and not is_new_indented_para
         )
 
         if same_heading or cont_caption or cont_footnote or cont_list or cont_para:
@@ -301,7 +314,9 @@ def order_page_items_by_bands(
     band_dividers.sort(key=lambda it: (it["rect"].y0, it["rect"].x0))
 
     ordered_out: list[dict[str, Any]] = []
-    band_top = -1.0
+    # Partition (-inf, +inf) across exact contiguous divider y0 cut points so zero items
+    # falling beside a wide divider [divider.y0, divider.y1) or overlapping its bottom edge are dropped.
+    band_top = float("-inf")
     for divider in band_dividers:
         band_bottom = float(divider["rect"].y0)
         l_sub = [ln for ln in left_lines if band_top <= ln["rect"].y0 < band_bottom]
@@ -317,7 +332,7 @@ def order_page_items_by_bands(
         ordered_out.extend(l_items)
         ordered_out.extend(r_items)
         ordered_out.append(divider)
-        band_top = max(band_top, float(divider["rect"].y1))
+        band_top = band_bottom
 
     l_tail = [ln for ln in left_lines if ln["rect"].y0 >= band_top]
     r_tail = [ln for ln in right_lines if ln["rect"].y0 >= band_top]

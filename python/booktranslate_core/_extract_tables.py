@@ -10,15 +10,58 @@ import pymupdf
 from booktranslate_core._text_utils import sanitize_text
 
 
+def _interpolate_edges(edges: list[float | None], start: float, end: float) -> list[float]:
+    """Fills any missing monotonically increasing grid edges by linear interpolation."""
+    n = len(edges)
+    if n == 0:
+        return []
+    resolved = list(edges)
+    if resolved[0] is None:
+        resolved[0] = start
+    for i in range(1, n):
+        if resolved[i] is None:
+            nxt_idx = next((k for k in range(i + 1, n) if resolved[k] is not None), n)
+            right_edge = end if nxt_idx == n else float(resolved[nxt_idx])
+            left_edge = float(resolved[i - 1])
+            step = (right_edge - left_edge) / float(nxt_idx - (i - 1))
+            resolved[i] = left_edge + step
+    return [float(v) for v in resolved]
+
+
 def _extract_table_spans_and_widths(
     tab: Any,
     nrows: int,
     ncols: int,
 ) -> tuple[list[dict[str, int]], list[float]]:
-    """Extracts merged cell spans and column width percentages from a PyMuPDF Table."""
+    """Extracts merged cell spans geometrically and estimates column width percentages."""
     spans: list[dict[str, int]] = []
     col_widths_pct: list[float] = []
     tab_rows = getattr(tab, "rows", None) or []
+    table_x0, table_y0, table_x1, table_y1 = (float(v) for v in tab.bbox)
+
+    grid_boxes: list[list[tuple[float, float, float, float] | None]] = []
+    if len(tab_rows) == nrows:
+        for row_obj in tab_rows:
+            cells = list(getattr(row_obj, "cells", None) or [])
+            while len(cells) < ncols:
+                cells.append(None)
+            grid_boxes.append(cells[:ncols])
+
+    # Derive canonical column left x-edges and row top y-edges across the grid
+    col_x0_raw: list[float | None] = [None] * ncols
+    row_y0_raw: list[float | None] = [None] * nrows
+    if grid_boxes:
+        for c in range(ncols):
+            xs = [float(grid_boxes[r][c][0]) for r in range(nrows) if grid_boxes[r][c] is not None]
+            if xs:
+                col_x0_raw[c] = min(xs)
+        for r in range(nrows):
+            ys = [float(grid_boxes[r][c][1]) for c in range(ncols) if grid_boxes[r][c] is not None]
+            if ys:
+                row_y0_raw[r] = min(ys)
+
+    col_x0 = _interpolate_edges(col_x0_raw, table_x0, table_x1)
+    row_y0 = _interpolate_edges(row_y0_raw, table_y0, table_y1)
 
     col_w_samples: list[list[float]] = [[] for _ in range(ncols)]
     for row_obj in tab_rows[: min(len(tab_rows), 8)]:
@@ -32,17 +75,19 @@ def _extract_table_spans_and_widths(
             raw_ws = [sum(ws) / len(ws) for ws in col_w_samples]
             total = max(1.0, sum(raw_ws))
             col_widths_pct = [round(100.0 * w / total, 2) for w in raw_ws]
+        elif col_x0:
+            edge_ws = [
+                max(1.0, (col_x0[c + 1] if c + 1 < ncols else table_x1) - col_x0[c])
+                for c in range(ncols)
+            ]
+            total = max(1.0, sum(edge_ws))
+            col_widths_pct = [round(100.0 * w / total, 2) for w in edge_ws]
         else:
             col_widths_pct = [round(100.0 / ncols, 2)] * ncols
 
-    if len(tab_rows) == nrows:
+    if grid_boxes:
         visited: set[tuple[int, int]] = set()
-        grid_boxes: list[list[tuple[float, float, float, float] | None]] = []
-        for row_obj in tab_rows:
-            cells = list(getattr(row_obj, "cells", None) or [])
-            while len(cells) < ncols:
-                cells.append(None)
-            grid_boxes.append(cells[:ncols])
+        tol = 1.5
 
         for r in range(nrows):
             for c in range(ncols):
@@ -51,20 +96,30 @@ def _extract_table_spans_and_widths(
                 box = grid_boxes[r][c]
                 if box is None:
                     continue
+                bx1 = float(box[2])
+                by1 = float(box[3])
+
                 colspan = 1
-                while c + colspan < ncols and (
-                    grid_boxes[r][c + colspan] is None or grid_boxes[r][c + colspan] == box
+                while (
+                    c + colspan < ncols
+                    and (r, c + colspan) not in visited
+                    and (grid_boxes[r][c + colspan] is None or grid_boxes[r][c + colspan] == box)
+                    and bx1 > col_x0[c + colspan] + tol
                 ):
                     colspan += 1
+
                 rowspan = 1
-                while r + rowspan < nrows and all(
-                    (grid_boxes[r + rowspan][cc] is None or grid_boxes[r + rowspan][cc] == box)
-                    for cc in range(c, c + colspan)
+                while (
+                    r + rowspan < nrows
+                    and by1 > row_y0[r + rowspan] + tol
+                    and all(
+                        (r + rowspan, cc) not in visited
+                        and (grid_boxes[r + rowspan][cc] is None or grid_boxes[r + rowspan][cc] == box)
+                        for cc in range(c, c + colspan)
+                    )
                 ):
-                    if grid_boxes[r + rowspan][c] == box:
-                        rowspan += 1
-                    else:
-                        break
+                    rowspan += 1
+
                 for rr in range(r, r + rowspan):
                     for cc in range(c, c + colspan):
                         visited.add((rr, cc))
