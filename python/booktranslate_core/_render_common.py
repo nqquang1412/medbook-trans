@@ -181,13 +181,27 @@ def contrast_text_hex(bg_hex: str) -> str:
     return "#161616" if lum > 0.30 else "#ffffff"
 
 
-def extract_theme_colors(profile: dict[str, Any]) -> dict[str, Any]:
+def extract_theme_colors(
+    profile: dict[str, Any],
+    unit_theme_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Derives cohesive theme colors & typography tokens from a resolved book profile."""
     palette = profile.get("palette") or {}
     reflow_theme = profile.get("reflow_theme") or {}
     primary = str(reflow_theme.get("primary_color") or palette.get("primary") or "#1B4F72")
     dark = _darken_hex(primary, 0.72)
     tint = str(palette.get("clinical_pearls_bg") or palette.get("callout_bg") or _tint_hex(primary, 0.90))
+    if isinstance(unit_theme_override, dict) and unit_theme_override:
+        ov_primary = str(unit_theme_override.get("primary") or "").strip()
+        if ov_primary:
+            primary = ov_primary
+            dark = str(unit_theme_override.get("dark") or _darken_hex(primary, 0.72))
+            tint = str(unit_theme_override.get("tint") or _tint_hex(primary, 0.90))
+        else:
+            if unit_theme_override.get("dark"):
+                dark = str(unit_theme_override["dark"])
+            if unit_theme_override.get("tint"):
+                tint = str(unit_theme_override["tint"])
     kp_bg = str(palette.get("key_points_bg") or _tint_hex(primary, 0.92))
     kp_hdr = str(palette.get("key_points_header") or primary)
     kp_fg = contrast_text_hex(kp_hdr)
@@ -613,17 +627,181 @@ def _extract_split_targets_and_ratios(unit: dict[str, Any]) -> tuple[list[str], 
     return [], []
 
 
+JAFFE_LEGACY_CLASS_MAP: dict[str, str] = {
+    "procedure_title": "jaffe-procedure-title",
+    "anesthetic_banner": "jaffe-anesthetic-banner",
+    "surgical_banner": "jaffe-surgical-banner",
+    "phase_header": "jaffe-phase-header",
+    "eras_box": "jaffe-eras-box",
+}
+
+
+def _normalize_asset_rel(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
+def _collect_frozen_asset_keys(sidecars: dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    raw_extra = sidecars.get("raw_extra")
+    if not isinstance(raw_extra, dict):
+        return keys
+    frozen = raw_extra.get("frozen_assets")
+    if not isinstance(frozen, (list, tuple, set)):
+        return keys
+    for item in frozen:
+        if isinstance(item, dict):
+            fn = str(item.get("filename") or "").strip()
+            rel = str(item.get("asset_relpath") or "").strip()
+            if fn:
+                keys.add(fn.lower())
+            if rel:
+                keys.add(_normalize_asset_rel(rel))
+                keys.add(Path(rel).name.lower())
+        elif isinstance(item, str) and item.strip():
+            keys.add(_normalize_asset_rel(item))
+            keys.add(Path(item.strip()).name.lower())
+    return keys
+
+
+def _is_frozen_tier1_asset(
+    unit_dir: Path,
+    out_rel: str,
+    out_png: Path,
+    frozen_keys: set[str],
+) -> bool:
+    if not frozen_keys:
+        return False
+    cands = {out_png.name.lower(), _normalize_asset_rel(out_rel)}
+    try:
+        cands.add(_normalize_asset_rel(out_png.relative_to(unit_dir).as_posix()))
+    except ValueError:
+        pass
+    return bool(cands & frozen_keys)
+
+
+def _index_page_slots(
+    slots: Any,
+    out: dict[str, dict[str, Any]],
+    parent_page: int | None = None,
+    parent_bbox: Any = None,
+) -> None:
+    if not isinstance(slots, list):
+        return
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        p1 = slot.get("page_1based") or slot.get("page_no") or slot.get("page") or parent_page
+        bb = slot.get("bbox_pt") or slot.get("bbox") or slot.get("bbox_avail") or parent_bbox
+        uid = slot.get("uid") or slot.get("id")
+        if uid:
+            entry = dict(slot)
+            if p1 is not None and "page_1based" not in entry:
+                entry["page_1based"] = p1
+            if bb is not None and "bbox_pt" not in entry:
+                entry["bbox_pt"] = bb
+            out[str(uid)] = entry
+        nested = slot.get("elements")
+        if isinstance(nested, list):
+            _index_page_slots(nested, out, parent_page=p1, parent_bbox=bb)
+
+
+def get_unit_theme_override(unit_dir: Path | str) -> dict[str, Any] | None:
+    """Reads optional per-unit theme override from ``layout_manifest.json`` ``raw_extra.theme``."""
+    lp = Path(unit_dir) / "layout_manifest.json"
+    if not lp.is_file():
+        return None
+    manifest = json.loads(lp.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        return None
+    m_extra = manifest.get("raw_extra")
+    if isinstance(m_extra, dict) and isinstance(m_extra.get("theme"), dict) and m_extra["theme"]:
+        return copy.deepcopy(m_extra["theme"])
+    return None
+
+
+def collect_legacy_semantic_metadata(
+    manifest: dict[str, Any],
+    profile: dict[str, Any],
+) -> tuple[set[int], dict[int, list[str]]]:
+    """Extracts blank pages to drop in Reflow/EPUB and ``flowchart_asset_vi`` paths keyed by page."""
+    m_extra = manifest.get("raw_extra") if isinstance(manifest.get("raw_extra"), dict) else {}
+    blank_policy = str(profile.get("blank_page_policy") or "drop_in_reflow")
+    blank_pages: set[int] = set()
+    if blank_policy != "keep":
+        for bp in m_extra.get("blank_pages_1based") or []:
+            try:
+                blank_pages.add(int(bp))
+            except (TypeError, ValueError):
+                pass
+        pages_meta = m_extra.get("pages_meta")
+        if isinstance(pages_meta, dict):
+            for p1_s, pmeta in pages_meta.items():
+                if isinstance(pmeta, dict) and pmeta.get("is_blank"):
+                    try:
+                        blank_pages.add(int(p1_s))
+                    except (TypeError, ValueError):
+                        pass
+
+    flowcharts_by_page: dict[int, list[str]] = {}
+
+    def _add_fc(p_val: Any, rel_val: Any) -> None:
+        if not isinstance(rel_val, str) or not rel_val.strip():
+            return
+        try:
+            p1 = int(p_val)
+        except (TypeError, ValueError):
+            return
+        rel = rel_val.strip()
+        norm = _normalize_asset_rel(rel)
+        bucket = flowcharts_by_page.setdefault(p1, [])
+        if all(_normalize_asset_rel(x) != norm for x in bucket):
+            bucket.append(rel)
+
+    for fc_item in m_extra.get("flowchart_pages") or []:
+        if isinstance(fc_item, dict):
+            _add_fc(fc_item.get("page_1based"), fc_item.get("flowchart_asset_vi"))
+    pages_meta = m_extra.get("pages_meta")
+    if isinstance(pages_meta, dict):
+        for p1_s, pmeta in pages_meta.items():
+            if isinstance(pmeta, dict):
+                _add_fc(p1_s, pmeta.get("flowchart_asset_vi"))
+    return blank_pages, flowcharts_by_page
+
+
+def normalize_endnotes(endnotes: Sequence[Any]) -> list[tuple[str, str]]:
+    """Normalizes ``sidecars.endnotes`` entries into ``(anchor_base_id, raw_html_or_text)`` tuples."""
+    items: list[tuple[str, str]] = []
+    for idx, entry in enumerate(endnotes or [], start=1):
+        if isinstance(entry, dict):
+            txt = str(entry.get("text_vi") or entry.get("text_en") or "").strip()
+            aid = str(entry.get("id") or f"endnote-{idx}").strip() or f"endnote-{idx}"
+        else:
+            txt = str(entry or "").strip()
+            aid = f"endnote-{idx}"
+        if txt:
+            items.append((aid, txt))
+    return items
+
+
 def materialize_tier1_figures(
     unit_dir: Path,
     sidecars: dict[str, Any],
     workspace_root: Path | None = None,
     force_regen: bool = False,
 ) -> dict[str, Path]:
-    """Renders any Tier-1 figure specs in ``sidecars.json`` to 300-DPI sRGB PNGs."""
+    """Renders any Tier-1 figure specs in ``sidecars.json`` to 300-DPI sRGB PNGs.
+
+    Never overwrites any asset listed in ``sidecars.raw_extra.frozen_assets``,
+    even when ``force_regen=True``.
+    """
     rendered: dict[str, Path] = {}
     figures = sidecars.get("figures")
     if not isinstance(figures, list):
         return rendered
+    frozen_keys = _collect_frozen_asset_keys(sidecars)
     ws_root = Path(workspace_root) if workspace_root is not None else unit_dir
     for spec in figures:
         if not isinstance(spec, dict):
@@ -631,10 +809,11 @@ def materialize_tier1_figures(
         fig_id = str(spec.get("fig_id") or "").strip()
         if not fig_id:
             continue
-        out_rel = spec.get("out_relpath") or f"assets/{fig_id}_vi.png"
-        out_png = unit_dir / str(out_rel)
-        if force_regen or not out_png.is_file():
-            render_tier1_figure(spec, out_png, ws_root)
+        out_rel = str(spec.get("out_relpath") or f"assets/{fig_id}_vi.png")
+        out_png = unit_dir / out_rel
+        if not _is_frozen_tier1_asset(unit_dir, out_rel, out_png, frozen_keys):
+            if force_regen or not out_png.is_file():
+                render_tier1_figure(spec, out_png, ws_root)
         if out_png.is_file():
             rendered[fig_id] = out_png
     return rendered
@@ -740,9 +919,18 @@ def load_unit_ir(unit_dir: Path | str, workspace_root: Path | None = None) -> di
         reading_order = list(batch_order)
 
     page_slots_by_uid: dict[str, dict[str, Any]] = {}
-    for slot in manifest.get("page_slots") or []:
-        if isinstance(slot, dict) and slot.get("uid"):
-            page_slots_by_uid[str(slot["uid"])] = slot
+    _index_page_slots(manifest.get("page_slots") or [], page_slots_by_uid)
+
+    manifest_extra = manifest.get("raw_extra") if isinstance(manifest.get("raw_extra"), dict) else {}
+    raw_theme = manifest_extra.get("theme")
+    unit_theme_override: dict[str, Any] | None = (
+        copy.deepcopy(raw_theme) if isinstance(raw_theme, dict) and raw_theme else None
+    )
+    raw_endnotes = sidecars.get("endnotes")
+    endnotes: list[Any] = list(raw_endnotes) if isinstance(raw_endnotes, list) else []
+    sc_extra = sidecars.get("raw_extra") if isinstance(sidecars.get("raw_extra"), dict) else {}
+    raw_frozen = sc_extra.get("frozen_assets")
+    frozen_assets: list[Any] = list(raw_frozen) if isinstance(raw_frozen, list) else []
 
     callout_containers: list[dict[str, Any]] = [
         c for c in (manifest.get("callout_containers") or []) if isinstance(c, dict)
@@ -806,6 +994,9 @@ def load_unit_ir(unit_dir: Path | str, workspace_root: Path | None = None) -> di
         "references_en": references_en,
         "xrefs": [x for x in (manifest.get("xrefs") or []) if isinstance(x, dict)],
         "sidecars": sidecars,
+        "endnotes": endnotes,
+        "frozen_assets": frozen_assets,
+        "unit_theme_override": unit_theme_override,
         "eq_vi_map": eq_vi_map,
         "tier1_rendered": tier1_rendered,
         "title_en": title_en,

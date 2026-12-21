@@ -27,8 +27,10 @@ import pymupdf
 from booktranslate_core._render_common import (
     FONT_TIMES,
     FONT_TIMES_ITALIC,
+    JAFFE_LEGACY_CLASS_MAP,
     audit_pdf,
     clean_bookmarks,
+    collect_legacy_semantic_metadata,
     ensure_srgb_image_file,
     expand_inline_equations,
     extract_theme_colors,
@@ -40,6 +42,7 @@ from booktranslate_core._render_common import (
     linkify_xrefs,
     load_unit_ir,
     normalize_cell_spans,
+    normalize_endnotes,
     parse_unit_slug,
     plain_text,
     prepare_reference_anchors,
@@ -284,6 +287,77 @@ div.callout-card {{
 div.callout-card.warning_box {{
   background: #fce8e6;
   border-left-color: #c0392b;
+}}
+div.callout-card.jaffe-eras-box {{
+  background: #e8f4fa;
+  border-left: 3.5pt solid #0085c0;
+}}
+div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
+  background: #f4eef8;
+  border-left: 3.5pt solid #5b2c6f;
+}}
+h2.sec-h1.jaffe-procedure-title {{
+  background: #007087;
+  color: #ffffff;
+  border-top: none;
+  border-radius: 3pt;
+  padding: 5pt 9pt;
+}}
+h3.sec-h2.jaffe-anesthetic-banner {{
+  background: #007087;
+  color: #ffffff;
+  font-style: normal;
+  border-left: 4pt solid #005061;
+  padding: 4pt 8pt;
+  border-radius: 2pt;
+}}
+h3.sec-h2.jaffe-surgical-banner {{
+  background: #9eba3d;
+  color: #161616;
+  font-style: normal;
+  border-left: 4pt solid #6c8222;
+  padding: 4pt 8pt;
+  border-radius: 2pt;
+}}
+h3.sec-h2.jaffe-phase-header {{
+  background: #ea803a;
+  color: #161616;
+  font-style: normal;
+  border-left: 4pt solid #b8581a;
+  padding: 3.5pt 8pt;
+  border-radius: 2pt;
+}}
+h3.sec-h2.block-at-a-glance-hdr {{
+  color: #5b2c6f;
+  font-style: normal;
+  border-bottom: 1.2pt solid #5b2c6f;
+  padding-bottom: 2pt;
+}}
+figure.flowchart-fig img {{
+  max-width: 100%;
+  max-height: 220mm;
+}}
+div.endnotes-section {{
+  margin-top: 13pt;
+  padding-top: 6pt;
+  border-top: 1pt solid #b2b6be;
+}}
+h2.endnotes-hdr {{
+  font-family: Arial, "Segoe UI", sans-serif;
+  font-size: 11pt;
+  font-weight: 700;
+  color: {theme["dark"]};
+  letter-spacing: 0.04em;
+  margin: 4pt 0 4.5pt 0;
+  break-after: avoid;
+  page-break-after: avoid;
+}}
+p.endnote-item {{
+  font-size: 9.4pt;
+  line-height: 1.38;
+  color: #2b2b2b;
+  margin: 0 0 3pt 0;
+  text-align: left;
 }}
 div.callout-card-hdr {{
   font-family: Arial, "Segoe UI", sans-serif;
@@ -608,12 +682,17 @@ def _assemble_reflow_html(
 ) -> dict[str, Any]:
     unit_dir: Path = ir["unit_dir"]
     slug: str = ir["slug"]
-    theme = extract_theme_colors(profile)
+    theme = extract_theme_colors(
+        profile,
+        unit_theme_override=ir.get("unit_theme_override"),
+    )
     units_by_uid: dict[str, dict[str, Any]] = ir["units_by_uid"]
     absorbed = ir["absorbed_split_targets"]
     eq_vi_map = ir["eq_vi_map"]
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
+    endnote_items = normalize_endnotes(ir.get("endnotes") or [])
+    blank_pages, flowcharts_by_page = collect_legacy_semantic_metadata(ir["manifest"], profile)
 
     unit_kind, unit_num = parse_unit_slug(slug)
     title_vi = ir["title_vi"]
@@ -624,8 +703,18 @@ def _assemble_reflow_html(
     else:
         full_title = title_vi
 
-    # Filter linear reading order (skipping absorbed ||SPLIT|| continuation targets)
-    ordered_uids = [uid for uid in ir["reading_order"] if uid not in absorbed and uid in units_by_uid]
+    # Filter linear reading order (skipping absorbed ||SPLIT|| continuation targets and blank pages)
+    ordered_uids: list[str] = []
+    for uid in ir["reading_order"]:
+        if uid in absorbed or uid not in units_by_uid:
+            continue
+        u_obj = units_by_uid[uid]
+        u_extra = u_obj.get("raw_extra") if isinstance(u_obj.get("raw_extra"), dict) else {}
+        if u_extra.get("is_blank") is True:
+            continue
+        if blank_pages and int(u_obj.get("page_1based") or 1) in blank_pages:
+            continue
+        ordered_uids.append(uid)
 
     # Map callout containers by first unit UID + track all member UIDs & KP anchor parity
     container_by_first_uid: dict[str, dict[str, Any]] = {}
@@ -651,7 +740,7 @@ def _assemble_reflow_html(
                 body_kp_nums.add(int(bnum))
 
     # Pre-scan anchors for sections, figures, tables, and deduplicated references
-    used_ids: set[str] = {"ch-top", "refs-top"}
+    used_ids: set[str] = {"ch-top", "endnotes-top", "refs-top"}
 
     def unique_id(base: str) -> str:
         cand = re.sub(r"[^a-zA-Z0-9_-]+", "-", base).strip("-") or "anchor"
@@ -745,6 +834,37 @@ def _assemble_reflow_html(
             body_parts.append("</ul>")
             in_ul = False
 
+    emitted_fc_keys: set[str] = set()
+
+    def _emit_flowchart_asset(fc_rel: str) -> None:
+        nonlocal figures_rendered
+        norm_key = fc_rel.strip().replace("\\", "/").lower()
+        if not norm_key or norm_key in emitted_fc_keys:
+            return
+        raw_p = Path(fc_rel) if Path(fc_rel).is_absolute() else (unit_dir / fc_rel)
+        if not raw_p.is_file():
+            return
+        img_p = ensure_srgb_image_file(raw_p, srgb_cache_dir)
+        emitted_fc_keys.add(norm_key)
+        body_parts.append('<figure class="book-fig flowchart-fig">')
+        body_parts.append(f'  <img src="{img_p.resolve().as_uri()}" alt="{html.escape(img_p.stem)}"/>')
+        body_parts.append("</figure>")
+        figures_rendered += 1
+
+    def _emit_flowchart_figures_for_page(p1: int) -> None:
+        if p1 in blank_pages:
+            return
+        fc_list = flowcharts_by_page.get(p1)
+        if not fc_list:
+            return
+        has_pending = any(
+            fc.strip().replace("\\", "/").lower() not in emitted_fc_keys for fc in fc_list
+        )
+        if has_pending:
+            close_ul()
+            for fc_rel in fc_list:
+                _emit_flowchart_asset(fc_rel)
+
     idx = 0
     n_uids = len(ordered_uids)
     while idx < n_uids:
@@ -754,6 +874,14 @@ def _assemble_reflow_html(
             continue
         u = units_by_uid[uid]
         ek = str(u.get("kind") or "paragraph")
+        u_extra = u.get("raw_extra") if isinstance(u.get("raw_extra"), dict) else {}
+        legacy_kind = str(u_extra.get("legacy_kind") or "").strip().lower()
+        u_p1 = int(u.get("page_1based") or 1)
+        _emit_flowchart_figures_for_page(u_p1)
+        unit_fc = u_extra.get("flowchart_asset_vi")
+        if isinstance(unit_fc, str) and unit_fc.strip():
+            close_ul()
+            _emit_flowchart_asset(unit_fc)
 
         if ek in ("chapter_title", "chapter_banner", "chapter_authors", "vector_label", "flowchart_node"):
             rendered_uids.add(uid)
@@ -790,7 +918,16 @@ def _assemble_reflow_html(
                 body_parts.append('  </div>')
                 body_parts.append('</div>')
             else:
-                body_parts.append(f'<div class="callout-card {html.escape(ckind)}">')
+                extra_cls = ""
+                if ckind == "block_at_a_glance":
+                    extra_cls = " block-at-a-glance"
+                elif any(
+                    str(((units_by_uid[m].get("raw_extra") or {}).get("legacy_kind") or "")).strip().lower() == "eras_box"
+                    for m in m_uids
+                    if isinstance(units_by_uid[m].get("raw_extra"), dict)
+                ):
+                    extra_cls = " jaffe-eras-box"
+                body_parts.append(f'<div class="callout-card {html.escape(ckind)}{extra_cls}">')
                 body_parts.append(f'  <div class="callout-card-hdr">{html.escape(ctitle)}</div>')
                 for muid in m_uids:
                     mu = units_by_uid[muid]
@@ -817,6 +954,10 @@ def _assemble_reflow_html(
                 "section_h2": ("h3", "sec-h2"),
                 "section_h3": ("h4", "sec-h3"),
             }[ek]
+            if legacy_kind in JAFFE_LEGACY_CLASS_MAP:
+                cls = f"{cls} {JAFFE_LEGACY_CLASS_MAP[legacy_kind]}"
+            elif legacy_kind == "block_at_a_glance_hdr":
+                cls = f"{cls} block-at-a-glance-hdr"
             body_parts.append(f'<{tg} class="{cls}"{id_attr}>{h_html}</{tg}>')
             rendered_uids.add(uid)
             idx += 1
@@ -933,7 +1074,13 @@ def _assemble_reflow_html(
             close_ul()
             c_html = _fmt_inline(str(u.get("vi") or u.get("en") or ""))
             if c_html:
-                body_parts.append(f'<div class="callout-card"><p class="body-p">{c_html}</p></div>')
+                if legacy_kind == "eras_box":
+                    body_parts.append('<div class="callout-card jaffe-eras-box">')
+                    body_parts.append('  <div class="callout-card-hdr">ERAS</div>')
+                    body_parts.append(f'  <p class="body-p">{c_html}</p>')
+                    body_parts.append('</div>')
+                else:
+                    body_parts.append(f'<div class="callout-card"><p class="body-p">{c_html}</p></div>')
             rendered_uids.add(uid)
             idx += 1
             continue
@@ -985,6 +1132,19 @@ def _assemble_reflow_html(
         idx += 1
 
     close_ul()
+
+    for fc_p1 in sorted(flowcharts_by_page):
+        _emit_flowchart_figures_for_page(fc_p1)
+
+    # Endnotes strictly before REFERENCES (e.g., morgan_7th endnotes_vi.json)
+    if endnote_items:
+        toc_entries.append((2, "Chú thích cuối chương", "endnotes-top"))
+        body_parts.append('<div class="endnotes-section" id="endnotes-top">')
+        body_parts.append('  <h2 class="endnotes-hdr">CHÚ THÍCH CUỐI CHƯƠNG</h2>')
+        for en_base_id, en_raw in endnote_items:
+            en_aid = unique_id(en_base_id)
+            body_parts.append(f'  <p class="endnote-item" id="{en_aid}">{_fmt_inline(en_raw)}</p>')
+        body_parts.append("</div>")
 
     # Trailing Verbatim English REFERENCES (9pt hanging indent)
     if ref_items:

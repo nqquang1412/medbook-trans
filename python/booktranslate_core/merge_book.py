@@ -59,19 +59,36 @@ def _natural_slug_key(slug: str) -> tuple[int, int, str]:
 def _discover_toc_and_units(
     book_dir: Path,
     profile: dict[str, Any],
+    output_dir: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Path], Path]:
-    """Loads ``book_toc.json`` (or auto-discovers units) and locates each completed unit dir."""
-    out_dir = book_dir / "output"
+    """Loads ``book_manifest.json`` / ``book_toc.json`` (or auto-discovers units) in output dir."""
+    explicit_out = output_dir is not None
+    out_dir = Path(output_dir) if explicit_out else (book_dir / "output")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if explicit_out:
+        toc_candidates: tuple[Path, ...] = (
+            out_dir / "book_manifest.json",
+            book_dir / "raw" / "book_toc.json",
+            book_dir / "book_toc.json",
+        )
+        search_bases: tuple[Path, ...] = (out_dir,)
+    else:
+        toc_candidates = (
+            book_dir / "raw" / "book_toc.json",
+            book_dir / "book_toc.json",
+            out_dir / "book_manifest.json",
+        )
+        search_bases = (out_dir, book_dir)
+
     toc_data: dict[str, Any] | None = None
-    for cand in (book_dir / "raw" / "book_toc.json", book_dir / "book_toc.json"):
+    for cand in toc_candidates:
         if cand.is_file():
             toc_data = json.loads(cand.read_text(encoding="utf-8"))
             break
 
     def _find_unit_dir(slug: str) -> Path | None:
-        for base in (out_dir, book_dir):
+        for base in search_bases:
             p = base / slug
             if p.is_dir() and (
                 (p / "layout_manifest.json").is_file()
@@ -85,6 +102,15 @@ def _discover_toc_and_units(
 
     ordered_units: list[dict[str, Any]] = []
     unit_dirs: dict[str, Path] = {}
+    excluded_dir_names = {
+        "raw",
+        "output",
+        "output_migrated",
+        "output_legacy_archive",
+        "tools",
+        "legacy_tools",
+        "profile_hooks",
+    }
 
     if toc_data and isinstance(toc_data.get("units"), list):
         for u in toc_data["units"]:
@@ -104,11 +130,11 @@ def _discover_toc_and_units(
             "units": [],
         }
         seen: set[str] = set()
-        for base in (out_dir, book_dir):
+        for base in search_bases:
             if not base.is_dir():
                 continue
             for child in sorted(base.iterdir(), key=lambda p: _natural_slug_key(p.name)):
-                if not child.is_dir() or child.name in ("raw", "output") or child.name in seen:
+                if not child.is_dir() or child.name in excluded_dir_names or child.name in seen:
                     continue
                 if _find_unit_dir(child.name) is None:
                     continue
@@ -678,6 +704,7 @@ def merge_full_book(
     profile: dict[str, Any],
     variants: list[str] | None = None,
     audit: bool = True,
+    output_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Merges completed units in TOC order into canonical full-book deliverables & runs final audit."""
     requested_raw = variants if variants is not None else profile.get("deliverables", [])
@@ -688,7 +715,9 @@ def merge_full_book(
     if not bdir.is_dir():
         raise FileNotFoundError(f"Book directory not found: {bdir}")
 
-    toc_data, ordered_units, unit_dirs, out_dir = _discover_toc_and_units(bdir, resolved_profile)
+    toc_data, ordered_units, unit_dirs, out_dir = _discover_toc_and_units(
+        bdir, resolved_profile, output_dir=output_dir
+    )
     book_id = str(resolved_profile["book_id"])
 
     deliverables_res: dict[str, Any] = {}

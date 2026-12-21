@@ -15,10 +15,13 @@ import tempfile
 from typing import Any
 
 from booktranslate_core._render_common import (
+    JAFFE_LEGACY_CLASS_MAP,
     audit_epub_archive,
+    collect_legacy_semantic_metadata,
     ensure_srgb_image_file,
     expand_inline_equations,
     extract_theme_colors,
+    get_unit_theme_override,
     heading_html,
     join_split,
     linkify_citations,
@@ -26,6 +29,7 @@ from booktranslate_core._render_common import (
     load_shared_epub_builder,
     load_unit_ir,
     normalize_cell_spans,
+    normalize_endnotes,
     parse_unit_slug,
     plain_text,
     prepare_reference_anchors,
@@ -52,10 +56,13 @@ _CALLOUT_TITLES_VI: dict[str, str] = {
 }
 
 
-def build_epub_css(profile: dict[str, Any]) -> str:
+def build_epub_css(
+    profile: dict[str, Any],
+    unit_theme_override: dict[str, Any] | None = None,
+) -> str:
     """Combines shared EPUB 3 base CSS with the resolved book profile palette."""
     epub_mod = load_shared_epub_builder()
-    theme = extract_theme_colors(profile)
+    theme = extract_theme_colors(profile, unit_theme_override=unit_theme_override)
     return (
         str(epub_mod.DEFAULT_EPUB_CSS)
         + f"""
@@ -162,6 +169,74 @@ div.callout-card {{
 div.callout-card.warning_box {{
   background: #fce8e6;
   border-left-color: #c0392b;
+}}
+div.callout-card.jaffe-eras-box {{
+  background: #e8f4fa;
+  border-left: 4px solid #0085c0;
+}}
+div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
+  background: #f4eef8;
+  border-left: 4px solid #5b2c6f;
+}}
+h2.sec-h1.jaffe-procedure-title {{
+  background: #007087;
+  color: #ffffff;
+  border-top: none;
+  border-radius: 4px;
+  padding: 0.35em 0.65em;
+}}
+h3.sec-h2.jaffe-anesthetic-banner {{
+  background: #007087;
+  color: #ffffff;
+  font-style: normal;
+  border-left: 5px solid #005061;
+  padding: 0.3em 0.6em;
+  border-radius: 3px;
+}}
+h3.sec-h2.jaffe-surgical-banner {{
+  background: #9eba3d;
+  color: #161616;
+  font-style: normal;
+  border-left: 5px solid #6c8222;
+  padding: 0.3em 0.6em;
+  border-radius: 3px;
+}}
+h3.sec-h2.jaffe-phase-header {{
+  background: #ea803a;
+  color: #161616;
+  font-style: normal;
+  border-left: 5px solid #b8581a;
+  padding: 0.28em 0.6em;
+  border-radius: 3px;
+}}
+h3.sec-h2.block-at-a-glance-hdr {{
+  color: #5b2c6f;
+  font-style: normal;
+  border-bottom: 1.5px solid #5b2c6f;
+  padding-bottom: 0.15em;
+}}
+figure.flowchart-fig img {{
+  max-width: 100%;
+  height: auto;
+}}
+div.endnotes-section {{
+  margin-top: 1.2em;
+  padding-top: 0.5em;
+  border-top: 1px solid #b2b6be;
+}}
+h2.endnotes-hdr {{
+  font-family: -apple-system, "Segoe UI", Arial, sans-serif;
+  font-size: 1.08em;
+  font-weight: 700;
+  color: {theme["dark"]};
+  letter-spacing: 0.04em;
+  margin: 0.3em 0 0.45em;
+}}
+p.endnote-item {{
+  font-size: 0.9em;
+  line-height: 1.44;
+  color: #2b2b2b;
+  margin: 0 0 0.35em;
 }}
 div.callout-card-hdr {{
   font-family: -apple-system, "Segoe UI", Arial, sans-serif;
@@ -372,7 +447,8 @@ def assemble_epub_chapter_doc(
     udir = Path(unit_dir)
     ir = load_unit_ir(udir, workspace_root=workspace_root)
     slug = ir["slug"]
-    theme = extract_theme_colors(resolved_profile)
+    unit_theme_override = ir.get("unit_theme_override")
+    theme = extract_theme_colors(resolved_profile, unit_theme_override=unit_theme_override)
 
     cache_dir = srgb_cache_dir if srgb_cache_dir is not None else (udir / ".epub_srgb_cache")
     units_by_uid = ir["units_by_uid"]
@@ -380,6 +456,8 @@ def assemble_epub_chapter_doc(
     eq_vi_map = ir["eq_vi_map"]
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
+    endnote_items = normalize_endnotes(ir.get("endnotes") or [])
+    blank_pages, flowcharts_by_page = collect_legacy_semantic_metadata(ir["manifest"], resolved_profile)
 
     unit_kind, unit_num = parse_unit_slug(slug)
     title_vi = ir["title_vi"]
@@ -390,7 +468,17 @@ def assemble_epub_chapter_doc(
     else:
         full_title = title_vi
 
-    ordered_uids = [uid for uid in ir["reading_order"] if uid not in absorbed and uid in units_by_uid]
+    ordered_uids: list[str] = []
+    for uid in ir["reading_order"]:
+        if uid in absorbed or uid not in units_by_uid:
+            continue
+        u_obj = units_by_uid[uid]
+        u_extra = u_obj.get("raw_extra") if isinstance(u_obj.get("raw_extra"), dict) else {}
+        if u_extra.get("is_blank") is True:
+            continue
+        if blank_pages and int(u_obj.get("page_1based") or 1) in blank_pages:
+            continue
+        ordered_uids.append(uid)
 
     container_by_first_uid: dict[str, dict[str, Any]] = {}
     container_member_uids: set[str] = set()
@@ -414,7 +502,7 @@ def assemble_epub_chapter_doc(
             for bnum in raw_ex["kp_badges"]:
                 body_kp_nums.add(int(bnum))
 
-    used_ids: set[str] = {"ch-top", "refs-top"}
+    used_ids: set[str] = {"ch-top", "endnotes-top", "refs-top"}
 
     def unique_id(base: str) -> str:
         cand = re.sub(r"[^a-zA-Z0-9_-]+", "-", base).strip("-") or "anchor"
@@ -511,7 +599,12 @@ def assemble_epub_chapter_doc(
             break
 
     parts: list[str] = []
-    parts.append('<div class="ch-banner-box" id="ch-top">')
+    banner_style = (
+        f' style="background:{theme["primary"]};border-bottom-color:{theme["dark"]};"'
+        if unit_theme_override
+        else ""
+    )
+    parts.append(f'<div class="ch-banner-box" id="ch-top"{banner_style}>')
     if unit_kind == "chapter" and unit_num is not None:
         parts.append(f'  <div class="ch-kicker">CHƯƠNG {unit_num}</div>')
     elif unit_kind == "appendix" and unit_num is not None:
@@ -532,6 +625,33 @@ def assemble_epub_chapter_doc(
             parts.append("</ul>")
             in_ul = False
 
+    emitted_fc_keys: set[str] = set()
+
+    def _emit_flowchart_asset(fc_rel: str) -> None:
+        norm_key = fc_rel.strip().replace("\\", "/").lower()
+        if not norm_key or norm_key in emitted_fc_keys:
+            return
+        raw_p = Path(fc_rel) if Path(fc_rel).is_absolute() else (udir / fc_rel)
+        if not raw_p.is_file():
+            return
+        img_p = ensure_srgb_image_file(raw_p, cache_dir)
+        ep_name = _register_epub_image(img_p)
+        emitted_fc_keys.add(norm_key)
+        parts.append('<figure class="book-fig flowchart-fig">')
+        parts.append(f'  <img src="images/{html.escape(ep_name, quote=True)}" alt="{html.escape(img_p.stem, quote=True)}"/>')
+        parts.append("</figure>")
+
+    def _emit_flowchart_figures_for_page(p1: int) -> None:
+        if p1 in blank_pages:
+            return
+        fc_list = flowcharts_by_page.get(p1)
+        if not fc_list:
+            return
+        if any(fc.strip().replace("\\", "/").lower() not in emitted_fc_keys for fc in fc_list):
+            close_ul()
+            for fc_rel in fc_list:
+                _emit_flowchart_asset(fc_rel)
+
     idx = 0
     n_uids = len(ordered_uids)
     while idx < n_uids:
@@ -541,6 +661,13 @@ def assemble_epub_chapter_doc(
             continue
         u = units_by_uid[uid]
         ek = str(u.get("kind") or "paragraph")
+        u_extra = u.get("raw_extra") if isinstance(u.get("raw_extra"), dict) else {}
+        legacy_kind = str(u_extra.get("legacy_kind") or "").strip().lower()
+        _emit_flowchart_figures_for_page(int(u.get("page_1based") or 1))
+        unit_fc = u_extra.get("flowchart_asset_vi")
+        if isinstance(unit_fc, str) and unit_fc.strip():
+            close_ul()
+            _emit_flowchart_asset(unit_fc)
 
         if ek in ("chapter_title", "chapter_banner", "chapter_authors", "vector_label", "flowchart_node"):
             rendered_uids.add(uid)
@@ -574,7 +701,16 @@ def assemble_epub_chapter_doc(
                 parts.append("  </div>")
                 parts.append("</div>")
             else:
-                parts.append(f'<div class="callout-card {html.escape(ckind)}">')
+                extra_cls = ""
+                if ckind == "block_at_a_glance":
+                    extra_cls = " block-at-a-glance"
+                elif any(
+                    str(((units_by_uid[m].get("raw_extra") or {}).get("legacy_kind") or "")).strip().lower() == "eras_box"
+                    for m in m_uids
+                    if isinstance(units_by_uid[m].get("raw_extra"), dict)
+                ):
+                    extra_cls = " jaffe-eras-box"
+                parts.append(f'<div class="callout-card {html.escape(ckind)}{extra_cls}">')
                 parts.append(f'  <div class="callout-card-hdr">{html.escape(ctitle)}</div>')
                 for muid in m_uids:
                     mu = units_by_uid[muid]
@@ -600,7 +736,16 @@ def assemble_epub_chapter_doc(
                 "section_h2": ("h3", "sec-h2"),
                 "section_h3": ("h4", "sec-h3"),
             }[ek]
-            parts.append(f'<{tg} class="{cls}"{id_attr}>{h_html}</{tg}>')
+            if legacy_kind in JAFFE_LEGACY_CLASS_MAP:
+                cls = f"{cls} {JAFFE_LEGACY_CLASS_MAP[legacy_kind]}"
+            elif legacy_kind == "block_at_a_glance_hdr":
+                cls = f"{cls} block-at-a-glance-hdr"
+            sec_style = (
+                f' style="color:{theme["dark"]};border-top-color:{theme["primary"]};"'
+                if (unit_theme_override and ek == "section_h1" and legacy_kind not in JAFFE_LEGACY_CLASS_MAP)
+                else ""
+            )
+            parts.append(f'<{tg} class="{cls}"{id_attr}{sec_style}>{h_html}</{tg}>')
             rendered_uids.add(uid)
             idx += 1
             continue
@@ -713,7 +858,13 @@ def assemble_epub_chapter_doc(
             close_ul()
             c_html = _fmt_inline(str(u.get("vi") or u.get("en") or ""))
             if c_html:
-                parts.append(f'<div class="callout-card"><p>{c_html}</p></div>')
+                if legacy_kind == "eras_box":
+                    parts.append('<div class="callout-card jaffe-eras-box">')
+                    parts.append('  <div class="callout-card-hdr">ERAS</div>')
+                    parts.append(f"  <p>{c_html}</p>")
+                    parts.append("</div>")
+                else:
+                    parts.append(f'<div class="callout-card"><p>{c_html}</p></div>')
             rendered_uids.add(uid)
             idx += 1
             continue
@@ -758,6 +909,17 @@ def assemble_epub_chapter_doc(
         idx += 1
 
     close_ul()
+
+    for fc_p1 in sorted(flowcharts_by_page):
+        _emit_flowchart_figures_for_page(fc_p1)
+
+    if endnote_items:
+        parts.append('<div class="endnotes-section" id="endnotes-top">')
+        parts.append('  <h2 class="endnotes-hdr">CHÚ THÍCH CUỐI CHƯƠNG</h2>')
+        for en_base_id, en_raw in endnote_items:
+            en_aid = unique_id(en_base_id)
+            parts.append(f'  <p class="endnote-item" id="{en_aid}">{_fmt_inline(en_raw)}</p>')
+        parts.append("</div>")
 
     if ref_items:
         parts.append('<div class="ref-section" id="refs-top">')
@@ -811,7 +973,7 @@ def build_epub_unit(
             author=author,
             chapters=[doc_obj],
             book_uid=f"urn:medbook:{resolved_profile['book_id']}:{slug}",
-            css_text=build_epub_css(resolved_profile),
+            css_text=build_epub_css(resolved_profile, unit_theme_override=get_unit_theme_override(udir)),
             language="vi",
         )
 
