@@ -1114,3 +1114,252 @@ print("MOCK_EPUB_BUILT", flush=True)
     assert res_only["error"] and "XML validation failed" in res_only["error"]
     assert any(entry["variant"] == "epub3_lite" and entry["status"] == "FAIL" for entry in res_only["logs"])
 
+
+def test_workflow_gen_honors_lite_epub_arg_and_concurrency_cap_8(tmp_path: Path):
+    # Case 1: Profile includes epub3_lite, but args["lite_epub"]=False MUST exclude it
+    # and concurrency=8 with 8 units MUST launch all 8 workers (not clamped to 6).
+    book_dir = tmp_path / "wf_lite_false_book"
+    slugs = [f"ch{i:02d}" for i in range(1, 9)]
+    script_path = _prepare_generated_workflow_book(
+        book_dir,
+        slugs=slugs,
+        deliverables=["pdf_reflow_a4", "epub3", "epub3_lite"],
+    )
+
+    seen_worker_counts: list[int] = []
+    built_deliverables: list[tuple[str, list[str]]] = []
+    merged_variants: list[list[str]] = []
+
+    async def _agent_write_vi(**kwargs: Any) -> dict[str, Any]:
+        role = str(kwargs.get("role", ""))
+        slug = role.split()[-1]
+        udir = book_dir / "output" / slug
+        (udir / "batches" / "batch_01_vi.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "slug": slug,
+                    "batch_id": "batch_01",
+                    "units": [
+                        {
+                            "uid": f"{slug}_u_0001",
+                            "kind": "paragraph",
+                            "page_1based": 1,
+                            "en": "Administer propofol 2 mg/kg IV to the patient.",
+                            "vi": "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân.",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "PASS"}
+
+    def _mock_build(slug: str, _profile: dict[str, Any], deliverables: list[str] | None = None) -> dict[str, Any]:
+        active = list(deliverables or [])
+        built_deliverables.append((slug, active))
+        udir = book_dir / "output" / slug
+        (udir / "reflow_audit.json").write_text(
+            json.dumps({"pass": True, "noto_fonts": [], "roundtrip_vi_ok": True}),
+            encoding="utf-8",
+        )
+        # Intentionally omit lite_epub_path when lite_epub=False to prove verify_completed_unit honors effective_deliverables
+        ep_audit: dict[str, Any] = {"pass": True, "noto_fonts": [], "xml_ok": True}
+        if "epub3_lite" in active:
+            ep_audit["lite_epub_path"] = str(udir / f"{slug}_Reader_Lite.epub")
+        (udir / "epub_audit.json").write_text(json.dumps(ep_audit), encoding="utf-8")
+        return {"ok": True}
+
+    def _mock_merge(_bdir: Path, _prof: dict[str, Any], variants: list[str] | None = None, audit: bool = True) -> dict[str, Any]:
+        merged_variants.append(list(variants or []))
+        return {"audit_pass": True, "variants": list(variants or []), "audit": audit}
+
+    async def _recording_parallel(items: list[Any], fn: Any) -> list[Any]:
+        seen_worker_counts.append(len(items))
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    summary, _ = _exec_generated_workflow(
+        script_path,
+        wf_args={"units": "all", "concurrency": 8, "lite_epub": False, "lpt_order": True, "skip_merge": False},
+        agent_fn=_agent_write_vi,
+        extra_overrides={
+            "parallel": _recording_parallel,
+            "build_unit_deliverables": _mock_build,
+            "merge_full_book": _mock_merge,
+        },
+    )
+
+    assert summary["stopped_reason"] == "COMPLETED"
+    assert len(summary["passed_slugs"]) == 8
+    assert seen_worker_counts == [8], f"Expected concurrency=8 workers, got {seen_worker_counts}"
+    assert built_deliverables and all(d == ["pdf_reflow_a4", "epub3"] for _, d in built_deliverables)
+    assert merged_variants == [["pdf_reflow_a4", "epub3"]]
+
+    # Case 2: Profile omits epub3_lite, args["lite_epub"]=True adds it, and concurrency=12 clamps to 8
+    book_dir2 = tmp_path / "wf_lite_true_book"
+    slugs2 = [f"ch{i:02d}" for i in range(1, 11)]
+    script_path2 = _prepare_generated_workflow_book(
+        book_dir2,
+        slugs=slugs2,
+        deliverables=["pdf_reflow_a4", "epub3"],
+    )
+    seen_worker_counts2: list[int] = []
+    merged_variants2: list[list[str]] = []
+
+    async def _agent_write_vi2(**kwargs: Any) -> dict[str, Any]:
+        slug = str(kwargs.get("role", "")).split()[-1]
+        udir = book_dir2 / "output" / slug
+        (udir / "batches" / "batch_01_vi.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "slug": slug,
+                    "batch_id": "batch_01",
+                    "units": [
+                        {
+                            "uid": f"{slug}_u_0001",
+                            "kind": "paragraph",
+                            "page_1based": 1,
+                            "en": "Administer propofol 2 mg/kg IV to the patient.",
+                            "vi": "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân.",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return {"status": "PASS"}
+
+    def _mock_build2(slug: str, _profile: dict[str, Any], deliverables: list[str] | None = None) -> dict[str, Any]:
+        active = list(deliverables or [])
+        assert "epub3_lite" in active
+        udir = book_dir2 / "output" / slug
+        (udir / "reflow_audit.json").write_text(
+            json.dumps({"pass": True, "noto_fonts": [], "roundtrip_vi_ok": True}),
+            encoding="utf-8",
+        )
+        (udir / "epub_audit.json").write_text(
+            json.dumps({"pass": True, "noto_fonts": [], "xml_ok": True, "lite_epub_path": "ok.epub"}),
+            encoding="utf-8",
+        )
+        return {"ok": True}
+
+    async def _recording_parallel2(items: list[Any], fn: Any) -> list[Any]:
+        seen_worker_counts2.append(len(items))
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    summary2, _ = _exec_generated_workflow(
+        script_path2,
+        wf_args={"units": "all", "concurrency": 12, "lite_epub": True, "skip_merge": False},
+        agent_fn=_agent_write_vi2,
+        extra_overrides={
+            "parallel": _recording_parallel2,
+            "build_unit_deliverables": _mock_build2,
+            "merge_full_book": lambda _b, _p, variants=None, audit=True: merged_variants2.append(list(variants or [])) or {"audit_pass": True},
+        },
+    )
+
+    assert summary2["stopped_reason"] == "COMPLETED"
+    assert len(summary2["passed_slugs"]) == 10
+    assert seen_worker_counts2 == [8], f"Expected concurrency=12 to clamp to 8, got {seen_worker_counts2}"
+    assert merged_variants2 == [["pdf_reflow_a4", "epub3", "epub3_lite"]]
+
+
+def test_worker_main_build_unit_invalid_profile_returns_invalid_params(tmp_path: Path):
+    unit_dir = tmp_path / "bad_profile_book" / "output" / "ch01"
+    (unit_dir / "batches").mkdir(parents=True)
+    proc = _spawn_worker_proc()
+    try:
+        resp, _ = _rpc_roundtrip(
+            proc,
+            "r_bad_profile",
+            "build_unit",
+            {
+                "mode": "core",
+                "unit_dir": str(unit_dir),
+                "slug": "ch01",
+                "variants": ["pdf_reflow_a4"],
+                "profile": {
+                    "schema_version": "1.0",
+                    "book_id": "bad_profile_book",
+                    "deliverables": ["pdf_reflow_a4"],
+                    # Missing required fields (title_en, title_vi, source_pdf, pdf_class, geometry, etc.)
+                },
+            },
+        )
+        assert resp["type"] == "error"
+        assert resp["id"] == "r_bad_profile"
+        assert resp["code"] == -32602
+        assert "Invalid profile:" in resp["message"]
+
+        sd, _ = _rpc_roundtrip(proc, "r_sd_bad_prof", "shutdown", {})
+        assert sd["type"] == "response"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def test_legacy_bridge_kills_subprocess_tree_on_unexpected_exception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from booktranslate_core import legacy_bridge
+
+    book_dir = tmp_path / "orphan_guard_book"
+    tools_dir = book_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    script = tools_dir / "build_pdf_1to1.py"
+    script.write_text(
+        """import argparse, time
+p = argparse.ArgumentParser()
+p.add_argument("--unit", required=True)
+p.parse_args()
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+
+    spawned_procs: list[subprocess.Popen[str]] = []
+    real_popen = legacy_bridge.subprocess.Popen
+
+    def _spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        p = real_popen(*args, **kwargs)
+        spawned_procs.append(p)
+        return p
+
+    monkeypatch.setattr(legacy_bridge.subprocess, "Popen", _spy_popen)
+
+    class _ExplodingEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            raise RuntimeError("Simulated unexpected wait failure")
+
+    with pytest.raises(RuntimeError, match="Simulated unexpected wait failure"):
+        legacy_bridge._run_legacy_script(
+            script_path=script,
+            slug="ch01",
+            variant="pdf_1to1",
+            book_dir=book_dir,
+            workspace_root=tmp_path,
+            cancel_event=_ExplodingEvent(),
+            emit_progress=lambda _pct, _stage, _msg: None,
+            pct_start=0,
+            pct_end=100,
+        )
+
+    child_procs = [
+        p
+        for p in spawned_procs
+        if isinstance(p.args, (list, tuple)) and any(str(a) == str(script) for a in p.args)
+    ]
+    assert len(child_procs) == 1
+    assert child_procs[0].poll() is not None, "Child legacy subprocess must be killed in finally block on unexpected error"
+    if os.name == "nt":
+        assert any("taskkill" in str(p.args) for p in spawned_procs)
+

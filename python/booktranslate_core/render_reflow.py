@@ -415,6 +415,7 @@ span.frac {{
 }}
 span.frac > span.num {{ padding: 0 3pt 1.5pt 3pt; border-bottom: 0.75pt solid #161616; }}
 span.frac > span.den {{ padding: 1.5pt 3pt 0 3pt; }}
+.ol, .overline {{ text-decoration: overline; }}
 div.ref-section {{
   margin-top: 15pt;
   padding-top: 6pt;

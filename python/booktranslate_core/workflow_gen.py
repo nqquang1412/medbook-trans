@@ -153,19 +153,20 @@ def ensure_analyzed(slug: str, profile: dict) -> None:
     analyze_unit(unit_pdf=unit_pdf, slug=slug, profile=profile, out_unit_dir=udir, batch_size=5)
 
 
-def build_unit_deliverables(slug: str, profile: dict) -> dict:
+def build_unit_deliverables(slug: str, profile: dict, deliverables: list[str] | None = None) -> dict:
     """Runs single-source `booktranslate_core` renderers for all configured deliverables."""
+    active = list(deliverables) if deliverables is not None else list(DELIVERABLES)
     udir = BOOK_DIR / "output" / slug
     results = {{}}
-    if "pdf_1to1" in DELIVERABLES:
+    if "pdf_1to1" in active:
         results["pdf_1to1"] = build_1to1_unit(udir, profile, workspace_root=WORKSPACE_ROOT)
-    if "pdf_reflow_a4" in DELIVERABLES:
+    if "pdf_reflow_a4" in active:
         results["pdf_reflow_a4"] = build_reflow_unit(udir, profile, workspace_root=WORKSPACE_ROOT)
-    if "epub3" in DELIVERABLES or "epub3_lite" in DELIVERABLES:
+    if "epub3" in active or "epub3_lite" in active:
         results["epub3"] = build_epub_unit(
             udir,
             profile,
-            lite=("epub3_lite" in DELIVERABLES),
+            lite=("epub3_lite" in active),
             workspace_root=WORKSPACE_ROOT,
         )
     return results
@@ -192,18 +193,19 @@ def _qa_layer1_passes(slug: str) -> bool:
     )
 
 
-def verify_completed_unit(slug: str) -> dict | None:
+def verify_completed_unit(slug: str, deliverables: list[str] | None = None) -> dict | None:
     """Strictly verifies Layer-1 QA (0E/0W/0 missing) and deliverable audits on disk."""
+    active = list(deliverables) if deliverables is not None else list(DELIVERABLES)
     udir = BOOK_DIR / "output" / slug
     if not _qa_layer1_passes(slug):
         return None
 
     audit_checks = []
-    if "pdf_1to1" in DELIVERABLES:
+    if "pdf_1to1" in active:
         audit_checks.append(udir / "overlay_audit.json")
-    if "pdf_reflow_a4" in DELIVERABLES:
+    if "pdf_reflow_a4" in active:
         audit_checks.append(udir / "reflow_audit.json")
-    if "epub3" in DELIVERABLES or "epub3_lite" in DELIVERABLES:
+    if "epub3" in active or "epub3_lite" in active:
         audit_checks.append(udir / "epub_audit.json")
 
     for ap in audit_checks:
@@ -222,7 +224,7 @@ def verify_completed_unit(slug: str) -> dict | None:
         if ap.name == "epub_audit.json":
             if not aud.get("xml_ok"):
                 return None
-            if "epub3_lite" in DELIVERABLES and not aud.get("lite_epub_path"):
+            if "epub3_lite" in active and not aud.get("lite_epub_path"):
                 return None
 
     return {{
@@ -234,11 +236,12 @@ def verify_completed_unit(slug: str) -> dict | None:
         "noto_fonts_count": 0,
         "epub_xml_ok": True,
         "blind_review_passed": True,
-        "summary": f"PASS | QA=0E/0W/0M | deliverables={{','.join(DELIVERABLES)}}",
+        "summary": f"PASS | QA=0E/0W/0M | deliverables={{','.join(active)}}",
     }}
 
 
-def build_unit_prompt(slug: str, meta: dict) -> str:
+def build_unit_prompt(slug: str, meta: dict, deliverables: list[str] | None = None) -> str:
+    active = list(deliverables) if deliverables is not None else list(DELIVERABLES)
     pages = meta.get("pdf_pages_1based") or [1, 1]
     page_count = int(meta.get("page_count") or (pages[1] - pages[0] + 1 if len(pages) == 2 else 1))
     title_en = meta.get("title_en", slug)
@@ -254,7 +257,7 @@ QUY TRÌNH 4 BƯỚC:
 1. Dịch 100% UID còn thiếu trong `batches/batch_*_en.json` -> `batches/batch_*_vi.json` và nhãn Tier-1 trong `sidecars.json`.
 2. Chạy **Kiểm định Lớp 1** (`booktranslate_core.qa_layer1.run_qa_layer1`) đạt `PASS` (`0 errors`, `0 warnings`, `missing_vi = 0`).
 3. Chạy **Kiểm định mù Lớp 2** bằng subagent `research` (`Model="inherit"`) rà soát 4 trục (an toàn liều/đơn vị, độ chính xác lâm sàng, DrKun-Glossary/văn phong PNT, tính liên tục `||SPLIT||` & bảng), sửa 100% lỗi hợp lệ rồi chạy lại Lớp 1 PASS.
-4. Dựng đồng bộ các định dạng `{{DELIVERABLES}}` bằng `booktranslate_core` (`render_1to1` / `render_reflow` / `render_epub`), soi thị giác preview qua subagent `research` (`Model="inherit"`), và trả về đúng `UNIT_SCHEMA`.
+4. Dựng đồng bộ các định dạng `{{active}}` bằng `booktranslate_core` (`render_1to1` / `render_reflow` / `render_epub`), soi thị giác preview qua subagent `research` (`Model="inherit"`), và trả về đúng `UNIT_SCHEMA`.
 """
 
 
@@ -267,8 +270,13 @@ async def main():
     else:
         requested = [str(u).strip() for u in raw_units if str(u).strip() in meta_map]
 
-    concurrency = max(1, min(6, int(args.get("concurrency", 3)))) if isinstance(args, dict) else 3
+    concurrency = max(1, min(8, int(args.get("concurrency", 3)))) if isinstance(args, dict) else 3
     lpt_order = bool(args.get("lpt_order", True)) if isinstance(args, dict) else True
+    lite_epub_default = "epub3_lite" in DELIVERABLES
+    lite_epub = bool(args.get("lite_epub", lite_epub_default)) if isinstance(args, dict) else lite_epub_default
+    effective_deliverables = [d for d in DELIVERABLES if d != "epub3_lite"]
+    if lite_epub:
+        effective_deliverables.append("epub3_lite")
     force_rerun = bool(args.get("force_rerun", False)) if isinstance(args, dict) else False
     merge_every = int(args.get("merge_every", 0)) if isinstance(args, dict) else 0
     skip_merge = bool(args.get("skip_merge", False)) if isinstance(args, dict) else False
@@ -277,7 +285,7 @@ async def main():
     completed_map = {{}}
     todo = []
     for sl in requested:
-        cached = None if force_rerun else verify_completed_unit(sl)
+        cached = None if force_rerun else verify_completed_unit(sl, deliverables=effective_deliverables)
         if cached is not None:
             completed_map[sl] = cached
             log(f"[{{sl}}] Đã đạt chuẩn trên đĩa (Resume-Safe) — bỏ qua.")
@@ -313,21 +321,21 @@ async def main():
                     break
                 try:
                     await agent(
-                        prompt=build_unit_prompt(slug, meta),
+                        prompt=build_unit_prompt(slug, meta, deliverables=effective_deliverables),
                         schema=UNIT_SCHEMA,
                         role=f"[W{{wid + 1}}] {{BOOK_ID}} {{slug}}",
                         type_name="self",
                         workspace="inherit",
                         model="inherit",
                     )
-                    disk_ok = verify_completed_unit(slug)
+                    disk_ok = verify_completed_unit(slug, deliverables=effective_deliverables)
                     if disk_ok is not None:
                         completed_map[slug] = disk_ok
                         newly_done += 1
                         break
                     if _qa_layer1_passes(slug):
-                        build_unit_deliverables(slug, profile)
-                        disk_ok = verify_completed_unit(slug)
+                        build_unit_deliverables(slug, profile, deliverables=effective_deliverables)
+                        disk_ok = verify_completed_unit(slug, deliverables=effective_deliverables)
                         if disk_ok is not None:
                             completed_map[slug] = disk_ok
                             newly_done += 1
@@ -337,7 +345,7 @@ async def main():
                         last_err = f"Layer-1 QA gate not passed for {{slug}}; skipping deliverable build"
                 except Exception as exc:
                     last_err = str(exc)
-                    rec = verify_completed_unit(slug)
+                    rec = verify_completed_unit(slug, deliverables=effective_deliverables)
                     if rec is not None:
                         log(f"[W{{wid + 1}} -> {{slug}}] Xác minh đĩa đạt chuẩn 100% sau ngoại lệ!")
                         completed_map[slug] = rec
@@ -355,7 +363,7 @@ async def main():
             if slug in completed_map:
                 if merge_every > 0 and (newly_done % merge_every == 0):
                     try:
-                        merge_full_book(BOOK_DIR, profile, variants=DELIVERABLES, audit=True)
+                        merge_full_book(BOOK_DIR, profile, variants=effective_deliverables, audit=True)
                     except Exception as m_exc:
                         log(f"[WARN] Checkpoint merge lỗi nhẹ: {{m_exc}}")
             elif not quota_state["hit"]:
@@ -374,7 +382,7 @@ async def main():
     final_merge = None
     if (not skip_merge) and completed_map and (not quota_state["hit"]):
         phase(f"Ghép sách tổng {{BOOK_ID}} qua booktranslate_core.merge_book")
-        final_merge = merge_full_book(BOOK_DIR, profile, variants=DELIVERABLES, audit=True)
+        final_merge = merge_full_book(BOOK_DIR, profile, variants=effective_deliverables, audit=True)
 
     passed = [sl for sl in requested if sl in completed_map]
     summary = {{

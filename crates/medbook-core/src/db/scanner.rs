@@ -67,53 +67,12 @@ pub fn scan_workspace(workspace_root: &Path, db: &mut StudioDb) -> Result<ScanSu
     let mut units = Vec::new();
 
     for (book_id, book_dir) in book_dirs {
-        let profile_file = book_dir.join("book_profile.json");
-        let is_migrated = profile_file.is_file();
-        let output_dir = book_dir.join("output");
-        let detected = detect_dialect(&book_dir).ok();
-
-        if !is_migrated
-            && !output_dir.is_dir()
-            && !book_dir.join("BOOK_SPEC.md").is_file()
-            && detected.is_none()
-        {
+        let Some(book_row) = scan_single_book_row(&book_id, &book_dir, &now) else {
             continue;
-        }
-
-        let profile_val = if is_migrated {
-            read_small_json(&profile_file)
-        } else {
-            None
         };
+        books.push(book_row);
 
-        let dialect = if is_migrated
-            && profile_val
-                .as_ref()
-                .and_then(|v| v.get("schema_version"))
-                .and_then(Value::as_str)
-                == Some("1.0")
-        {
-            "canonical_v1".to_string()
-        } else if let Some(d) = detected {
-            dialect_to_str(d).to_string()
-        } else if is_migrated {
-            "canonical_v1".to_string()
-        } else {
-            "unknown".to_string()
-        };
-
-        let title_vi = resolve_book_title(&book_id, &book_dir, profile_val.as_ref());
-        let profile_path = is_migrated.then(|| normalize_slashes(&profile_file));
-
-        books.push(BookRow {
-            book_id: book_id.clone(),
-            title_vi,
-            dialect,
-            is_migrated,
-            profile_path,
-            updated_at: now.clone(),
-        });
-
+        let output_dir = book_dir.join("output");
         if output_dir.is_dir() {
             scan_book_units(&book_id, &output_dir, &mut units);
         }
@@ -125,6 +84,77 @@ pub fn scan_workspace(workspace_root: &Path, db: &mut StudioDb) -> Result<ScanSu
         books_indexed: books.len(),
         units_indexed: units.len(),
         elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// Re-scans strictly a single unit directory (`books/<book_id>/output/<slug>/`) plus its
+/// parent book row if needed, and upserts the refreshed row into SQLite immediately.
+pub fn refresh_unit_in_db(
+    workspace_root: &Path,
+    book_id: &str,
+    slug: &str,
+    db: &mut StudioDb,
+) -> Result<Option<UnitRow>> {
+    let book_dir = workspace_root.join("books").join(book_id);
+    if !book_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if let Some(book_row) = scan_single_book_row(book_id, &book_dir, &now) {
+        db.upsert_book(&book_row)?;
+    }
+
+    let unit_dir = book_dir.join("output").join(slug);
+    if !unit_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let Some(unit_row) = scan_single_unit(book_id, slug, &unit_dir) else {
+        return Ok(None);
+    };
+    db.upsert_unit(&unit_row)?;
+    Ok(Some(unit_row))
+}
+
+fn scan_single_book_row(book_id: &str, book_dir: &Path, now: &str) -> Option<BookRow> {
+    let profile_file = book_dir.join("book_profile.json");
+    let is_migrated = profile_file.is_file();
+    let output_dir = book_dir.join("output");
+    let detected = detect_dialect(book_dir).ok();
+
+    if !is_migrated
+        && !output_dir.is_dir()
+        && !book_dir.join("BOOK_SPEC.md").is_file()
+        && detected.is_none()
+    {
+        return None;
+    }
+
+    let profile_val = if is_migrated {
+        read_small_json(&profile_file)
+    } else {
+        None
+    };
+
+    let dialect = if let Some(d) = detected {
+        dialect_to_str(d).to_string()
+    } else if is_migrated {
+        "canonical_v1".to_string()
+    } else {
+        "unknown".to_string()
+    };
+
+    let title_vi = resolve_book_title(book_id, book_dir, profile_val.as_ref());
+    let profile_path = is_migrated.then(|| normalize_slashes(&profile_file));
+
+    Some(BookRow {
+        book_id: book_id.to_string(),
+        title_vi,
+        dialect,
+        is_migrated,
+        profile_path,
+        updated_at: now.to_string(),
     })
 }
 

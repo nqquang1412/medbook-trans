@@ -422,9 +422,25 @@ describe("DashboardScreen", () => {
       expect(api.scanBooks).toHaveBeenCalledTimes(1);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Ghép sách/i }));
+    // Unmigrated Legacy book (hadzic_3rd) MUST have [Ghép sách] disabled with clear tooltip
+    const legacyMergeBtn = screen.getByRole("button", { name: /Ghép sách/i }) as HTMLButtonElement;
+    expect(legacyMergeBtn.disabled).toBe(true);
+    expect(legacyMergeBtn.getAttribute("title")).toBe(
+      "Ghép sách tự động chỉ hỗ trợ sách đã di trú có book_profile.json"
+    );
+    fireEvent.click(legacyMergeBtn);
+    expect(api.mergeBook).not.toHaveBeenCalled();
+
+    // Switching to a migrated Core book (miller_basics_8e) enables [Ghép sách]
+    const sidebar = screen.getByRole("complementary", { name: /Danh sách sách/i });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /miller_basics_8e/i }));
+    expect(await screen.findByText("Giới thiệu gây mê")).toBeTruthy();
+
+    const coreMergeBtn = screen.getByRole("button", { name: /Ghép sách/i }) as HTMLButtonElement;
+    expect(coreMergeBtn.disabled).toBe(false);
+    fireEvent.click(coreMergeBtn);
     await waitFor(() => {
-      expect(api.mergeBook).toHaveBeenCalledWith("hadzic_3rd");
+      expect(api.mergeBook).toHaveBeenCalledWith("miller_basics_8e");
     });
   });
 
@@ -454,18 +470,18 @@ describe("DashboardScreen", () => {
     const harness = createMockApiHarness();
     const { api } = harness;
 
-    let rejectSecondBookUnits: ((reason?: unknown) => void) | null = null;
-    let resolveMergeHadzic: ((value: Record<string, unknown>) => void) | null = null;
-    let secondBookCallCount = 0;
+    let rejectFirstCoreUnits: ((reason?: unknown) => void) | null = null;
+    let resolveMergeCore: ((value: Record<string, unknown>) => void) | null = null;
+    let coreUnitsCallCount = 0;
 
     vi.mocked(api.listUnits).mockImplementation((bookId: string) => {
       if (bookId === "hadzic_3rd") {
         return Promise.resolve(createMockUnits());
       }
-      secondBookCallCount += 1;
-      if (secondBookCallCount === 1) {
+      coreUnitsCallCount += 1;
+      if (coreUnitsCallCount === 1) {
         return new Promise<UnitRow[]>((_resolve, reject) => {
-          rejectSecondBookUnits = reject;
+          rejectFirstCoreUnits = reject;
         });
       }
       return Promise.resolve([
@@ -490,7 +506,7 @@ describe("DashboardScreen", () => {
     vi.mocked(api.mergeBook).mockImplementation(
       () =>
         new Promise<Record<string, unknown>>((resolve) => {
-          resolveMergeHadzic = resolve;
+          resolveMergeCore = resolve;
         })
     );
 
@@ -500,10 +516,6 @@ describe("DashboardScreen", () => {
 
     const sidebar = await screen.findByRole("complementary", { name: /Danh sách sách/i });
     expect(await screen.findByText("ch02")).toBeTruthy();
-
-    // Start background mergeBook on hadzic_3rd before switching away
-    fireEvent.click(screen.getByRole("button", { name: /Ghép sách/i }));
-    expect(api.mergeBook).toHaveBeenCalledWith("hadzic_3rd");
 
     // Switch to miller_basics_8e while listUnits("miller_basics_8e") is still pending
     fireEvent.click(within(sidebar).getByRole("button", { name: /miller_basics_8e/i }));
@@ -515,7 +527,7 @@ describe("DashboardScreen", () => {
 
     // If listUnits rejects, stale units stay cleared and error alert is displayed
     await act(async () => {
-      rejectSecondBookUnits?.(new Error("DB read failed for miller_basics_8e"));
+      rejectFirstCoreUnits?.(new Error("DB read failed for miller_basics_8e"));
     });
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("DB read failed for miller_basics_8e");
@@ -527,30 +539,37 @@ describe("DashboardScreen", () => {
     fireEvent.click(within(sidebar).getByRole("button", { name: /miller_basics_8e/i }));
     expect(await screen.findByText("mb_ch01")).toBeTruthy();
 
+    // Start background mergeBook on migrated Core book miller_basics_8e, then switch away to hadzic_3rd
+    fireEvent.click(screen.getByRole("button", { name: /Ghép sách/i }));
+    expect(api.mergeBook).toHaveBeenCalledWith("miller_basics_8e");
+
+    fireEvent.click(within(sidebar).getByRole("button", { name: /hadzic_3rd/i }));
+    expect(await screen.findByText("ch02")).toBeTruthy();
+
     const listUnitsCallsBeforeBgEvents = vi.mocked(api.listUnits).mock.calls.length;
 
-    // Resolving background mergeBook("hadzic_3rd") must NOT refresh or overwrite miller_basics_8e units
+    // Resolving background mergeBook("miller_basics_8e") must NOT refresh or overwrite hadzic_3rd units
     await act(async () => {
-      resolveMergeHadzic?.({ status: "ok", book_id: "hadzic_3rd" });
+      resolveMergeCore?.({ status: "ok", book_id: "miller_basics_8e" });
     });
     expect(vi.mocked(api.listUnits).mock.calls.length).toBe(listUnitsCallsBeforeBgEvents);
-    expect(screen.getByText("mb_ch01")).toBeTruthy();
-    expect(screen.queryByText("ch02")).toBeNull();
+    expect(screen.getByText("ch02")).toBeTruthy();
+    expect(screen.queryByText("mb_ch01")).toBeNull();
 
     // Non-selected-book WorkspaceEvent logs entry but must NOT call listUnits or overwrite selected book
     act(() => {
       harness.emitWorkspaceEvent({
         BatchViUpdated: {
-          book_id: "hadzic_3rd",
-          slug: "ch02",
-          path: "books/hadzic_3rd/output/ch02/batches/batch_09_vi.json",
+          book_id: "miller_basics_8e",
+          slug: "mb_ch01",
+          path: "books/miller_basics_8e/output/mb_ch01/batches/batch_09_vi.json",
         },
       });
     });
     expect(await screen.findByText(/batch_09_vi\.json/)).toBeTruthy();
     expect(vi.mocked(api.listUnits).mock.calls.length).toBe(listUnitsCallsBeforeBgEvents);
-    expect(screen.getByText("mb_ch01")).toBeTruthy();
-    expect(screen.queryByText("ch02")).toBeNull();
+    expect(screen.getByText("ch02")).toBeTruthy();
+    expect(screen.queryByText("mb_ch01")).toBeNull();
   });
 
   it("does not re-run AntigravityModal dialog lifecycle when live job-progress events re-render DashboardScreen", async () => {

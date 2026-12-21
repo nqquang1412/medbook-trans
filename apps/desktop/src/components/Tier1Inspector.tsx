@@ -15,6 +15,7 @@ import {
 } from "../types/contracts";
 
 export interface Tier1InspectorProps {
+  figId?: string;
   sourceType: Tier1SourceType;
   label: Tier1Label | null;
   onChangeLabel: (updated: Tier1Label) => void;
@@ -118,6 +119,7 @@ function sanitizeLabelForSource(
 }
 
 export function Tier1Inspector({
+  figId,
   sourceType,
   label,
   onChangeLabel,
@@ -128,6 +130,9 @@ export function Tier1Inspector({
 }: Tier1InspectorProps) {
   const idPrefix = useId();
   const isPdfVector = sourceType === "pdf_vector";
+  const labelHasHtml = Boolean(
+    isPdfVector && label && "html_vi" in label && label.html_vi != null
+  );
 
   const fillState = useMemo(
     () =>
@@ -140,21 +145,19 @@ export function Tier1Inspector({
   const [fillHexDraft, setFillHexDraft] = useState<string>(fillState.hexValue);
   const [textColorDraft, setTextColorDraft] = useState<string>(label?.color ?? "#000000");
   const [sizeViDraft, setSizeViDraft] = useState<string>(String(label?.size_vi ?? 8));
-  const [htmlModeOpen, setHtmlModeOpen] = useState<boolean>(
-    Boolean(isPdfVector && label && "html_vi" in label && label.html_vi != null)
-  );
+  const [htmlModeOpen, setHtmlModeOpen] = useState<boolean>(labelHasHtml);
 
   useEffect(() => {
     setFillHexDraft(fillState.hexValue);
-  }, [label?.id, fillState.hexValue]);
+  }, [figId, label?.id, fillState.hexValue]);
 
   useEffect(() => {
     setTextColorDraft(label?.color ?? "#000000");
-  }, [label?.id, label?.color]);
+  }, [figId, label?.id, label?.color]);
 
   useEffect(() => {
     setSizeViDraft(String(label?.size_vi ?? 8));
-  }, [label?.id]);
+  }, [figId, label?.id]);
 
   useEffect(() => {
     const propVal = label?.size_vi ?? 8;
@@ -166,11 +169,8 @@ export function Tier1Inspector({
   }, [label?.size_vi]);
 
   useEffect(() => {
-    const hasHtml = Boolean(
-      isPdfVector && label && "html_vi" in label && label.html_vi != null
-    );
-    setHtmlModeOpen(hasHtml);
-  }, [label?.id, isPdfVector]);
+    setHtmlModeOpen(labelHasHtml);
+  }, [figId, label?.id, isPdfVector, labelHasHtml]);
 
   const fillOptions = useMemo(() => {
     const presets = allowedFillModes(sourceType);

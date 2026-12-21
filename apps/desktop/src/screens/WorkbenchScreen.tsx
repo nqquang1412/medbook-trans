@@ -67,7 +67,7 @@ function extractBuiltPdfPath(
       const rec = entry as Record<string, unknown>;
       for (const key of ["pdf_path", "output_pdf", "path"]) {
         if (typeof rec[key] === "string" && (rec[key] as string).trim().length > 0) {
-          return (rec[key] as string).trim();
+          return (rec[key] as string).trim().replace(/\\/g, "/");
         }
       }
     }
@@ -77,12 +77,12 @@ function extractBuiltPdfPath(
   if (outputs && typeof outputs === "object") {
     const direct = (outputs as Record<string, unknown>)[variantKey];
     if (typeof direct === "string" && direct.trim().length > 0) {
-      return direct.trim();
+      return direct.trim().replace(/\\/g, "/");
     }
   }
 
   if (typeof buildResult.pdf_path === "string" && buildResult.pdf_path.trim().length > 0) {
-    return buildResult.pdf_path.trim();
+    return buildResult.pdf_path.trim().replace(/\\/g, "/");
   }
 
   return null;
@@ -140,6 +140,8 @@ function extractBuildFailureMessage(
       ["overflow", deliverable.overflow],
       ["noto_fonts", deliverable.noto_fonts],
       ["cmyk_images", deliverable.cmyk_images],
+      ["jpx_remaining", deliverable.jpx_remaining],
+      ["drawing_loss_pages", deliverable.drawing_loss_pages],
       ["banned_leaks", deliverable.banned_leaks],
       ["split_leaks", deliverable.split_leaks],
       ["broken_links", deliverable.broken_links],
@@ -151,6 +153,9 @@ function extractBuildFailureMessage(
       }
     }
 
+    if (deliverable.pages_ok === false) {
+      issues.push("pages_ok: false");
+    }
     if (deliverable.roundtrip_vi_ok === false) {
       issues.push("roundtrip_vi_ok: false");
     }

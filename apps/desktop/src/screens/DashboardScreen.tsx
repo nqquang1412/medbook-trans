@@ -376,7 +376,8 @@ export function DashboardScreen({
   };
 
   const handleMergeBook = async () => {
-    if (!selectedBookId) return;
+    const currentBook = books.find((b) => b.book_id === selectedBookId) ?? null;
+    if (!selectedBookId || !currentBook?.is_migrated) return;
     const targetBookId = selectedBookId;
     setMerging(true);
     setErrorMessage(null);
@@ -570,7 +571,12 @@ export function DashboardScreen({
               type="button"
               className="btn-secondary"
               onClick={() => void handleMergeBook()}
-              disabled={!selectedBook || merging}
+              disabled={!selectedBook || !selectedBook.is_migrated || merging}
+              title={
+                selectedBook && !selectedBook.is_migrated
+                  ? "Ghép sách tự động chỉ hỗ trợ sách đã di trú có book_profile.json"
+                  : undefined
+              }
             >
               {merging ? "Đang ghép..." : "Ghép sách"}
             </button>

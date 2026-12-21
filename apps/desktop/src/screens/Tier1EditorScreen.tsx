@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc, isTauri } from "@tauri-apps/api/core";
 import {
   Tier1Canvas,
   type LabelBoxPatch,
@@ -38,7 +39,14 @@ export interface Tier1EditorScreenProps {
 
 const ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3] as const;
 
-function buildMedbookAssetUrl(
+function isWindowsPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent ?? "";
+  const platform = navigator.platform ?? "";
+  return /Windows|Win32|Win64|WOW64/i.test(ua) || /^Win/i.test(platform);
+}
+
+export function buildMedbookAssetUrl(
   bookId: string,
   slug: string,
   relOrAbsPath: string
@@ -60,7 +68,18 @@ function buildMedbookAssetUrl(
       ? trimmed
       : `books/${bookId}/output/${slug}/${trimmed.replace(/^\/+/, "")}`;
 
-  return `medbook-img://localhost/${encodeURIComponent(workspacePath)}`;
+  const tauriInternals = (
+    globalThis as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }
+  ).__TAURI_INTERNALS__;
+  if (isTauri() && typeof tauriInternals?.convertFileSrc === "function") {
+    return convertFileSrc(workspacePath, "medbook-img");
+  }
+
+  const encoded = encodeURIComponent(workspacePath);
+  if (isWindowsPlatform()) {
+    return `http://medbook-img.localhost/${encoded}`;
+  }
+  return `medbook-img://localhost/${encoded}`;
 }
 
 function nextUniqueLabelId(labels: readonly Tier1Label[], prefix: string): string {
@@ -174,9 +193,14 @@ function syncLegacyBatchTier1Axis(
     return batches;
   }
 
+  const byUnitUid = new Map<string, Tier1FigureSpec>();
   const byFigId = new Map<string, Tier1FigureSpec>();
   const byAsset = new Map<string, Tier1FigureSpec>();
   for (const fig of figures) {
+    const srcUid = fig.raw_extra?.__source_unit_uid;
+    if (typeof srcUid === "string" && srcUid.length > 0) {
+      byUnitUid.set(srcUid, fig);
+    }
     byFigId.set(fig.fig_id, fig);
     if (fig.source.type === "raster_png") {
       byAsset.set(fig.source.asset_relpath.replace(/\\/g, "/"), fig);
@@ -208,6 +232,7 @@ function syncLegacyBatchTier1Axis(
         null;
 
       const matched =
+        byUnitUid.get(unit.uid) ??
         (candidateFigId ? byFigId.get(candidateFigId) : undefined) ??
         (candidateAsset ? byAsset.get(candidateAsset) : undefined);
       if (!matched) {
@@ -616,9 +641,19 @@ export function Tier1EditorScreen({
 
     try {
       const cleanFigures = figures.map(sanitizeFigureSpec);
+      const sidecarFigureIds = new Set(
+        (workspace.sidecars?.figures ?? []).map((fig) => fig.fig_id)
+      );
+      const nextSidecarFigures = workspace.is_migrated
+        ? cleanFigures
+        : cleanFigures.filter(
+            (fig) =>
+              fig.raw_extra?.__source_origin !== "batch_axis" &&
+              sidecarFigureIds.has(fig.fig_id)
+          );
       const updatedSidecars: UnitSidecarsIR = {
         ...workspace.sidecars,
-        figures: cleanFigures,
+        figures: nextSidecarFigures,
       };
       const updatedBatches = syncLegacyBatchTier1Axis(
         workspace.batches,
@@ -945,6 +980,7 @@ export function Tier1EditorScreen({
           />
 
           <Tier1Inspector
+            figId={activeFigure.fig_id}
             sourceType={activeFigure.source.type}
             label={selectedLabel}
             coordMode={activeFigure.coord_mode}

@@ -6,7 +6,8 @@ use medbook_core::ai::{
     AntigravityBridgeProvider, AntigravityJobSpec, TranslationProvider,
 };
 use medbook_core::db::{
-    scanner::scan_workspace, BookRow, JobRow, QaRunRow, StudioDb, UnitRow,
+    scanner::{refresh_unit_in_db, scan_workspace},
+    BookRow, JobRow, QaRunRow, StudioDb, UnitRow,
 };
 use medbook_core::watcher::{WorkspaceEvent, WorkspaceWatcher};
 use uuid::Uuid;
@@ -521,4 +522,48 @@ async fn watcher_ignores_rename_from_but_emits_on_atomic_rename_to() {
     }
 
     drop(watcher);
+}
+
+#[test]
+fn refresh_unit_in_db_updates_sqlite_immediately_after_new_batch_vi() {
+    let tmp = TempDirGuard::new("medbook_refresh_unit");
+    let ws = tmp.path();
+
+    let unit_dir = ws.join("books").join("hadzic_3rd").join("output").join("ch04");
+    let batches_dir = unit_dir.join("batches");
+    fs::create_dir_all(&batches_dir).unwrap();
+    fs::write(batches_dir.join("batch_01_en.json"), "{}").unwrap();
+    fs::write(batches_dir.join("batch_02_en.json"), "{}").unwrap();
+    fs::write(batches_dir.join("batch_01_vi.json"), "{}").unwrap();
+
+    let mut db = StudioDb::open_in_memory().unwrap();
+    let summary = scan_workspace(ws, &mut db).unwrap();
+    assert_eq!(summary.books_indexed, 1);
+    assert_eq!(summary.units_indexed, 1);
+
+    let before = db.list_units("hadzic_3rd").unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].batches_total, 2);
+    assert_eq!(before[0].batches_vi, 1);
+    assert_eq!(before[0].status, "translating");
+    assert!(!before[0].has_1to1);
+    assert!(!before[0].has_epub);
+
+    // Simulate external worker writing batch_02_vi.json + built deliverables
+    fs::write(batches_dir.join("batch_02_vi.json"), "{}").unwrap();
+    fs::write(unit_dir.join("ch04_PDF_1to1.pdf"), b"%PDF-1.7").unwrap();
+    fs::write(unit_dir.join("ch04_Reader.epub"), b"PK\x03\x04").unwrap();
+
+    let refreshed = refresh_unit_in_db(ws, "hadzic_3rd", "ch04", &mut db)
+        .unwrap()
+        .expect("refresh_unit_in_db must return updated UnitRow");
+    assert_eq!(refreshed.batches_total, 2);
+    assert_eq!(refreshed.batches_vi, 2);
+    assert!(refreshed.has_1to1);
+    assert!(refreshed.has_epub);
+    assert_eq!(refreshed.status, "done");
+
+    let after = db.list_units("hadzic_3rd").unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0], refreshed);
 }

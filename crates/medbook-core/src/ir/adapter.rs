@@ -99,6 +99,14 @@ struct LegacyUnitMeta {
 }
 
 /// Detects the on-disk dialect (`CanonicalV1` or one of the 7 legacy books) for `book_dir`.
+///
+/// Precedence:
+/// 1. If a deterministic sample batch exists under `batches/` or `output/*/batches/batch_*_{vi,en}.json`,
+///    sniff its `schema_version` / keys first so an unmigrated legacy book that already has a
+///    `book_profile.json` is never misdetected as `CanonicalV1`.
+/// 2. Otherwise fall back to canonical v1 profile markers (`book_profile.json`, `book_profile.v1.json`,
+///    `book_manifest.v1.json`, `profile.v1.json`, `profile.json` with `schema_version == "1.0"`).
+/// 3. Finally fall back to the exact directory name matching one of the 7 legacy books.
 pub fn detect_dialect(book_dir: &Path) -> Result<LegacyDialect> {
     if !book_dir.is_dir() {
         return Err(CoreError::DialectDetection {
@@ -107,44 +115,27 @@ pub fn detect_dialect(book_dir: &Path) -> Result<LegacyDialect> {
         });
     }
 
-    // 1. Canonical v1 markers
-    for marker in [
-        "book_profile.v1.json",
-        "book_manifest.v1.json",
-        "profile.v1.json",
-    ] {
-        if book_dir.join(marker).is_file() {
-            return Ok(LegacyDialect::CanonicalV1);
-        }
-    }
-    let generic_profile = book_dir.join("profile.json");
-    if generic_profile.is_file() {
-        if let Ok(text) = fs::read_to_string(&generic_profile) {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if val.get("schema_version").and_then(Value::as_str) == Some("1.0") {
-                    return Ok(LegacyDialect::CanonicalV1);
-                }
-            }
-        }
-    }
+    let dir_legacy = book_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(LegacyDialect::from_legacy_book_id);
+    let canonical_profile = has_canonical_profile_marker(book_dir);
 
-    // 2. Exact directory name matching the 7 legacy books
-    if let Some(name) = book_dir.file_name().and_then(|s| s.to_str()) {
-        if let Some(dialect) = LegacyDialect::from_legacy_book_id(name) {
-            return Ok(dialect);
-        }
-    }
-
-    // 3. Fallback: inspect a sample batch JSON inside output/*/batches/ or batches/
+    // 1. Deterministic batch content sniffing takes precedence when sample batches exist on disk.
     if let Some(sample_path) = find_first_sample_batch(book_dir) {
-        let text = read_text(&sample_path)?;
-        let val: Value = serde_json::from_str(&text).map_err(|source| CoreError::JsonPath {
-            path: sample_path.clone(),
-            source,
-        })?;
-        if let Some(dialect) = sniff_dialect_from_batch_value(&val) {
+        if let Some(dialect) = sniff_dialect_from_batch_file(&sample_path, dir_legacy)? {
             return Ok(dialect);
         }
+    }
+
+    // 2. Canonical v1 profile/manifest markers (used for newly created or batchless canonical books).
+    if canonical_profile {
+        return Ok(LegacyDialect::CanonicalV1);
+    }
+
+    // 3. Exact directory name matching the 7 legacy books.
+    if let Some(dialect) = dir_legacy {
+        return Ok(dialect);
     }
 
     Err(CoreError::DialectDetection {
@@ -152,6 +143,81 @@ pub fn detect_dialect(book_dir: &Path) -> Result<LegacyDialect> {
         reason: "no canonical v1 profile/manifest or recognizable legacy batch structure found"
             .into(),
     })
+}
+
+/// Detects the dialect for a specific unit (`output/<slug>/batches/`) first, falling back to
+/// [`detect_dialect`] for the book directory if that unit has no recognizable batches yet.
+pub fn detect_unit_dialect(book_dir: &Path, slug: &str) -> Result<LegacyDialect> {
+    if !book_dir.is_dir() {
+        return Err(CoreError::DialectDetection {
+            path: book_dir.to_path_buf(),
+            reason: "path is not an existing directory".into(),
+        });
+    }
+    let dir_legacy = book_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(LegacyDialect::from_legacy_book_id);
+
+    let unit_batches = book_dir.join("output").join(slug).join("batches");
+    if let Some(sample_path) = first_batch_in_dir(&unit_batches) {
+        if let Some(dialect) = sniff_dialect_from_batch_file(&sample_path, dir_legacy)? {
+            return Ok(dialect);
+        }
+    }
+
+    detect_dialect(book_dir)
+}
+
+fn has_canonical_profile_marker(book_dir: &Path) -> bool {
+    for marker in [
+        "book_profile.v1.json",
+        "book_manifest.v1.json",
+        "profile.v1.json",
+    ] {
+        if book_dir.join(marker).is_file() {
+            return true;
+        }
+    }
+    for generic in ["book_profile.json", "profile.json"] {
+        let p = book_dir.join(generic);
+        if p.is_file() {
+            if let Ok(text) = fs::read_to_string(&p) {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    if val.get("schema_version").and_then(Value::as_str) == Some("1.0") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sniff_dialect_from_batch_file(
+    sample_path: &Path,
+    dir_legacy: Option<LegacyDialect>,
+) -> Result<Option<LegacyDialect>> {
+    let text = read_text(sample_path)?;
+    let val: Value = serde_json::from_str(&text).map_err(|source| CoreError::JsonPath {
+        path: sample_path.to_path_buf(),
+        source,
+    })?;
+    let Some(sniffed) = sniff_dialect_from_batch_value(&val) else {
+        return Ok(None);
+    };
+    if sniffed == LegacyDialect::CanonicalV1 {
+        return Ok(Some(LegacyDialect::CanonicalV1));
+    }
+    if let Some(dir_d) = dir_legacy {
+        if val.get("book_id").is_none()
+            && matches!(sniffed, LegacyDialect::Barash9th | LegacyDialect::Hadzic3rd)
+            && matches!(dir_d, LegacyDialect::Barash9th | LegacyDialect::Hadzic3rd)
+        {
+            return Ok(Some(dir_d));
+        }
+    }
+    Ok(Some(sniffed))
 }
 
 fn find_first_sample_batch(book_dir: &Path) -> Option<PathBuf> {
@@ -182,18 +248,31 @@ fn first_batch_in_dir(dir: &Path) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("batch_") && n.ends_with(".json"))
-        })
-        .collect();
-    files.sort();
-    files.into_iter().next()
+    let mut standard: Vec<PathBuf> = Vec::new();
+    let mut fallback: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir).ok()?.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("batch_") || !name.ends_with(".json") {
+            continue;
+        }
+        if name.ends_with("_vi.json") || name.ends_with("_en.json") {
+            standard.push(path);
+        } else {
+            fallback.push(path);
+        }
+    }
+    standard.sort();
+    if let Some(found) = standard.into_iter().next() {
+        return Some(found);
+    }
+    fallback.sort();
+    fallback.into_iter().next()
 }
 
 fn sniff_dialect_from_batch_value(val: &Value) -> Option<LegacyDialect> {
@@ -443,7 +522,8 @@ pub fn write_batch_ir(path: &Path, batch: &BatchIR, dialect: LegacyDialect) -> R
     write_text(path, &json)
 }
 
-/// Reads unit sidecars (`eq_vi.json`, `endnotes_vi.json`, `tier1_specs.json`, or canonical `sidecars.v1.json`).
+/// Reads unit sidecars (`eq_vi.json`, `endnotes_vi.json`, `tier1_specs.json`, or canonical `sidecars.json`
+/// with read-only fallback to legacy `sidecars.v1.json`).
 pub fn read_unit_sidecars(unit_dir: &Path, dialect: LegacyDialect) -> Result<UnitSidecarsIR> {
     if !unit_dir.is_dir() {
         return Err(CoreError::IoPath {
@@ -458,8 +538,13 @@ pub fn read_unit_sidecars(unit_dir: &Path, dialect: LegacyDialect) -> Result<Uni
         .map(|s| s.to_string());
 
     if dialect == LegacyDialect::CanonicalV1 {
-        let canonical_path = unit_dir.join("sidecars.v1.json");
-        if !canonical_path.is_file() {
+        let canonical_path = unit_dir.join("sidecars.json");
+        let fallback_v1_path = unit_dir.join("sidecars.v1.json");
+        let chosen_path = if canonical_path.is_file() {
+            canonical_path
+        } else if fallback_v1_path.is_file() {
+            fallback_v1_path
+        } else {
             return Ok(UnitSidecarsIR {
                 schema_version: "1.0".into(),
                 book_id: None,
@@ -469,11 +554,11 @@ pub fn read_unit_sidecars(unit_dir: &Path, dialect: LegacyDialect) -> Result<Uni
                 figures: Vec::new(),
                 raw_extra: Map::new(),
             });
-        }
-        let text = read_text(&canonical_path)?;
+        };
+        let text = read_text(&chosen_path)?;
         let sc: UnitSidecarsIR =
             serde_json::from_str(&text).map_err(|source| CoreError::JsonPath {
-                path: canonical_path,
+                path: chosen_path,
                 source,
             })?;
         return Ok(sc);
@@ -583,7 +668,7 @@ pub fn read_unit_sidecars(unit_dir: &Path, dialect: LegacyDialect) -> Result<Uni
     })
 }
 
-/// Writes unit sidecars in native dialect format (or `sidecars.v1.json` for `CanonicalV1`).
+/// Writes unit sidecars in native dialect format (or `sidecars.json` for `CanonicalV1`).
 /// Never creates empty sidecar files when a sidecar category is absent/empty.
 pub fn write_unit_sidecars(
     unit_dir: &Path,
@@ -608,7 +693,7 @@ pub fn write_unit_sidecars(
             source,
         })?;
         let json = serde_json::to_string_pretty(&clean)?;
-        return write_text(&unit_dir.join("sidecars.v1.json"), &json);
+        return write_text(&unit_dir.join("sidecars.json"), &json);
     }
 
     let has_any = !sidecars.equations.is_empty()

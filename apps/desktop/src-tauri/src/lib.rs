@@ -150,12 +150,22 @@ impl ImagePathError {
     }
 }
 
-/// Builds a canonical `medbook-img://localhost/<encoded_path>` URL for a local preview/asset path.
+/// Builds a platform-appropriate custom protocol URL for a local preview/asset path.
+///
+/// On Windows (WebView2), Tauri v2 routes custom URI schemes through `http://<scheme>.localhost/<path>`,
+/// whereas macOS/Linux use `<scheme>://localhost/<path>`.
 pub fn build_medbook_img_url(path: &Path) -> String {
     let cleaned = strip_verbatim_prefix(path);
     let normalized = cleaned.to_string_lossy().replace('\\', "/");
     let encoded = percent_encode_path(&normalized);
-    format!("{MEDBOOK_IMG_SCHEME}://localhost/{encoded}")
+    #[cfg(windows)]
+    {
+        format!("http://{MEDBOOK_IMG_SCHEME}.localhost/{encoded}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{MEDBOOK_IMG_SCHEME}://localhost/{encoded}")
+    }
 }
 
 /// Percent-encodes every byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
@@ -436,6 +446,18 @@ pub(crate) fn reject_unc_or_device_path(raw: &str) -> Result<(), String> {
     {
         return Err("UNC / network paths are forbidden".to_string());
     }
+    // Block Windows NTFS Alternate Data Streams (`foo.png:stream`, `foo.png::$DATA`) and stray colons.
+    // The only permitted colon is a leading ASCII drive prefix (`D:\...` or `D:/...`).
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let is_drive_prefix = idx == 1 && bytes[0].is_ascii_alphabetic();
+            if !is_drive_prefix {
+                return Err(
+                    "NTFS alternate data streams and colon characters are forbidden".to_string(),
+                );
+            }
+        }
+    }
     for comp in Path::new(raw).components() {
         if let Component::Prefix(p) = comp {
             match p.kind() {
@@ -608,6 +630,19 @@ pub fn run() {
             let state = app.state::<StudioState>();
             let books_dir = state.workspace_root.join("books");
             if books_dir.is_dir() {
+                // Populate the SQLite catalog automatically on first launch when DB is empty.
+                if let Ok(mut db) = state.db.lock() {
+                    if db.list_books().is_ok_and(|rows| rows.is_empty()) {
+                        if let Err(err) =
+                            medbook_core::db::scanner::scan_workspace(&state.workspace_root, &mut db)
+                        {
+                            eprintln!(
+                                "[medbook-studio] warning: initial workspace scan failed: {err}"
+                            );
+                        }
+                    }
+                }
+
                 let (tx, mut rx) = mpsc::unbounded_channel::<WorkspaceEvent>();
                 match WorkspaceWatcher::start(&books_dir, tx) {
                     Ok(watcher) => {
@@ -616,6 +651,28 @@ pub fn run() {
                         }
                         tauri::async_runtime::spawn(async move {
                             while let Some(event) = rx.recv().await {
+                                let (book_id, slug) = match &event {
+                                    WorkspaceEvent::BatchViUpdated { book_id, slug, .. }
+                                    | WorkspaceEvent::AuditUpdated { book_id, slug, .. } => {
+                                        (book_id.as_str(), slug.as_str())
+                                    }
+                                };
+                                {
+                                    let st = app_handle.state::<StudioState>();
+                                    let refresh_res = st.db.lock().map(|mut db| {
+                                        medbook_core::db::scanner::refresh_unit_in_db(
+                                            &st.workspace_root,
+                                            book_id,
+                                            slug,
+                                            &mut db,
+                                        )
+                                    });
+                                    if let Ok(Err(err)) = refresh_res {
+                                        eprintln!(
+                                            "[medbook-studio] warning: refresh_unit_in_db({book_id}/{slug}) failed: {err}"
+                                        );
+                                    }
+                                }
                                 let _ = app_handle.emit(WORKSPACE_EVENT_NAME, &event);
                             }
                         });
@@ -834,9 +891,19 @@ mod tests {
         let vn_file = cache.join("hình giải phẫu 01.png");
         fs::write(&vn_file, b"\x89PNG\r\n\x1a\nPAYLOAD").unwrap();
 
-        let url = format!("{}?v=42", build_medbook_img_url(&vn_file));
-        assert!(url.starts_with("medbook-img://localhost/"));
+        let base_url = build_medbook_img_url(&vn_file);
+        #[cfg(windows)]
+        assert!(
+            base_url.starts_with("http://medbook-img.localhost/"),
+            "Windows WebView2 requires http://medbook-img.localhost/, got: {base_url}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            base_url.starts_with("medbook-img://localhost/"),
+            "Non-Windows expects medbook-img://localhost/, got: {base_url}"
+        );
 
+        let url = format!("{base_url}?v=42");
         let resp = handle_medbook_img_request(&url, &cache, &ws);
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -848,6 +915,46 @@ mod tests {
             Some("no-store")
         );
         assert_eq!(resp.body().as_slice(), b"\x89PNG\r\n\x1a\nPAYLOAD");
+
+        // Verify extract_encoded_path_from_uri & request handler accept BOTH URI schemes cleanly
+        let encoded = percent_encode_path(&strip_verbatim_prefix(&vn_file).to_string_lossy().replace('\\', "/"));
+        let http_uri = format!("http://medbook-img.localhost/{encoded}?t=1");
+        let custom_uri = format!("medbook-img://localhost/{encoded}?t=2");
+        assert_eq!(extract_encoded_path_from_uri(&http_uri).unwrap(), encoded);
+        assert_eq!(extract_encoded_path_from_uri(&custom_uri).unwrap(), encoded);
+        assert_eq!(handle_medbook_img_request(&http_uri, &cache, &ws).status(), StatusCode::OK);
+        assert_eq!(handle_medbook_img_request(&custom_uri, &cache, &ws).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn rejects_ntfs_alternate_data_streams_while_allowing_drive_prefixes() {
+        let (_tmp, ws, cache) = setup_fixture();
+
+        // Valid Windows drive-letter paths pass reject_unc_or_device_path
+        assert!(reject_unc_or_device_path(r"D:\BookTranslate\studio\preview\page_1.png").is_ok());
+        assert!(reject_unc_or_device_path("D:/BookTranslate/books/hadzic_3rd/output/ch01/assets/fig.png").is_ok());
+        assert!(reject_unc_or_device_path("books/hadzic_3rd/output/ch01/assets/fig_1_1_vi.png").is_ok());
+
+        // NTFS ADS and stray colons must be strictly rejected
+        for ads_path in [
+            "foo.png:stream.png",
+            "foo.png::$DATA",
+            "books/hadzic_3rd/output/ch01/assets/fig_1_1_vi.png:hidden.png",
+            r"D:\BookTranslate\studio\foo.png:stream.png",
+            ":leading.png",
+            "1:/not_a_drive.png",
+        ] {
+            assert!(
+                reject_unc_or_device_path(ads_path).is_err(),
+                "expected reject_unc_or_device_path to reject {ads_path}"
+            );
+            let err = validate_allowed_image_path(ads_path, &cache, &ws).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::FORBIDDEN,
+                "expected FORBIDDEN for {ads_path}"
+            );
+        }
     }
 
     #[test]

@@ -446,6 +446,8 @@ def test_phase1_criterion1_clean_born_digital_vector_2ch_pilot(tmp_path: Path) -
     }
     validate_book_ir(ch13_sidecars)
     write_json_utf8(out_dir / "ch13" / "sidecars.json", ch13_sidecars)
+    assert (out_dir / "ch13" / "sidecars.json").is_file()
+    assert not (out_dir / "ch13" / "sidecars.v1.json").exists()
 
     # 5. Layer-1 Automated QA Gate on BOTH chapters (0E / 0W / 0 missing_vi)
     for slug in ("ch02", "ch13"):

@@ -832,4 +832,96 @@ describe("WorkbenchScreen", () => {
     expect(stageRule).not.toMatch(/justify-content:\s*center/);
     expect(imgRule).toMatch(/margin:\s*0\s+auto/);
   });
+
+  it("preserves <span class=\"ol\"> mean-pressure overline in equation preview/CSS and normalizes Windows backslashes + extended audit metrics on build FAIL", async () => {
+    // 1. Important #5: <span class="ol"> preserved in sanitizer & CSS
+    expect(
+      sanitizeEquationHtml('<span class="ol">P</span><sub>a</sub> = <i>CO</i> × <i>SVR</i>')
+    ).toBe('<span class="ol">P</span><sub>a</sub> = <i>CO</i> × <i>SVR</i>');
+
+    const fsModule = (await import(/* @vite-ignore */ `${"node:"}fs`)) as {
+      existsSync: (path: string) => boolean;
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const pathModule = (await import(/* @vite-ignore */ `${"node:"}path`)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cssPath = fsModule.existsSync(pathModule.resolve("src/styles.css"))
+      ? pathModule.resolve("src/styles.css")
+      : pathModule.resolve("apps/desktop/src/styles.css");
+    const cssText = fsModule.readFileSync(cssPath, "utf8");
+    expect(cssText).toMatch(/\.wb-eq-preview-render\s+\.ol/);
+
+    // 2. Minor #1: Windows backslash pdf_path normalization + pages_ok / jpx_remaining / drawing_loss_pages diagnostics
+    const coreWorkspace = createWorkspacePayload({
+      is_migrated: true,
+      book_id: "hadzic_3rd",
+      slug: "ch01",
+      vi_pdf_1to1: "books/hadzic_3rd/output/ch01/ch01_PDF_1to1.pdf",
+    });
+    const api = createMockApi(coreWorkspace);
+
+    let viRenderRev = 0;
+    vi.mocked(api.renderPagePreview).mockImplementation(async (pdfPath: string, page: number) => {
+      if (pdfPath === "books/hadzic_3rd/output/ch01/ch01_PDF_1to1.pdf") {
+        viRenderRev += 1;
+        return `http://medbook-img.localhost/cache%2Fwin_vi_p${page}_rev${viRenderRev}.png`;
+      }
+      return `http://medbook-img.localhost/cache%2Fwin_orig_p${page}.png`;
+    });
+
+    vi.mocked(api.buildUnit).mockResolvedValueOnce({
+      mode: "core",
+      status: "FAIL",
+      pass: false,
+      deliverables: {
+        pdf_1to1: {
+          // Windows backslashes returned by Python os.path on Windows
+          pdf_path: "books\\hadzic_3rd\\output\\ch01\\ch01_PDF_1to1.pdf",
+          pages_ok: false,
+          jpx_remaining: 2,
+          drawing_loss_pages: [3, 5],
+          pass: false,
+        },
+      },
+    });
+
+    render(
+      <WorkbenchScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+        onOpenTier1={vi.fn()}
+      />
+    );
+
+    const viImg = await screen.findByAltText("Translated PDF page");
+    expect(viImg.getAttribute("src")).toBe(
+      "http://medbook-img.localhost/cache%2Fwin_vi_p1_rev1.png"
+    );
+
+    // Also confirm <span class="ol"> renders inside live EQ preview
+    fireEvent.click(screen.getByRole("tab", { name: /Công thức EQ/i }));
+    const eqInput = await screen.findByLabelText(/HTML công thức eq_01/i);
+    fireEvent.change(eqInput, {
+      target: { value: '<span class="ol">P</span><sub>a</sub>' },
+    });
+    const eqPreview = screen.getByTestId("eq-preview-eq_01");
+    expect(eqPreview.querySelector("span.ol")?.textContent).toBe("P");
+
+    fireEvent.click(screen.getByRole("button", { name: /Lưu & Build lại/i }));
+
+    // Backslash path normalized to match activePdfAtStart and triggered immediate preview refresh (rev2)
+    await waitFor(() => {
+      expect(screen.getByAltText("Translated PDF page").getAttribute("src")).toBe(
+        "http://medbook-img.localhost/cache%2Fwin_vi_p1_rev2.png"
+      );
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("pages_ok: false");
+    expect(alert.textContent).toContain("jpx_remaining: 2");
+    expect(alert.textContent).toContain("drawing_loss_pages: 3, 5");
+  });
 });

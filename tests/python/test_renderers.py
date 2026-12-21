@@ -1366,3 +1366,93 @@ def test_reflow_margin_kp_css_contrast_span_and_stack_container(tmp_path: Path):
     assert '<span class="margin-kp-stack">' in html_out
     assert '<a class="margin-kp" id="kp-body-1" href="#kp-box-1">1</a>' in html_out
     assert '<span class="margin-kp" id="kp-body-2">2</span>' in html_out
+
+
+def test_reflow_and_epub_css_include_ol_overline_rule(tmp_path: Path):
+    """Important #5: verify mean-pressure overline `.ol, .overline { text-decoration: overline; }` in Reflow & EPUB CSS."""
+    from booktranslate_core._render_common import extract_theme_colors, resolve_profile
+    from booktranslate_core.render_epub import build_epub_css
+    from booktranslate_core.render_reflow import _build_reflow_css
+
+    profile = resolve_profile(_make_demo_profile(publisher_preset="lww"))
+    reflow_css = _build_reflow_css(extract_theme_colors(profile))
+    epub_css = build_epub_css(profile)
+
+    assert ".ol, .overline { text-decoration: overline; }" in reflow_css
+    assert ".ol, .overline { text-decoration: overline; }" in epub_css
+
+    # Also verify an equation using <span class="ol"> builds cleanly in EPUB 3 XML
+    unit_dir = tmp_path / "ch_ol"
+    (unit_dir / "batches").mkdir(parents=True)
+    batch = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u_title",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "en": "1. Hemodynamics",
+                "vi": "1. Huyết động học",
+            },
+            {
+                "uid": "u_eq",
+                "kind": "equation",
+                "page_1based": 1,
+                "en": "P_mean = CO * SVR",
+                "vi": "[[EQ:eq_mean_p]]",
+            },
+        ],
+    }
+    (unit_dir / "batches" / "batch_01_vi.json").write_text(
+        json.dumps(batch, ensure_ascii=False), encoding="utf-8"
+    )
+    (unit_dir / "layout_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "book_id": "demo",
+                "slug": "ch01",
+                "title_en": "1. Hemodynamics",
+                "title_vi": "1. Huyết động học",
+                "page_count": 1,
+                "reading_order": ["u_title", "u_eq"],
+                "callout_containers": [],
+                "page_slots": [],
+                "references_en": [],
+                "xrefs": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (unit_dir / "sidecars.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "book_id": "demo",
+                "slug": "ch01",
+                "equations": {
+                    "eq_mean_p": {
+                        "html_vi": '<span class="ol">P</span><sub>a</sub> = <i>CO</i> × <i>SVR</i>'
+                    }
+                },
+                "endnotes": [],
+                "figures": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    ep = build_epub_unit(unit_dir, profile, lite=False)
+    assert ep["xml_ok"] is True
+    with zipfile.ZipFile(ep["epub_path"], "r") as zf:
+        xhtml = zf.read("OEBPS/ch01.xhtml").decode("utf-8")
+        css_name = next(name for name in zf.namelist() if name.endswith(".css"))
+        css = zf.read(css_name).decode("utf-8")
+        assert '<span class="ol">P</span>' in xhtml
+        assert ".ol, .overline { text-decoration: overline; }" in css

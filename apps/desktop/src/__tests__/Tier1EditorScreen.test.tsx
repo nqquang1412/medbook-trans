@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
-import { Tier1EditorScreen } from "../screens/Tier1EditorScreen";
+import { buildMedbookAssetUrl, Tier1EditorScreen } from "../screens/Tier1EditorScreen";
 import { Tier1Canvas } from "../components/Tier1Canvas";
 import { Tier1Inspector } from "../components/Tier1Inspector";
 import type {
@@ -924,5 +924,315 @@ describe("Tier1EditorScreen", () => {
     expect(syncedList[1].text_vi).toBe("");
     expect(syncedList[1].pad).toBe(0);
     expect("en" in syncedList[1]).toBe(false);
+  });
+
+  it("emits http://medbook-img.localhost/ on Windows/WebView2, medbook-img://localhost/ on non-Windows, and uses convertFileSrc under isTauri()", () => {
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const origPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const g = globalThis as Record<string, unknown>;
+    const origIsTauri = g.isTauri;
+    const origInternals = g.__TAURI_INTERNALS__;
+
+    try {
+      delete g.isTauri;
+      delete g.__TAURI_INTERNALS__;
+
+      // 1. Windows userAgent -> http://medbook-img.localhost/<encoded>
+      Object.defineProperty(navigator, "userAgent", {
+        value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        configurable: true,
+      });
+      Object.defineProperty(navigator, "platform", {
+        value: "Win32",
+        configurable: true,
+      });
+      expect(buildMedbookAssetUrl("hadzic_3rd", "ch02", "assets/fig_2_1.png")).toBe(
+        "http://medbook-img.localhost/books%2Fhadzic_3rd%2Foutput%2Fch02%2Fassets%2Ffig_2_1.png"
+      );
+
+      // 2. Non-Windows -> medbook-img://localhost/<encoded>
+      Object.defineProperty(navigator, "userAgent", {
+        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15",
+        configurable: true,
+      });
+      Object.defineProperty(navigator, "platform", {
+        value: "MacIntel",
+        configurable: true,
+      });
+      expect(buildMedbookAssetUrl("hadzic_3rd", "ch02", "assets/fig_2_1.png")).toBe(
+        "medbook-img://localhost/books%2Fhadzic_3rd%2Foutput%2Fch02%2Fassets%2Ffig_2_1.png"
+      );
+
+      // 3. Inside Tauri runtime -> delegates to window.__TAURI_INTERNALS__.convertFileSrc
+      const mockConvert = vi.fn(
+        (path: string, protocol: string) => `http://${protocol}.localhost/${encodeURIComponent(path)}`
+      );
+      g.isTauri = true;
+      g.__TAURI_INTERNALS__ = { convertFileSrc: mockConvert };
+      const tauriUrl = buildMedbookAssetUrl("hadzic_3rd", "ch02", "assets\\fig_2_1.png");
+      expect(mockConvert).toHaveBeenCalledWith(
+        "books/hadzic_3rd/output/ch02/assets/fig_2_1.png",
+        "medbook-img"
+      );
+      expect(tauriUrl).toBe(
+        "http://medbook-img.localhost/books%2Fhadzic_3rd%2Foutput%2Fch02%2Fassets%2Ffig_2_1.png"
+      );
+    } finally {
+      if (origUa) Object.defineProperty(navigator, "userAgent", origUa);
+      if (origPlatform) Object.defineProperty(navigator, "platform", origPlatform);
+      if (origIsTauri === undefined) delete g.isTauri;
+      else g.isTauri = origIsTauri;
+      if (origInternals === undefined) delete g.__TAURI_INTERNALS__;
+      else g.__TAURI_INTERNALS__ = origInternals;
+    }
+  });
+
+  it("saves legacy batch-backed figures strictly via batches without populating sidecars.figures (no stray tier1_specs.json)", async () => {
+    const barashBatchFig: RasterPngSpec = {
+      schema_version: "1.0",
+      fig_id: "fig_p07_01",
+      source: {
+        type: "raster_png",
+        asset_relpath: "assets/fig_p07_01.png",
+      },
+      coord_mode: "px",
+      target_dpi: 300,
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [0, 18, 22, 228],
+          redact_bbox: [0, 35, 20, 212],
+          text_vi: "Chiều dòng điện tử",
+          fill: "#ffffff",
+          size_vi: 13.5,
+          pad: 0,
+        },
+      ],
+      raw_extra: {
+        __source_origin: "batch_axis",
+        __source_unit_uid: "u0026",
+      },
+    };
+
+    const legacyBarashWorkspace: UnitWorkspacePayload = {
+      is_migrated: false,
+      book_id: "barash_9th",
+      slug: "ch05",
+      orig_pdf: "books/barash_9th/raw/ch05.pdf",
+      vi_pdf_1to1: null,
+      vi_pdf_reflow: "books/barash_9th/output/ch05/ch05_PDF_Book.pdf",
+      total_pages: 91,
+      batches: [
+        {
+          schema_version: "1.0",
+          book_id: "barash_9th",
+          slug: "ch05",
+          batch_index: 1,
+          pages_1based: [1, 8],
+          units: [
+            {
+              uid: "u0026",
+              kind: "figure_caption",
+              page_1based: 7,
+              en: "Figure 5-1",
+              vi: "HÌNH 5–1",
+              // Intentionally omit fig_id and asset_path (real Barash ch05 batch format!)
+              raw_extra: {
+                tier1_axis_vi: [
+                  {
+                    bbox: [0, 18, 22, 228],
+                    redact_bbox: [0, 35, 20, 212],
+                    text_vi: "Chiều dòng điện tử",
+                    fill: "#ffffff",
+                    size_vi: 13.5,
+                    pad: 0,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      sidecars: {
+        schema_version: "1.0",
+        book_id: "barash_9th",
+        slug: "ch05",
+        equations: {},
+        endnotes: [],
+        figures: [],
+      },
+      figures: [barashBatchFig],
+      qa_report: null,
+    };
+
+    const api = createMockApi(legacyBarashWorkspace);
+    render(
+      <Tier1EditorScreen
+        api={api}
+        bookId="barash_9th"
+        slug="ch05"
+        onBack={vi.fn()}
+      />
+    );
+
+    const textInput = (await screen.findByDisplayValue(
+      "Chiều dòng điện tử"
+    )) as HTMLTextAreaElement;
+    fireEvent.change(textInput, { target: { value: "Chiều dòng electron (đã sửa)" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Lưu$/i }));
+    await waitFor(() => {
+      expect(api.saveUnitEdits).toHaveBeenCalledTimes(1);
+    });
+
+    const [, , savedBatches, savedSidecars] = vi.mocked(api.saveUnitEdits).mock.calls[0];
+    // Must NEVER populate sidecars.figures for a batch-backed figure on an unmigrated legacy chapter
+    expect(savedSidecars?.figures).toEqual([]);
+    // Must match u0026 via __source_unit_uid and persist edited label into batches
+    const syncedAxis = (
+      savedBatches[0].units[0].raw_extra?.tier1_axis_vi as Array<Record<string, unknown>>
+    )[0];
+    expect(syncedAxis.text_vi).toBe("Chiều dòng electron (đã sửa)");
+  });
+
+  it("resets Tier1Inspector htmlModeOpen & sizeViDraft on multi-figure switch with colliding label IDs and preloads raw PNG size in localized mode", async () => {
+    const vecFigA: PdfVectorSpec = {
+      schema_version: "1.0",
+      fig_id: "fc_alpha",
+      source: {
+        type: "pdf_vector",
+        pdf_path: "books/hadzic_3rd/raw/ch01.pdf",
+        page_1based: 2,
+        crop_rect_pt: [0, 0, 200, 100],
+      },
+      coord_mode: "pdf_pt",
+      target_dpi: 300,
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [10, 10, 100, 30],
+          text_vi: "Nhãn A",
+          html_vi: "<b>Nhãn A</b>",
+          fill: null,
+          size_vi: 11,
+          pad: 0,
+        },
+      ],
+    };
+    const vecFigB: PdfVectorSpec = {
+      schema_version: "1.0",
+      fig_id: "fc_beta",
+      source: {
+        type: "pdf_vector",
+        pdf_path: "books/hadzic_3rd/raw/ch01.pdf",
+        page_1based: 3,
+        crop_rect_pt: [0, 0, 200, 100],
+      },
+      coord_mode: "pdf_pt",
+      target_dpi: 300,
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [10, 10, 100, 30],
+          text_vi: "Nhãn B",
+          html_vi: null,
+          fill: null,
+          size_vi: 7.5,
+          pad: 0,
+        },
+      ],
+    };
+    const rasterFig1: RasterPngSpec = {
+      schema_version: "1.0",
+      fig_id: "fig_r1",
+      source: { type: "raster_png", asset_relpath: "assets/fig_r1.png" },
+      coord_mode: "px",
+      target_dpi: 300,
+      out_relpath: "assets/fig_r1_vi.png",
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [10, 10, 120, 40],
+          text_vi: "Hình raster 1",
+          fill: "auto",
+          size_vi: 9,
+          pad: 0,
+        },
+      ],
+    };
+    const rasterFig2: RasterPngSpec = {
+      schema_version: "1.0",
+      fig_id: "fig_r2",
+      source: { type: "raster_png", asset_relpath: "assets/fig_r2.png" },
+      coord_mode: "px",
+      target_dpi: 300,
+      out_relpath: "assets/fig_r2_vi.png",
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [20, 20, 140, 50],
+          text_vi: "Hình raster 2",
+          fill: "auto",
+          size_vi: 10,
+          pad: 0,
+        },
+      ],
+    };
+
+    const workspace = createWorkspacePayload([vecFigA, vecFigB, rasterFig1, rasterFig2]);
+    const api = createMockApi(workspace);
+
+    render(
+      <Tier1EditorScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+      />
+    );
+
+    // 1. On fc_alpha (lbl_001): htmlModeOpen is true and size_vi is 11; clear size_vi draft to ""
+    expect(await screen.findByDisplayValue("Nhãn A")).toBeTruthy();
+    const htmlToggleA = screen.getByLabelText(/HTML giàu định dạng/i) as HTMLInputElement;
+    expect(htmlToggleA.checked).toBe(true);
+    expect(screen.getByLabelText(/Mã HTML nhãn/i)).toBeTruthy();
+    const sizeInput = screen.getByLabelText(/Cỡ chữ/i) as HTMLInputElement;
+    expect(sizeInput.value).toBe("11");
+    fireEvent.change(sizeInput, { target: { value: "" } });
+    expect(sizeInput.value).toBe("");
+
+    // Switch to fc_beta which ALSO has lbl_001 (colliding label ID!) -> htmlModeOpen MUST reset to false and sizeViDraft to "7.5"
+    fireEvent.click(screen.getByRole("button", { name: /fc_beta/i }));
+    expect(await screen.findByDisplayValue("Nhãn B")).toBeTruthy();
+    const htmlToggleB = screen.getByLabelText(/HTML giàu định dạng/i) as HTMLInputElement;
+    expect(htmlToggleB.checked).toBe(false);
+    expect(screen.queryByLabelText(/Mã HTML nhãn/i)).toBeNull();
+    expect((screen.getByLabelText(/Cỡ chữ/i) as HTMLInputElement).value).toBe("7.5");
+
+    // 2. Switch to fig_r1, enter Bản VI (localized mode), then switch to fig_r2 while staying in Bản VI
+    fireEvent.click(screen.getByRole("button", { name: /fig_r1/i }));
+    expect(await screen.findByDisplayValue("Hình raster 1")).toBeTruthy();
+    const rawR1 = screen.getByAltText(/Ảnh gốc fig_r1/i) as HTMLImageElement;
+    Object.defineProperty(rawR1, "naturalWidth", { value: 800, configurable: true });
+    Object.defineProperty(rawR1, "naturalHeight", { value: 600, configurable: true });
+    fireEvent.load(rawR1);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Bản VI$/i }));
+    expect(screen.getByAltText(/Bản Việt hóa fig_r1/i)).toBeTruthy();
+
+    // Switch directly to fig_r2 while ALREADY in localized mode -> hidden raw preload image measures fig_r2's true 640x480 size!
+    fireEvent.click(screen.getByRole("button", { name: /fig_r2/i }));
+    expect(await screen.findByDisplayValue("Hình raster 2")).toBeTruthy();
+    const hiddenMeasureImg = screen.getByTestId("tier1-raw-measure-img") as HTMLImageElement;
+    expect(hiddenMeasureImg.getAttribute("src")).toContain("fig_r2.png");
+    Object.defineProperty(hiddenMeasureImg, "naturalWidth", { value: 640, configurable: true });
+    Object.defineProperty(hiddenMeasureImg, "naturalHeight", { value: 480, configurable: true });
+    fireEvent.load(hiddenMeasureImg);
+
+    const stageFrame = screen.getByTestId("tier1-stage-frame");
+    const svg = screen.getByLabelText(/Lớp khung vector nhãn Tier-1/i);
+    expect(stageFrame.style.width).toBe("640px");
+    expect(stageFrame.style.height).toBe("480px");
+    expect(svg.getAttribute("viewBox")).toBe("0 0 640 480");
   });
 });

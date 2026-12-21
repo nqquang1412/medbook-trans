@@ -80,6 +80,7 @@ const ALLOWED_SPAN_CLASSES = new Set([
   "den",
   "eq-inline",
   "eq-math",
+  "ol",
   "overline",
   "sqrt",
   "radicand",

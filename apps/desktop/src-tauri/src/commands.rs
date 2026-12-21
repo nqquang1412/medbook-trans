@@ -1,17 +1,20 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use medbook_core::ai::{AntigravityBridgeProvider, AntigravityJobSpec, AntigravityLaunchPack};
-use medbook_core::db::scanner::{scan_workspace, ScanSummary};
+use medbook_core::db::scanner::{refresh_unit_in_db, scan_workspace, ScanSummary};
 use medbook_core::db::{BookRow, JobRow, QaRunRow, UnitRow};
 use medbook_core::error::CoreError;
 use medbook_core::ir::adapter::{
-    detect_dialect, read_batch_ir, read_unit_sidecars, write_batch_ir, write_unit_sidecars,
+    detect_dialect, detect_unit_dialect, read_batch_ir, read_unit_sidecars, write_batch_ir,
+    write_unit_sidecars,
 };
-use medbook_core::ir::tier1::{Tier1FigureSpec, Tier1Source};
-use medbook_core::ir::{BatchIR, LegacyDialect, UnitSidecarsIR};
+use medbook_core::ir::tier1::{
+    LabelAlign, LabelDir, Tier1CoordMode, Tier1FigureSpec, Tier1Label, Tier1Source,
+};
+use medbook_core::ir::{BatchIR, FigureRef, LegacyDialect, UnitSidecarsIR};
 use medbook_core::worker_client::ProgressEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -65,14 +68,23 @@ pub fn scan_books(state: State<'_, StudioState>) -> Result<ScanSummary, String> 
     scan_workspace(&state.workspace_root, &mut db).map_err(|err| err.to_string())
 }
 
-/// 2. Lists all indexed books from SQLite.
+/// 2. Lists all indexed books from SQLite (auto-scanning once when the catalog is empty).
 #[tauri::command(rename_all = "snake_case")]
 pub fn list_books(state: State<'_, StudioState>) -> Result<Vec<BookRow>, String> {
-    let db = state
+    list_books_from_state(&state)
+}
+
+pub(crate) fn list_books_from_state(state: &StudioState) -> Result<Vec<BookRow>, String> {
+    let mut db = state
         .db
         .lock()
         .map_err(|_| "Studio database lock poisoned".to_string())?;
-    db.list_books().map_err(|err| err.to_string())
+    let books = db.list_books().map_err(|err| err.to_string())?;
+    if books.is_empty() && state.workspace_root.join("books").is_dir() {
+        let _ = scan_workspace(&state.workspace_root, &mut db);
+        return db.list_books().map_err(|err| err.to_string());
+    }
+    Ok(books)
 }
 
 /// 3. Lists all indexed chapter/appendix units for a given `book_id`.
@@ -93,16 +105,24 @@ pub fn get_unit_workspace(
     book_id: String,
     slug: String,
 ) -> Result<UnitWorkspacePayload, String> {
-    validate_identifier(&book_id, "book_id")?;
-    validate_identifier(&slug, "slug")?;
+    load_unit_workspace_from_state(&state, &book_id, &slug)
+}
 
-    let book_dir = state.workspace_root.join("books").join(&book_id);
+pub(crate) fn load_unit_workspace_from_state(
+    state: &StudioState,
+    book_id: &str,
+    slug: &str,
+) -> Result<UnitWorkspacePayload, String> {
+    validate_identifier(book_id, "book_id")?;
+    validate_identifier(slug, "slug")?;
+
+    let book_dir = state.workspace_root.join("books").join(book_id);
     if !book_dir.is_dir() {
         return Err(format!("Book directory not found: {}", book_dir.display()));
     }
-    let unit_dir = book_dir.join("output").join(&slug);
+    let unit_dir = book_dir.join("output").join(slug);
     let is_migrated = book_dir.join("book_profile.json").is_file();
-    let dialect = resolve_book_dialect(&book_dir)?;
+    let dialect = resolve_book_dialect(&book_dir, Some(slug))?;
 
     let orig_pdf_path = book_dir.join("raw").join(format!("{slug}.pdf"));
     let orig_pdf = orig_pdf_path
@@ -110,7 +130,7 @@ pub fn get_unit_workspace(
         .then(|| normalize_slashes(&orig_pdf_path));
 
     let (vi_pdf_1to1, vi_pdf_reflow) = if unit_dir.is_dir() {
-        find_unit_deliverable_pdfs(&unit_dir, &slug)
+        find_unit_deliverable_pdfs(&unit_dir, slug)
     } else {
         (None, None)
     };
@@ -126,15 +146,18 @@ pub fn get_unit_workspace(
     } else {
         UnitSidecarsIR {
             schema_version: "1.0".into(),
-            book_id: Some(book_id.clone()),
-            slug: Some(slug.clone()),
+            book_id: Some(book_id.to_string()),
+            slug: Some(slug.to_string()),
             equations: BTreeMap::new(),
             endnotes: Vec::new(),
             figures: Vec::new(),
             raw_extra: Map::new(),
         }
     };
-    let figures = sidecars.figures.clone();
+
+    let mut figures = sidecars.figures.clone();
+    let batch_figures = hydrate_batch_tier1_figures(&unit_dir, &batches, &figures);
+    figures.extend(batch_figures);
 
     let manifest_pages = read_manifest_page_count(&unit_dir.join("layout_manifest.json"));
     let batch_max_page = batches.iter().map(|b| b.pages_1based[1]).max().unwrap_or(0);
@@ -145,7 +168,7 @@ pub fn get_unit_workspace(
             .db
             .lock()
             .map_err(|_| "Studio database lock poisoned".to_string())?;
-        db.list_qa_runs(&book_id, Some(&slug))
+        db.list_qa_runs(book_id, Some(slug))
             .ok()
             .and_then(|runs| runs.into_iter().next())
             .and_then(|latest| serde_json::from_str::<Value>(&latest.report_json).ok())
@@ -154,8 +177,8 @@ pub fn get_unit_workspace(
 
     Ok(UnitWorkspacePayload {
         is_migrated,
-        book_id,
-        slug,
+        book_id: book_id.to_string(),
+        slug: slug.to_string(),
         orig_pdf,
         vi_pdf_1to1,
         vi_pdf_reflow,
@@ -183,7 +206,7 @@ pub fn save_unit_edits(
     if !book_dir.is_dir() {
         return Err(format!("Book directory not found: {}", book_dir.display()));
     }
-    let dialect = resolve_book_dialect(&book_dir)?;
+    let dialect = resolve_book_dialect(&book_dir, Some(&slug))?;
     let unit_dir = book_dir.join("output").join(&slug);
     let batches_dir = unit_dir.join("batches");
 
@@ -198,6 +221,10 @@ pub fn save_unit_edits(
 
     if let Some(sc) = &sidecars {
         write_unit_sidecars(&unit_dir, sc, dialect).map_err(|err| err.to_string())?;
+    }
+
+    if let Ok(mut db) = state.db.lock() {
+        let _ = refresh_unit_in_db(&state.workspace_root, &book_id, &slug, &mut db);
     }
 
     Ok(())
@@ -401,7 +428,7 @@ pub async fn build_unit(
         params.insert("variants".into(), json!(variants));
     }
 
-    run_worker_job_with_progress(
+    let res = run_worker_job_with_progress(
         &app,
         &state,
         &book_id,
@@ -409,7 +436,13 @@ pub async fn build_unit(
         "build_unit",
         Value::Object(params),
     )
-    .await
+    .await;
+
+    if let Ok(mut db) = state.db.lock() {
+        let _ = refresh_unit_in_db(&state.workspace_root, &book_id, &slug, &mut db);
+    }
+
+    res
 }
 
 /// 10. Merges all built units of a migrated book into full-book deliverables.
@@ -421,6 +454,7 @@ pub async fn merge_book(
     variants: Vec<String>,
 ) -> Result<Value, String> {
     validate_identifier(&book_id, "book_id")?;
+    check_merge_book_profile(&state.workspace_root, &book_id)?;
 
     let mut params = Map::new();
     params.insert(
@@ -521,6 +555,10 @@ async fn run_worker_job_with_progress(
         },
     );
 
+    // Emit initial 0% progress immediately before blocking on RPC so Cancel binds right away.
+    let initial_progress = build_initial_progress_event(&job_id, method);
+    let _ = app.emit(JOB_PROGRESS_EVENT_NAME, &initial_progress);
+
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ProgressEvent>();
     let emit_app = app.clone();
     let forward_task = tokio::spawn(async move {
@@ -548,19 +586,56 @@ async fn run_worker_job_with_progress(
     upsert_job_quietly(
         state,
         &JobRow {
-            job_id,
+            job_id: job_id.clone(),
             book_id: book_id.to_string(),
             slug: slug.map(str::to_string),
             method: method.to_string(),
             status: final_status.to_string(),
             progress_pct: final_pct,
-            message: final_msg,
+            message: final_msg.clone(),
             created_at,
             updated_at: Utc::now().to_rfc3339(),
         },
     );
 
+    // Guarantee UI progress bars clear cleanly on completed/cancelled/failed transitions.
+    let _ = app.emit(
+        JOB_PROGRESS_EVENT_NAME,
+        &ProgressEvent {
+            job_id,
+            pct: final_pct,
+            stage: final_status.to_string(),
+            message: final_msg,
+        },
+    );
+
     rpc_res.map_err(|err| err.to_string())
+}
+
+pub(crate) fn build_initial_progress_event(job_id: &str, method: &str) -> ProgressEvent {
+    ProgressEvent {
+        job_id: job_id.to_string(),
+        pct: 0.0,
+        stage: "starting".to_string(),
+        message: format!("Đang khởi chạy {method}..."),
+    }
+}
+
+pub(crate) fn check_merge_book_profile(
+    workspace_root: &Path,
+    book_id: &str,
+) -> Result<PathBuf, String> {
+    let profile_path = workspace_root
+        .join("books")
+        .join(book_id)
+        .join("book_profile.json");
+    if !profile_path.is_file() {
+        return Err(format!(
+            "Ghép sách tự động chỉ hỗ trợ sách đã di trú có book_profile.json (không tìm thấy {})",
+            normalize_slashes(&profile_path)
+        ));
+    }
+    Ok(profile_path)
 }
 
 fn upsert_job_quietly(state: &StudioState, job: &JobRow) {
@@ -584,54 +659,423 @@ pub(crate) fn validate_identifier(value: &str, field_name: &str) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn resolve_book_dialect(book_dir: &Path) -> Result<LegacyDialect, String> {
-    let profile_path = book_dir.join("book_profile.json");
-    if profile_path.is_file() {
-        if let Ok(text) = fs::read_to_string(&profile_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if val.get("schema_version").and_then(Value::as_str) == Some("1.0") {
-                    // Use CanonicalV1 unless this is a legacy book whose existing batches remain legacy.
-                    if let Ok(detected) = detect_dialect(book_dir) {
-                        if detected == LegacyDialect::CanonicalV1 {
-                            return Ok(LegacyDialect::CanonicalV1);
-                        }
-                        if sample_batch_is_canonical(book_dir) {
-                            return Ok(LegacyDialect::CanonicalV1);
-                        }
-                        return Ok(detected);
-                    }
-                    return Ok(LegacyDialect::CanonicalV1);
-                }
-            }
-        }
+pub(crate) fn resolve_book_dialect(
+    book_dir: &Path,
+    slug: Option<&str>,
+) -> Result<LegacyDialect, String> {
+    match slug {
+        Some(s) => detect_unit_dialect(book_dir, s).map_err(|err| err.to_string()),
+        None => detect_dialect(book_dir).map_err(|err| err.to_string()),
     }
-    detect_dialect(book_dir).map_err(|err| err.to_string())
 }
 
-fn sample_batch_is_canonical(book_dir: &Path) -> bool {
-    let output_dir = book_dir.join("output");
-    let Ok(entries) = fs::read_dir(&output_dir) else {
-        return true;
+#[derive(Debug, Default, Clone)]
+struct ManifestFigureMeta {
+    asset_relpath: Option<String>,
+    fig_id: Option<String>,
+}
+
+/// Hydrates legacy batch-backed Tier-1 figures (`raw_extra.tier1_axis_vi`) that are not already
+/// present in `sidecars.figures`, resolving `fig_id` and `asset_relpath` from `figure_ref`,
+/// `raw_extra`, and fallback `layout_manifest.json` (`caption_uid`/`uid` lookup).
+fn hydrate_batch_tier1_figures(
+    unit_dir: &Path,
+    batches: &[BatchIR],
+    existing_sidecar_figures: &[Tier1FigureSpec],
+) -> Vec<Tier1FigureSpec> {
+    let mut seen_fig_ids: HashSet<String> = HashSet::new();
+    let mut seen_assets: HashSet<String> = HashSet::new();
+    for fig in existing_sidecar_figures {
+        seen_fig_ids.insert(fig.fig_id.clone());
+        if let Tier1Source::RasterPng { asset_relpath } = &fig.source {
+            seen_assets.insert(normalize_rel_asset_key(asset_relpath));
+        }
+    }
+
+    let mut manifest_map: Option<HashMap<String, ManifestFigureMeta>> = None;
+    let mut hydrated = Vec::new();
+
+    for batch in batches {
+        for unit in &batch.units {
+            let Some(labels_arr) = unit.raw_extra.get("tier1_axis_vi").and_then(Value::as_array)
+            else {
+                continue;
+            };
+            if labels_arr.is_empty() {
+                continue;
+            }
+
+            let mut fig_id_opt: Option<String> = None;
+            let mut asset_opt: Option<String> = None;
+
+            if let Some(fig_ref) = &unit.figure_ref {
+                match fig_ref {
+                    FigureRef::Id(id) => {
+                        if !id.trim().is_empty() {
+                            fig_id_opt = Some(id.trim().to_string());
+                        }
+                    }
+                    FigureRef::Detailed {
+                        fig_id,
+                        asset_relpath,
+                        ..
+                    } => {
+                        if !fig_id.trim().is_empty() {
+                            fig_id_opt = Some(fig_id.trim().to_string());
+                        }
+                        if let Some(rel) = asset_relpath {
+                            if !rel.trim().is_empty() {
+                                asset_opt = Some(rel.trim().replace('\\', "/"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if fig_id_opt.is_none() {
+                fig_id_opt = extract_json_id_str(&unit.raw_extra, &["fig_id", "fig_num"]);
+            }
+            if asset_opt.is_none() {
+                asset_opt = extract_json_nonempty_str(
+                    &unit.raw_extra,
+                    &["asset_path", "asset_rel", "asset_relpath", "asset", "image"],
+                )
+                .map(|s| s.replace('\\', "/"));
+            }
+
+            if asset_opt.is_none() || fig_id_opt.is_none() {
+                let map = manifest_map.get_or_insert_with(|| {
+                    read_manifest_figure_map(&unit_dir.join("layout_manifest.json"))
+                });
+                if let Some(meta) = map.get(&unit.uid) {
+                    if asset_opt.is_none() {
+                        asset_opt = meta.asset_relpath.clone();
+                    }
+                    if fig_id_opt.is_none() {
+                        fig_id_opt = meta.fig_id.clone();
+                    }
+                }
+            }
+
+            let Some(asset_relpath) = asset_opt.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let fig_id = fig_id_opt
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| stem_from_relpath(&asset_relpath))
+                .unwrap_or_else(|| unit.uid.clone());
+
+            let asset_key = normalize_rel_asset_key(&asset_relpath);
+            if seen_fig_ids.contains(&fig_id) || seen_assets.contains(&asset_key) {
+                continue;
+            }
+
+            let Some((coord_mode, labels)) = parse_legacy_axis_labels(labels_arr) else {
+                continue;
+            };
+
+            let out_relpath = find_existing_localized_asset_relpath(unit_dir, &asset_relpath);
+            let mut raw_extra = Map::new();
+            raw_extra.insert("__source_origin".into(), Value::String("batch_axis".into()));
+            raw_extra.insert(
+                "__source_unit_uid".into(),
+                Value::String(unit.uid.clone()),
+            );
+
+            let spec = Tier1FigureSpec {
+                schema_version: "1.0".into(),
+                fig_id: fig_id.clone(),
+                source: Tier1Source::RasterPng {
+                    asset_relpath: asset_relpath.clone(),
+                },
+                coord_mode,
+                target_dpi: 300,
+                labels,
+                out_relpath,
+                notes: None,
+                raw_extra,
+            };
+
+            if spec.validate().is_ok() {
+                seen_fig_ids.insert(fig_id);
+                seen_assets.insert(asset_key);
+                hydrated.push(spec);
+            }
+        }
+    }
+
+    hydrated
+}
+
+fn read_manifest_figure_map(manifest_path: &Path) -> HashMap<String, ManifestFigureMeta> {
+    let mut out = HashMap::new();
+    let Ok(meta) = fs::metadata(manifest_path) else {
+        return out;
     };
-    let mut saw_any_batch = false;
-    for entry in entries.filter_map(|e| e.ok()) {
-        let batches_dir = entry.path().join("batches");
-        let Ok(files) = fs::read_dir(&batches_dir) else {
-            continue;
-        };
-        for file in files.filter_map(|e| e.ok()) {
-            let name = file.file_name().to_string_lossy().into_owned();
-            if name.starts_with("batch_") && name.ends_with(".json") {
-                saw_any_batch = true;
-                if let Ok(text) = fs::read_to_string(file.path()) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        return val.get("schema_version").and_then(Value::as_str) == Some("1.0");
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return out;
+    }
+    let Ok(text) = fs::read_to_string(manifest_path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+
+    let mut record_entry = |obj: &Map<String, Value>| {
+        let asset_relpath = extract_json_nonempty_str(
+            obj,
+            &["asset_rel", "asset_path", "asset_relpath", "asset", "image"],
+        )
+        .map(|s| s.replace('\\', "/"));
+        let fig_id = extract_json_id_str(obj, &["fig_id", "fig_num"]);
+        if asset_relpath.is_none() && fig_id.is_none() {
+            return;
+        }
+        for uid_key in ["caption_uid", "uid"] {
+            if let Some(uid) = obj
+                .get(uid_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let entry = out
+                    .entry(uid.to_string())
+                    .or_insert_with(ManifestFigureMeta::default);
+                if entry.asset_relpath.is_none() {
+                    entry.asset_relpath = asset_relpath.clone();
+                }
+                if entry.fig_id.is_none() {
+                    entry.fig_id = fig_id.clone();
+                }
+            }
+        }
+    };
+
+    if let Some(pages) = val.get("pages").and_then(Value::as_array) {
+        for page in pages {
+            for list_key in ["elements", "regions", "figures"] {
+                if let Some(items) = page.get(list_key).and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(obj) = item.as_object() {
+                            record_entry(obj);
+                        }
                     }
                 }
             }
         }
     }
-    !saw_any_batch
+
+    if let Some(figs) = val.get("figures").and_then(Value::as_array) {
+        for item in figs {
+            if let Some(obj) = item.as_object() {
+                record_entry(obj);
+            }
+        }
+    }
+    if let Some(figs) = val
+        .get("raw_extra")
+        .and_then(|re| re.get("figures"))
+        .and_then(Value::as_array)
+    {
+        for item in figs {
+            if let Some(obj) = item.as_object() {
+                record_entry(obj);
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_legacy_axis_labels(labels_arr: &[Value]) -> Option<(Tier1CoordMode, Vec<Tier1Label>)> {
+    let mut coord_mode = Tier1CoordMode::Px;
+    let mut labels = Vec::with_capacity(labels_arr.len());
+
+    for (idx, item) in labels_arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if idx == 0 {
+            if let Some(cm) = obj.get("coord_mode").and_then(Value::as_str) {
+                coord_mode = match cm {
+                    "norm" => Tier1CoordMode::Norm,
+                    _ => Tier1CoordMode::Px,
+                };
+            }
+        }
+
+        let redact_bbox = obj
+            .get("redact_bbox")
+            .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok());
+        let redact_bboxes = obj
+            .get("redact_bboxes")
+            .and_then(|v| serde_json::from_value::<Vec<[f64; 4]>>(v.clone()).ok())
+            .unwrap_or_default();
+        // Legacy blank erase strips (e.g. Barash ch05) may supply only `redact_bbox` without `bbox`.
+        let Some(bbox) = obj
+            .get("bbox")
+            .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok())
+            .or(redact_bbox)
+            .or_else(|| redact_bboxes.first().copied())
+        else {
+            continue;
+        };
+
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("lbl_{:03}", idx + 1));
+
+        let text_vi = obj
+            .get("text_vi")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        let fill = obj
+            .get("fill")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|f| is_valid_legacy_raster_fill(f))
+            .map(str::to_string)
+            .or_else(|| Some("auto".to_string()));
+
+        let size_vi = obj
+            .get("size_vi")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let pad = obj
+            .get("pad")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.max(0.0));
+        let angle = obj
+            .get("angle")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && (-360.0..=360.0).contains(v));
+        let dir = obj
+            .get("dir")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<LabelDir>(v.clone()).ok());
+        let align = obj
+            .get("align")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<LabelAlign>(v.clone()).ok());
+        let bold = obj.get("bold").and_then(Value::as_bool);
+        let italic = obj.get("italic").and_then(Value::as_bool);
+        let color = obj
+            .get("color")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| is_hex_color_str(c))
+            .map(str::to_string);
+        let family = obj
+            .get("family")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let max_width = obj
+            .get("max_width")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        labels.push(Tier1Label {
+            id,
+            bbox,
+            redact_bbox,
+            redact_bboxes,
+            text_vi,
+            html_vi: None,
+            fill,
+            size_vi,
+            pad,
+            angle,
+            dir,
+            align,
+            bold,
+            italic,
+            color,
+            family,
+            max_width,
+        });
+    }
+
+    if labels.is_empty() {
+        None
+    } else {
+        Some((coord_mode, labels))
+    }
+}
+
+fn find_existing_localized_asset_relpath(unit_dir: &Path, asset_relpath: &str) -> Option<String> {
+    let p = Path::new(asset_relpath);
+    let stem = p.file_stem()?.to_str()?;
+    if stem.ends_with("_vi") {
+        return None;
+    }
+    let parent = p.parent().map(|d| d.to_string_lossy().replace('\\', "/"));
+    let vi_rel = match parent {
+        Some(dir) if !dir.is_empty() => format!("{dir}/{stem}_vi.png"),
+        _ => format!("{stem}_vi.png"),
+    };
+    unit_dir.join(&vi_rel).is_file().then_some(vi_rel)
+}
+
+fn extract_json_nonempty_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = obj
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn extract_json_id_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        match obj.get(k) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+            Some(Value::Number(n)) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn stem_from_relpath(relpath: &str) -> Option<String> {
+    Path::new(relpath)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_rel_asset_key(relpath: &str) -> String {
+    let norm = relpath.trim().replace('\\', "/");
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+fn is_hex_color_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_legacy_raster_fill(fill: &str) -> bool {
+    is_hex_color_str(fill) || matches!(fill, "auto" | "sample" | "auto_vgrad" | "none")
 }
 
 fn load_unit_batches(batches_dir: &Path, dialect: LegacyDialect) -> Result<Vec<BatchIR>, String> {
@@ -1090,7 +1534,7 @@ mod tests {
         )
         .unwrap();
 
-        let dialect = resolve_book_dialect(&book_dir).unwrap();
+        let dialect = resolve_book_dialect(&book_dir, None).unwrap();
         assert_eq!(dialect, LegacyDialect::CanonicalV1);
     }
 
@@ -1223,5 +1667,122 @@ mod tests {
         let err_pdf =
             normalize_tier1_source_paths(&ws, "hadzic_3rd", "ch13", &mut spec_out_pdf).unwrap_err();
         assert!(err_pdf.contains("workspace_root"), "unexpected: {err_pdf}");
+    }
+
+    #[test]
+    fn get_unit_workspace_hydrates_legacy_batch_tier1_figures_from_hadzic_ch02_and_barash_ch05() {
+        let ws = PathBuf::from(r"D:\BookTranslate");
+        let studio_root = ws.join("studio");
+        let tmp = TempDir::new().unwrap();
+        let state = StudioState::new(
+            ws.clone(),
+            studio_root,
+            tmp.path().join("preview_cache"),
+            medbook_core::db::StudioDb::open_in_memory().unwrap(),
+        );
+
+        // 1. Hadzic ch02 (no tier1_specs.json; batch units carry fig_id + asset_path + tier1_axis_vi)
+        if ws.join("books/hadzic_3rd/output/ch02/batches").is_dir() {
+            let hadzic_ws = load_unit_workspace_from_state(&state, "hadzic_3rd", "ch02").unwrap();
+            assert!(!hadzic_ws.is_migrated);
+            assert!(
+                hadzic_ws.sidecars.figures.is_empty(),
+                "hadzic_3rd/ch02 has no tier1_specs.json so sidecars.figures must remain empty"
+            );
+            assert!(
+                hadzic_ws.figures.len() >= 8,
+                "expected >= 8 hydrated batch-backed figures in hadzic_3rd/ch02, got {}",
+                hadzic_ws.figures.len()
+            );
+            for fig in &hadzic_ws.figures {
+                fig.validate().expect("hydrated hadzic figure must be schema-valid");
+                assert_eq!(
+                    fig.raw_extra.get("__source_origin").and_then(Value::as_str),
+                    Some("batch_axis")
+                );
+                assert!(fig
+                    .raw_extra
+                    .get("__source_unit_uid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()));
+                assert!(!fig.labels.is_empty());
+            }
+        }
+
+        // 2. Barash ch05 (no tier1_specs.json; batch units omit asset_path -> resolved from layout_manifest.json,
+        //    and includes blank erase strips with redact_bbox only)
+        if ws.join("books/barash_9th/output/ch05/batches").is_dir() {
+            let barash_ws = load_unit_workspace_from_state(&state, "barash_9th", "ch05").unwrap();
+            assert!(!barash_ws.is_migrated);
+            assert!(
+                barash_ws.sidecars.figures.is_empty(),
+                "barash_9th/ch05 has no tier1_specs.json so sidecars.figures must remain empty"
+            );
+            assert!(
+                barash_ws.figures.len() >= 16,
+                "expected >= 16 hydrated figures in barash_9th/ch05 via manifest fallback, got {}",
+                barash_ws.figures.len()
+            );
+            let fig_u0026 = barash_ws
+                .figures
+                .iter()
+                .find(|f| {
+                    f.raw_extra
+                        .get("__source_unit_uid")
+                        .and_then(Value::as_str)
+                        == Some("u0026")
+                })
+                .expect("barash_9th/ch05 u0026 figure must hydrate via layout_manifest.json");
+            assert_eq!(
+                fig_u0026.source,
+                Tier1Source::RasterPng {
+                    asset_relpath: "assets/fig_p07_01.png".into()
+                }
+            );
+            for fig in &barash_ws.figures {
+                fig.validate().expect("hydrated barash figure must be schema-valid");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_book_guard_and_initial_progress_and_auto_catalog_scan() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let legacy_dir = ws.join("books/hadzic_3rd/output/ch01/batches");
+        let core_dir = ws.join("books/pilot_vec/output/ch01/batches");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&core_dir).unwrap();
+        fs::write(legacy_dir.join("batch_01_vi.json"), "{}").unwrap();
+        fs::write(
+            ws.join("books/pilot_vec/book_profile.json"),
+            r#"{"schema_version":"1.0","book_id":"pilot_vec","title_vi":"Sách Thí điểm"}"#,
+        )
+        .unwrap();
+        fs::write(core_dir.join("batch_01_vi.json"), "{}").unwrap();
+
+        // Pre-RPC merge guard rejects unmigrated legacy books and allows migrated books
+        let err = check_merge_book_profile(&ws, "hadzic_3rd").unwrap_err();
+        assert!(err.contains("book_profile.json"), "unexpected: {err}");
+        assert!(check_merge_book_profile(&ws, "pilot_vec").is_ok());
+
+        // Initial 0% progress event uses canonical starting stage
+        let ev = build_initial_progress_event("job-99", "build_unit");
+        assert_eq!(ev.job_id, "job-99");
+        assert_eq!(ev.pct, 0.0);
+        assert_eq!(ev.stage, "starting");
+        assert!(ev.message.contains("build_unit"));
+
+        // Empty DB triggers automatic initial scan inside list_books_from_state
+        let state = StudioState::new(
+            ws.clone(),
+            ws.join("studio"),
+            tmp.path().join("preview_cache"),
+            medbook_core::db::StudioDb::open_in_memory().unwrap(),
+        );
+        let books = list_books_from_state(&state).unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(books.iter().any(|b| b.book_id == "hadzic_3rd" && !b.is_migrated));
+        assert!(books.iter().any(|b| b.book_id == "pilot_vec" && b.is_migrated));
     }
 }

@@ -578,7 +578,7 @@ def test_worker_rpc_validates_all_five_envelopes_and_rejects_invalid():
     err_with_data = {
         "type": "error",
         "id": "req-001",
-        "code": -32001,
+        "code": -32800,
         "message": "Job cancelled by user",
         "data": {"job_id": "req-001"},
     }

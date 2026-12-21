@@ -535,6 +535,7 @@ def _handle_build_unit(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
     raw_pdf_param = params.get("raw_pdf")
     raw_pdf: Path | None = Path(raw_pdf_param.strip()) if isinstance(raw_pdf_param, str) and raw_pdf_param.strip() else None
 
+    import jsonschema
     from booktranslate_core._render_common import validate_deliverables
     from booktranslate_core.render_1to1 import build_1to1_unit
     from booktranslate_core.render_epub import build_epub_unit
@@ -589,6 +590,8 @@ def _handle_build_unit(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
                     deliverables_res["epub3"] = ep_res
                 if want_lite:
                     deliverables_res["epub3_lite"] = ep_res.get("lite_audit") or ep_res
+        except jsonschema.ValidationError as exc:
+            raise RpcError(ERR_INVALID_PARAMS, f"Invalid profile: {exc.message}") from exc
         except (FileNotFoundError, ValueError) as exc:
             raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 

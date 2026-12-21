@@ -452,6 +452,7 @@ fn write_unit_sidecars_roundtrip_and_no_empty_files_when_absent() {
         raw_extra: serde_json::Map::new(),
     };
     write_unit_sidecars(&canon_empty_dir, &empty_sc, LegacyDialect::CanonicalV1).unwrap();
+    assert!(!canon_empty_dir.join("sidecars.json").exists());
     assert!(!canon_empty_dir.join("sidecars.v1.json").exists());
 
     let canon_dir = tmp.join("canon_full");
@@ -508,6 +509,14 @@ fn write_unit_sidecars_roundtrip_and_no_empty_files_when_absent() {
         raw_extra: serde_json::Map::new(),
     };
     write_unit_sidecars(&canon_dir, &canon_sc, LegacyDialect::CanonicalV1).unwrap();
+    assert!(
+        canon_dir.join("sidecars.json").is_file(),
+        "CanonicalV1 must write sidecars.json"
+    );
+    assert!(
+        !canon_dir.join("sidecars.v1.json").exists(),
+        "CanonicalV1 must not write deprecated sidecars.v1.json"
+    );
     let reloaded = read_unit_sidecars(&canon_dir, LegacyDialect::CanonicalV1).unwrap();
     assert_eq!(canon_sc, reloaded);
 }
@@ -742,13 +751,14 @@ fn cross_dialect_canonical_v1_writes_strip_internal_legacy_metadata() {
     let reloaded_batch = read_batch_ir(&canon_batch_dst, LegacyDialect::CanonicalV1).unwrap();
     assert_eq!(reloaded_batch.units.len(), legacy_batch.units.len());
 
-    // 2. Legacy sidecars (tier1_specs.json) -> CanonicalV1 sidecars.v1.json
+    // 2. Legacy sidecars (tier1_specs.json) -> CanonicalV1 sidecars.json
     let legacy_sc_dir = Path::new("D:/BookTranslate/books/barash_9th/output/ch10");
     let legacy_sc = read_unit_sidecars(legacy_sc_dir, LegacyDialect::Barash9th).unwrap();
     let canon_sc_dir = tmp.join("barash_ch10_canonical");
     write_unit_sidecars(&canon_sc_dir, &legacy_sc, LegacyDialect::CanonicalV1).unwrap();
+    assert!(canon_sc_dir.join("sidecars.json").is_file());
     let canon_sc_val: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(canon_sc_dir.join("sidecars.v1.json")).unwrap(),
+        &std::fs::read_to_string(canon_sc_dir.join("sidecars.json")).unwrap(),
     )
     .unwrap();
     assert_no_legacy_meta_keys(&canon_sc_val);
@@ -1063,4 +1073,339 @@ fn deny_unknown_fields_on_tier1_source_and_untagged_detailed_variants() {
         "BlankPagePolicy::Detailed must reject unknown fields"
     );
     assert!(serde_json::from_value::<BlankPagePolicy>(serde_json::json!("drop_in_reflow")).is_ok());
+}
+
+#[test]
+fn canonical_v1_sidecars_legacy_v1_fallback_and_python_interop() {
+    use medbook_core::ir::adapter::detect_unit_dialect;
+
+    let tmp = std::env::temp_dir().join("medbook_ir_sidecars_interop_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Read-only backward-compatible fallback to sidecars.v1.json when sidecars.json is absent
+    let legacy_v1_dir = tmp.join("fallback_v1_only");
+    std::fs::create_dir_all(&legacy_v1_dir).unwrap();
+    let mut legacy_eqs = BTreeMap::new();
+    legacy_eqs.insert(
+        "eq_old".into(),
+        EquationEntry {
+            html_vi: Some("<i>P</i> = <i>Q</i> × <i>R</i>".into()),
+            en_text: Some("P = Q * R".into()),
+            asset_relpath: None,
+            inline_in_table: Some(false),
+            raw_extra: serde_json::Map::new(),
+        },
+    );
+    let legacy_sc = UnitSidecarsIR {
+        schema_version: "1.0".into(),
+        book_id: Some("pilot_fb".into()),
+        slug: Some("ch01".into()),
+        equations: legacy_eqs,
+        endnotes: vec![],
+        figures: vec![],
+        raw_extra: serde_json::Map::new(),
+    };
+    std::fs::write(
+        legacy_v1_dir.join("sidecars.v1.json"),
+        serde_json::to_string_pretty(&legacy_sc).unwrap(),
+    )
+    .unwrap();
+    let loaded_fallback = read_unit_sidecars(&legacy_v1_dir, LegacyDialect::CanonicalV1).unwrap();
+    assert_eq!(loaded_fallback, legacy_sc);
+
+    // When sidecars.json is subsequently written, sidecars.json takes precedence over sidecars.v1.json
+    let mut newer_sc = legacy_sc.clone();
+    newer_sc.equations.insert(
+        "eq_new".into(),
+        EquationEntry {
+            html_vi: Some("<span class=\"ol\">P</span><sub>a</sub>".into()),
+            en_text: None,
+            asset_relpath: None,
+            inline_in_table: Some(true),
+            raw_extra: serde_json::Map::new(),
+        },
+    );
+    write_unit_sidecars(&legacy_v1_dir, &newer_sc, LegacyDialect::CanonicalV1).unwrap();
+    assert!(legacy_v1_dir.join("sidecars.json").is_file());
+    let loaded_primary = read_unit_sidecars(&legacy_v1_dir, LegacyDialect::CanonicalV1).unwrap();
+    assert!(loaded_primary.equations.contains_key("eq_new"));
+
+    // 2. Cross-layer verification: Rust-written sidecars.json is directly read & validated by Python qa_layer1 + load_unit_ir
+    let unit_dir = tmp.join("py_interop_book").join("output").join("ch01");
+    std::fs::create_dir_all(unit_dir.join("batches")).unwrap();
+    std::fs::create_dir_all(unit_dir.join("assets")).unwrap();
+    std::fs::write(
+        tmp.join("py_interop_book").join("book_profile.json"),
+        r#"{"schema_version":"1.0","book_id":"py_interop_book"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        detect_unit_dialect(&tmp.join("py_interop_book"), "ch01").unwrap(),
+        LegacyDialect::CanonicalV1
+    );
+
+    let clean_batch = BatchIR {
+        schema_version: "1.0".into(),
+        book_id: "py_interop_book".into(),
+        slug: "ch01".into(),
+        batch_index: 1,
+        pages_1based: [1, 1],
+        units: vec![UnitIR {
+            uid: "u_001".into(),
+            kind: UnitKind::Paragraph,
+            page_1based: 1,
+            bbox_pt: None,
+            en: Some("Monitor patient blood pressure.".into()),
+            vi: Some("Theo dõi huyết áp bệnh nhân.".into()),
+            split: None,
+            table: None,
+            figure_ref: None,
+            raw_extra: serde_json::Map::new(),
+        }],
+        raw_top_extra: serde_json::Map::new(),
+    };
+    write_batch_ir(
+        &unit_dir.join("batches").join("batch_01_vi.json"),
+        &clean_batch,
+        LegacyDialect::CanonicalV1,
+    )
+    .unwrap();
+    std::fs::write(
+        unit_dir.join("layout_manifest.json"),
+        serde_json::json!({
+            "schema_version": "1.0",
+            "book_id": "py_interop_book",
+            "slug": "ch01",
+            "title_en": "Chapter 1",
+            "title_vi": "Chương 1",
+            "reading_order": ["u_001"],
+            "callout_containers": [],
+            "page_slots": [],
+            "references_en": [],
+            "xrefs": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Write a sidecars.json containing a banned term ("người bệnh") inside a Tier-1 figure label
+    let mut interop_eqs = BTreeMap::new();
+    interop_eqs.insert(
+        "eq_map".into(),
+        EquationEntry {
+            html_vi: Some("<span class=\"ol\">P</span> = <i>CO</i> × <i>SVR</i>".into()),
+            en_text: Some("P = CO * SVR".into()),
+            asset_relpath: None,
+            inline_in_table: Some(false),
+            raw_extra: serde_json::Map::new(),
+        },
+    );
+    let mut interop_sc = UnitSidecarsIR {
+        schema_version: "1.0".into(),
+        book_id: Some("py_interop_book".into()),
+        slug: Some("ch01".into()),
+        equations: interop_eqs,
+        endnotes: vec![],
+        figures: vec![Tier1FigureSpec {
+            schema_version: "1.0".into(),
+            fig_id: "fig_interop_1".into(),
+            source: Tier1Source::RasterPng {
+                asset_relpath: "assets/fig_interop_1.png".into(),
+            },
+            coord_mode: Tier1CoordMode::Px,
+            target_dpi: 300,
+            labels: vec![Tier1Label {
+                id: "lbl_1".into(),
+                bbox: [10.0, 10.0, 120.0, 40.0],
+                redact_bbox: None,
+                redact_bboxes: vec![],
+                text_vi: "Vị trí người bệnh".into(),
+                html_vi: None,
+                fill: Some("#ffffff".into()),
+                size_vi: Some(9.0),
+                pad: Some(0.0),
+                angle: None,
+                dir: None,
+                align: None,
+                bold: None,
+                italic: None,
+                color: None,
+                family: None,
+                max_width: None,
+            }],
+            out_relpath: None,
+            notes: None,
+            raw_extra: serde_json::Map::new(),
+        }],
+        raw_extra: serde_json::Map::new(),
+    };
+    write_unit_sidecars(&unit_dir, &interop_sc, LegacyDialect::CanonicalV1).unwrap();
+    assert!(unit_dir.join("sidecars.json").is_file());
+
+    let studio_python = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("studio root")
+        .join("python");
+    let py_check = r#"
+import sys
+from pathlib import Path
+from PIL import Image
+sys.path.insert(0, sys.argv[1])
+from booktranslate_core.qa_layer1 import run_qa_layer1
+from booktranslate_core._render_common import load_unit_ir
+
+unit_dir = Path(sys.argv[2])
+Image.new("RGB", (240, 120), color=(255, 255, 255)).save(unit_dir / "assets" / "fig_interop_1.png")
+
+qa_fail = run_qa_layer1(unit_dir / "batches")
+assert qa_fail["status"] == "FAIL", f"Expected FAIL for banned term in Rust-written sidecars.json, got {qa_fail}"
+assert any("sidecars.json" in (f.get("field_path") or "") for f in qa_fail["findings"]), qa_fail["findings"]
+
+ir = load_unit_ir(unit_dir)
+assert "eq_map" in ir["eq_vi_map"], f"Expected eq_map from sidecars.json, got {ir['eq_vi_map']}"
+assert len(ir["sidecars"].get("figures", [])) == 1
+assert "fig_interop_1" in ir["tier1_rendered"] and ir["tier1_rendered"]["fig_interop_1"].is_file()
+print("PYTHON_INTEROP_FAIL_DETECTED_OK")
+"#;
+    let out = std::process::Command::new("python")
+        .args([
+            "-c",
+            py_check,
+            &studio_python.to_string_lossy(),
+            &unit_dir.to_string_lossy(),
+        ])
+        .output()
+        .expect("invoke python for cross-layer sidecars.json interop check");
+    assert!(
+        out.status.success(),
+        "Python interop check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Fix the banned term in Rust -> re-write sidecars.json -> Python qa_layer1 now reports PASS
+    interop_sc.figures[0].labels[0].text_vi = "Tư thế bệnh nhân".into();
+    write_unit_sidecars(&unit_dir, &interop_sc, LegacyDialect::CanonicalV1).unwrap();
+
+    let py_pass = r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from booktranslate_core.qa_layer1 import run_qa_layer1
+unit_dir = Path(sys.argv[2])
+qa = run_qa_layer1(unit_dir / "batches")
+assert qa["status"] == "PASS", f"Expected PASS after Rust fix, got {qa}"
+assert qa["errors_count"] == 0 and qa["warnings_count"] == 0
+"#;
+    let out_pass = std::process::Command::new("python")
+        .args([
+            "-c",
+            py_pass,
+            &studio_python.to_string_lossy(),
+            &unit_dir.to_string_lossy(),
+        ])
+        .output()
+        .expect("invoke python for sidecars.json PASS check");
+    assert!(
+        out_pass.status.success(),
+        "Python PASS check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_pass.stdout),
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+}
+
+#[test]
+fn detect_dialect_supports_book_profile_json_with_deterministic_legacy_precedence() {
+    use medbook_core::ir::adapter::detect_unit_dialect;
+
+    let tmp = std::env::temp_dir().join("medbook_ir_dialect_precedence_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Brand-new canonical book with book_profile.json (schema_version 1.0) and no batches -> CanonicalV1
+    let fresh_canon = tmp.join("new_textbook");
+    std::fs::create_dir_all(&fresh_canon).unwrap();
+    std::fs::write(
+        fresh_canon.join("book_profile.json"),
+        r#"{"schema_version":"1.0","book_id":"new_textbook"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        detect_dialect(&fresh_canon).unwrap(),
+        LegacyDialect::CanonicalV1
+    );
+
+    // 2. Unmigrated legacy book that already has book_profile.json alongside legacy batches -> MUST stay legacy!
+    let hybrid_legacy = tmp.join("hadzic_3rd");
+    let hybrid_batches = hybrid_legacy
+        .join("output")
+        .join("ch01")
+        .join("batches");
+    std::fs::create_dir_all(&hybrid_batches).unwrap();
+    std::fs::write(
+        hybrid_legacy.join("book_profile.json"),
+        r#"{"schema_version":"1.0","book_id":"hadzic_3rd"}"#,
+    )
+    .unwrap();
+    std::fs::copy(
+        Path::new("D:/BookTranslate/books/hadzic_3rd/output/ch01/batches/batch_01_vi.json"),
+        hybrid_batches.join("batch_01_vi.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        detect_dialect(&hybrid_legacy).unwrap(),
+        LegacyDialect::Hadzic3rd,
+        "Legacy batches on disk must take precedence over book_profile.json"
+    );
+    assert_eq!(
+        detect_unit_dialect(&hybrid_legacy, "ch01").unwrap(),
+        LegacyDialect::Hadzic3rd
+    );
+
+    // 3. Even a non-legacy directory name with book_profile.json + Oxford legacy batch sniffs Oxford5th deterministically
+    let hybrid_renamed = tmp.join("renamed_oxford_with_profile");
+    let renamed_batches = hybrid_renamed
+        .join("output")
+        .join("abbr")
+        .join("batches");
+    std::fs::create_dir_all(&renamed_batches).unwrap();
+    std::fs::write(
+        hybrid_renamed.join("book_profile.json"),
+        r#"{"schema_version":"1.0","book_id":"renamed_oxford_with_profile"}"#,
+    )
+    .unwrap();
+    std::fs::copy(
+        Path::new("D:/BookTranslate/books/oxford_5th/output/abbr/batches/batch_01_vi.json"),
+        renamed_batches.join("batch_01_vi.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        detect_dialect(&hybrid_renamed).unwrap(),
+        LegacyDialect::Oxford5th
+    );
+
+    // 4. Once batches are canonical (schema_version == "1.0"), even a legacy-named dir resolves to CanonicalV1
+    let migrated_hadzic = tmp.join("migrated_check").join("hadzic_3rd");
+    let mig_batches = migrated_hadzic.join("output").join("ch01").join("batches");
+    std::fs::create_dir_all(&mig_batches).unwrap();
+    std::fs::write(
+        migrated_hadzic.join("book_profile.json"),
+        r#"{"schema_version":"1.0","book_id":"hadzic_3rd"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mig_batches.join("batch_01_vi.json"),
+        r#"{"schema_version":"1.0","book_id":"hadzic_3rd","slug":"ch01","batch_index":1,"pages_1based":[1,2],"units":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        detect_dialect(&migrated_hadzic).unwrap(),
+        LegacyDialect::CanonicalV1
+    );
+    assert_eq!(
+        detect_unit_dialect(&migrated_hadzic, "ch01").unwrap(),
+        LegacyDialect::CanonicalV1
+    );
 }

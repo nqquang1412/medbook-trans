@@ -195,6 +195,7 @@ span.frac {{
 }}
 span.frac > span.num {{ padding: 0 0.25em 0.1em; border-bottom: 1px solid #161616; }}
 span.frac > span.den {{ padding: 0.1em 0.25em 0; }}
+.ol, .overline {{ text-decoration: overline; }}
 a.cite-lk {{ color: #0b5a9c; text-decoration: none; }}
 span.mm-pill {{
   display: inline-block;

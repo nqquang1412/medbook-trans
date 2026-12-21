@@ -188,8 +188,9 @@ def _run_legacy_script(
     if os.name == "nt":
         popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-
+    proc: subprocess.Popen[str] | None = None
+    t_out: threading.Thread | None = None
+    t_err: threading.Thread | None = None
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     line_count_box = [0]
@@ -210,13 +211,14 @@ def _run_legacy_script(
         except Exception:
             pass
 
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines, True), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines, False), daemon=True)
-    t_out.start()
-    t_err.start()
-
     cancelled = False
     try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines, True), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines, False), daemon=True)
+        t_out.start()
+        t_err.start()
+
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -230,18 +232,23 @@ def _run_legacy_script(
         if not cancelled:
             proc.wait()
     finally:
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
+        if proc is not None and proc.poll() is None:
+            _kill_process_tree(proc)
+        if t_out is not None:
+            t_out.join(timeout=2.0)
+        if t_err is not None:
+            t_err.join(timeout=2.0)
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
 
     duration = round(time.monotonic() - t0, 3)
     rc = -1 if cancelled else int(proc.returncode if proc.returncode is not None else -1)

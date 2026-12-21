@@ -128,7 +128,7 @@
         },
         "code": {
           "type": "integer",
-          "description": "JSON-RPC 2.0 integer error code (-32700 parse, -32601 method not found, -32602 invalid params, -32603 internal, -32001 cancelled)."
+          "description": "JSON-RPC 2.0 integer error code (-32700 parse, -32601 method not found, -32602 invalid params, -32603 internal, -32800 cancelled)."
         },
         "message": {
           "type": "string",

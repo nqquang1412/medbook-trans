@@ -218,7 +218,9 @@ export function Tier1Canvas({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [wipePct, setWipePct] = useState<number>(50);
   const [showOverlay, setShowOverlay] = useState<boolean>(true);
-  const [measuredImgSize, setMeasuredImgSize] = useState<{
+  const rawMeasureKey = `${figure.fig_id}|${rawImageUrl ?? ""}`;
+  const [measuredImg, setMeasuredImg] = useState<{
+    key: string;
     width: number;
     height: number;
   } | null>(null);
@@ -226,10 +228,13 @@ export function Tier1Canvas({
 
   const overflowSet = useMemo(() => new Set(overflowLabelIds), [overflowLabelIds]);
 
-  // Reset measured dimensions when switching figures or raw source URL
-  useEffect(() => {
-    setMeasuredImgSize(null);
-  }, [figure.fig_id, rawImageUrl]);
+  const measuredImgSize = useMemo(
+    () =>
+      measuredImg && measuredImg.key === rawMeasureKey
+        ? { width: measuredImg.width, height: measuredImg.height }
+        : null,
+    [measuredImg, rawMeasureKey]
+  );
 
   // Guarantee window drag listeners are cleaned up on unmount
   useEffect(() => {
@@ -365,10 +370,12 @@ export function Tier1Canvas({
 
   const handleImageLoad = (
     ev: React.SyntheticEvent<HTMLImageElement>,
-    kind: "raw" | "preview"
+    kind: "raw" | "preview",
+    expectedKey: string = rawMeasureKey
   ) => {
     const img = ev.currentTarget;
     if (img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+    if (expectedKey !== rawMeasureKey) return;
     if (figure.source.type === "pdf_vector" && kind === "raw") {
       // Do not allow an uncropped page preview to override crop_rect_pt intrinsic dimensions
       return;
@@ -378,7 +385,11 @@ export function Tier1Canvas({
       // keep SVG px coordinate space locked strictly to the raw PNG's natural dimensions.
       return;
     }
-    setMeasuredImgSize({ width: img.naturalWidth, height: img.naturalHeight });
+    setMeasuredImg({
+      key: expectedKey,
+      width: img.naturalWidth,
+      height: img.naturalHeight,
+    });
   };
 
   const renderOriginalPlaceholder = () => (
@@ -472,13 +483,44 @@ export function Tier1Canvas({
 
           {viewMode === "localized" && (
             <div className="tier1-layer tier1-layer--base">
+              {figure.source.type === "raster_png" &&
+                rawImageUrl &&
+                measuredImgSize === null && (
+                  <img
+                    key={`measure-${rawMeasureKey}`}
+                    src={rawImageUrl}
+                    alt=""
+                    aria-hidden="true"
+                    data-testid="tier1-raw-measure-img"
+                    className="sr-only"
+                    ref={(el) => {
+                      if (
+                        el &&
+                        el.complete &&
+                        el.naturalWidth > 0 &&
+                        el.naturalHeight > 0
+                      ) {
+                        setMeasuredImg((prev) =>
+                          prev && prev.key === rawMeasureKey
+                            ? prev
+                            : {
+                                key: rawMeasureKey,
+                                width: el.naturalWidth,
+                                height: el.naturalHeight,
+                              }
+                        );
+                      }
+                    }}
+                    onLoad={(ev) => handleImageLoad(ev, "raw", rawMeasureKey)}
+                  />
+                )}
               {previewImageUrl ? (
                 <img
                   src={previewImageUrl}
                   alt={`Bản Việt hóa ${figure.fig_id}`}
                   className="tier1-stage-img"
                   draggable={false}
-                  onLoad={(ev) => handleImageLoad(ev, "preview")}
+                  onLoad={(ev) => handleImageLoad(ev, "preview", rawMeasureKey)}
                 />
               ) : (
                 renderLocalizedPlaceholder()
