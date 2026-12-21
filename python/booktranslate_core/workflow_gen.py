@@ -171,22 +171,31 @@ def build_unit_deliverables(slug: str, profile: dict) -> dict:
     return results
 
 
-def verify_completed_unit(slug: str) -> dict | None:
-    """Strictly verifies Layer-1 QA (0E/0W/0 missing) and deliverable audits on disk."""
-    udir = BOOK_DIR / "output" / slug
-    bdir = udir / "batches"
+def _qa_layer1_passes(slug: str) -> bool:
+    """Checks that all translated batches exist and pass Layer-1 QA with 0E/0W/0 missing."""
+    bdir = BOOK_DIR / "output" / slug / "batches"
     if not bdir.is_dir():
-        return None
+        return False
     en_files = sorted(bdir.glob("batch_*_en.json"))
     vi_files = sorted(bdir.glob("batch_*_vi.json"))
     if not en_files or len(en_files) != len(vi_files):
-        return None
-
+        return False
     try:
         qa = run_qa_layer1(bdir)
     except Exception:
-        return None
-    if qa["status"] != "PASS" or qa["errors_count"] != 0 or qa["warnings_count"] != 0 or qa["missing_vi"] != 0:
+        return False
+    return (
+        qa.get("status") == "PASS"
+        and qa.get("errors_count") == 0
+        and qa.get("warnings_count") == 0
+        and qa.get("missing_vi") == 0
+    )
+
+
+def verify_completed_unit(slug: str) -> dict | None:
+    """Strictly verifies Layer-1 QA (0E/0W/0 missing) and deliverable audits on disk."""
+    udir = BOOK_DIR / "output" / slug
+    if not _qa_layer1_passes(slug):
         return None
 
     audit_checks = []
@@ -316,20 +325,30 @@ async def main():
                         completed_map[slug] = disk_ok
                         newly_done += 1
                         break
-                    build_unit_deliverables(slug, profile)
-                    disk_ok = verify_completed_unit(slug)
-                    if disk_ok is not None:
-                        completed_map[slug] = disk_ok
-                        newly_done += 1
-                        break
-                    last_err = f"Post-agent verification failed for {{slug}}"
+                    if _qa_layer1_passes(slug):
+                        build_unit_deliverables(slug, profile)
+                        disk_ok = verify_completed_unit(slug)
+                        if disk_ok is not None:
+                            completed_map[slug] = disk_ok
+                            newly_done += 1
+                            break
+                        last_err = f"Post-agent deliverable verification failed for {{slug}}"
+                    else:
+                        last_err = f"Layer-1 QA gate not passed for {{slug}}; skipping deliverable build"
                 except Exception as exc:
                     last_err = str(exc)
+                    rec = verify_completed_unit(slug)
+                    if rec is not None:
+                        log(f"[W{{wid + 1}} -> {{slug}}] Xác minh đĩa đạt chuẩn 100% sau ngoại lệ!")
+                        completed_map[slug] = rec
+                        newly_done += 1
+                        break
                     if _is_quota_error(last_err):
                         sec = max(quota_state["reset_seconds"], _parse_quota_reset_seconds(last_err))
                         quota_state["hit"] = True
                         quota_state["reset_seconds"] = sec
-                        quota_state["slugs"].append(slug)
+                        if slug not in quota_state["slugs"]:
+                            quota_state["slugs"].append(slug)
                         log(f"[W{{wid + 1}} QUOTA-429] Chạm hạn mức tại {{slug}} (Resets in ~{{sec}}s) — dừng ngay!")
                         raise RuntimeError(f"QUOTA_EXHAUSTED reset_seconds={{sec}} slug={{slug}}")
 
@@ -346,7 +365,11 @@ async def main():
 
     if todo:
         phase(f"Dịch song song {{BOOK_ID}} (x{{min(concurrency, len(todo))}}, Model=inherit, LPT={{lpt_order}})")
-        await parallel(list(range(min(concurrency, len(todo)))), worker_loop)
+        try:
+            await parallel(list(range(min(concurrency, len(todo)))), worker_loop)
+        except RuntimeError:
+            if not quota_state["hit"]:
+                raise
 
     final_merge = None
     if (not skip_merge) and completed_map and (not quota_state["hit"]):

@@ -21,6 +21,7 @@ from PIL import Image
 import pymupdf
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_CACHE_GLOB = "pg_*.png"
 
 
 def read_png_dimensions(png_path: Path | str) -> tuple[int, int]:
@@ -46,14 +47,12 @@ class PreviewCache:
         self.max_entries = max_entries
         self._lock = threading.Lock()
         self._last_ts_ns = 0
-        self._lru: OrderedDict[str, None] = OrderedDict()
+        self._lru: OrderedDict[str, int] = OrderedDict()
         self._seed_lru_from_disk()
 
     def _seed_lru_from_disk(self) -> None:
         existing: list[tuple[int, str]] = []
-        for p in self.cache_dir.glob("*.png"):
-            if p.name.startswith(".tmp_"):
-                continue
+        for p in self.cache_dir.glob(_CACHE_GLOB):
             try:
                 st = p.stat()
             except OSError:
@@ -61,7 +60,7 @@ class PreviewCache:
             existing.append((st.st_mtime_ns, p.name))
         existing.sort(key=lambda item: (item[0], item[1]))
         for mtime_ns, name in existing:
-            self._lru[name] = None
+            self._lru[name] = mtime_ns
             if mtime_ns > self._last_ts_ns:
                 self._last_ts_ns = mtime_ns
 
@@ -89,29 +88,33 @@ class PreviewCache:
         except OSError:
             pass
         name = png_path.name
-        self._lru[name] = None
+        self._lru[name] = now_ns
         self._lru.move_to_end(name)
 
     def _evict_locked(self, protected_name: str | None = None) -> None:
-        # Sync any externally added cache PNGs so disk count stays bounded <= max_entries
-        disk_pngs: list[tuple[int, str]] = []
-        for p in self.cache_dir.glob("*.png"):
-            if p.name.startswith(".tmp_"):
-                continue
+        # Sync any externally added pg_*.png files ordered by actual st_mtime_ns
+        untracked: list[tuple[int, str]] = []
+        for p in self.cache_dir.glob(_CACHE_GLOB):
             if p.name not in self._lru:
                 try:
-                    disk_pngs.append((p.stat().st_mtime_ns, p.name))
+                    untracked.append((p.stat().st_mtime_ns, p.name))
                 except OSError:
                     continue
-        if disk_pngs:
-            disk_pngs.sort(key=lambda item: (item[0], item[1]))
-            # Prepend newly discovered older files ahead of tracked hot items
-            rebuilt: OrderedDict[str, None] = OrderedDict()
-            for _, name in disk_pngs:
-                rebuilt[name] = None
-            for name in self._lru:
-                if (self.cache_dir / name).is_file():
-                    rebuilt[name] = None
+        if untracked:
+            merged: list[tuple[int, str]] = list(untracked)
+            for name, recorded_ns in self._lru.items():
+                p = self.cache_dir / name
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                merged.append((max(st.st_mtime_ns, recorded_ns), name))
+            merged.sort(key=lambda item: (item[0], item[1]))
+            rebuilt: OrderedDict[str, int] = OrderedDict()
+            for mtime_ns, name in merged:
+                rebuilt[name] = mtime_ns
+                if mtime_ns > self._last_ts_ns:
+                    self._last_ts_ns = mtime_ns
             self._lru = rebuilt
         else:
             stale = [name for name in self._lru if not (self.cache_dir / name).is_file()]
@@ -119,9 +122,9 @@ class PreviewCache:
                 self._lru.pop(name, None)
 
         while len(self._lru) > self.max_entries:
-            oldest_name, _ = self._lru.popitem(last=False)
+            oldest_name, oldest_ns = self._lru.popitem(last=False)
             if oldest_name == protected_name:
-                self._lru[oldest_name] = None
+                self._lru[oldest_name] = oldest_ns
                 self._lru.move_to_end(oldest_name)
                 if len(self._lru) <= 1:
                     break

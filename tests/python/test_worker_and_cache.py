@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -757,3 +760,357 @@ raise SystemExit(worker_main.main())
 
 def worker_main_err_internal() -> int:
     return -32603
+
+
+def _prepare_generated_workflow_book(
+    book_dir: Path,
+    slugs: list[str],
+    deliverables: list[str],
+) -> Path:
+    (book_dir / "raw").mkdir(parents=True, exist_ok=True)
+    toc = {
+        "schema_version": "1.0",
+        "book_id": book_dir.name,
+        "title_en": "Demo Book",
+        "title_vi": "Sách Demo",
+        "language_variant": "us",
+        "parts": [],
+        "units": [
+            {
+                "slug": sl,
+                "kind": "chapter",
+                "title_en": f"Chapter {i + 1}",
+                "title_vi": None,
+                "pdf_pages_1based": [i * 5 + 1, i * 5 + 5],
+                "page_count": 5,
+                "part_id": None,
+            }
+            for i, sl in enumerate(slugs)
+        ],
+    }
+    (book_dir / "raw" / "book_toc.json").write_text(
+        json.dumps(toc, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    for sl in slugs:
+        udir = book_dir / "output" / sl
+        bdir = udir / "batches"
+        bdir.mkdir(parents=True, exist_ok=True)
+        (udir / "layout_manifest.json").write_text("{}", encoding="utf-8")
+        (bdir / "batch_01_en.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "slug": sl,
+                    "batch_id": "batch_01",
+                    "units": [
+                        {
+                            "uid": f"{sl}_u_0001",
+                            "kind": "paragraph",
+                            "page_1based": 1,
+                            "en": "Administer propofol 2 mg/kg IV to the patient.",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    profile = {
+        "book_id": book_dir.name,
+        "title_vi": "Sách Demo Workflow",
+        "deliverables": deliverables,
+    }
+    return generate_workflow_script(book_dir, profile)
+
+
+def _exec_generated_workflow(
+    script_path: Path,
+    *,
+    wf_args: dict[str, Any],
+    agent_fn: Any,
+    extra_overrides: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    src = script_path.read_text(encoding="utf-8")
+    assert src.rstrip().endswith("await main()")
+    body = src.rsplit("await main()", 1)[0]
+
+    logs: list[str] = []
+
+    async def _parallel(items: list[Any], fn: Any) -> list[Any]:
+        return list(await asyncio.gather(*(fn(item) for item in items)))
+
+    ns: dict[str, Any] = {
+        "__name__": "__medbook_wf_test__",
+        "args": wf_args,
+        "phase": lambda msg: logs.append(f"PHASE: {msg}"),
+        "log": lambda msg: logs.append(str(msg)),
+        "parallel": _parallel,
+        "agent": agent_fn,
+    }
+    exec(compile(body, str(script_path), "exec"), ns)
+    if extra_overrides:
+        ns.update(extra_overrides)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        asyncio.run(ns["main"]())
+
+    raw_out = buf.getvalue().strip()
+    assert raw_out, "Generated workflow main() produced empty stdout instead of JSON summary"
+    return json.loads(raw_out), logs
+
+
+def test_workflow_gen_executes_main_handles_429_and_emits_quota_summary(tmp_path: Path):
+    book_dir = tmp_path / "wf_quota_book"
+    script_path = _prepare_generated_workflow_book(
+        book_dir,
+        slugs=["ch01", "ch02"],
+        deliverables=["pdf_reflow_a4", "epub3"],
+    )
+
+    async def _agent_429(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("HTTP 429 ResourceExhausted — Resets in 1h2m3s")
+
+    summary, _ = _exec_generated_workflow(
+        script_path,
+        wf_args={"units": "all", "concurrency": 2, "lpt_order": True, "skip_merge": False},
+        agent_fn=_agent_429,
+    )
+
+    assert summary["stopped_reason"] == "QUOTA_EXHAUSTED"
+    assert summary["quota_reset_seconds"] == 3723
+    assert len(summary["quota_paused_slugs"]) >= 1
+    assert summary["passed_slugs"] == []
+    assert summary["final_merge"] is None
+
+
+def test_workflow_gen_gates_build_on_qa_and_recovers_completed_unit_on_exception(tmp_path: Path):
+    book_dir = tmp_path / "wf_gate_book"
+    script_path = _prepare_generated_workflow_book(
+        book_dir,
+        slugs=["ch01", "ch02"],
+        deliverables=["pdf_reflow_a4", "epub3"],
+    )
+
+    build_calls: list[str] = []
+
+    async def _agent_mixed(**kwargs: Any) -> dict[str, Any]:
+        role = str(kwargs.get("role", ""))
+        if "ch01" in role:
+            # Returns without writing batch_01_vi.json -> Layer-1 QA fails, must NOT call build_unit_deliverables
+            return {"status": "FAIL"}
+        # For ch02: writes valid batch_01_vi.json + passing audits on disk, then raises a post-completion 429
+        udir = book_dir / "output" / "ch02"
+        (udir / "batches" / "batch_01_vi.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "slug": "ch02",
+                    "batch_id": "batch_01",
+                    "units": [
+                        {
+                            "uid": "ch02_u_0001",
+                            "kind": "paragraph",
+                            "page_1based": 1,
+                            "en": "Administer propofol 2 mg/kg IV to the patient.",
+                            "vi": "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân.",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (udir / "reflow_audit.json").write_text(
+            json.dumps({"pass": True, "noto_fonts": [], "roundtrip_vi_ok": True}),
+            encoding="utf-8",
+        )
+        (udir / "epub_audit.json").write_text(
+            json.dumps({"pass": True, "noto_fonts": [], "xml_ok": True}),
+            encoding="utf-8",
+        )
+        raise RuntimeError("HTTP 429 ResourceExhausted after finishing disk write — Resets in 10m")
+
+    summary, _ = _exec_generated_workflow(
+        script_path,
+        wf_args={"units": ["ch01", "ch02"], "concurrency": 1, "lpt_order": False, "skip_merge": True},
+        agent_fn=_agent_mixed,
+        extra_overrides={
+            "build_unit_deliverables": lambda sl, _prof: build_calls.append(sl),
+        },
+    )
+
+    assert build_calls == [], f"build_unit_deliverables must not run when Layer-1 QA fails, got {build_calls}"
+    assert "ch01" in summary["failed_slugs"]
+    assert "ch02" in summary["passed_slugs"]
+    assert summary["stopped_reason"] == "COMPLETED"
+    assert summary["quota_reset_seconds"] == 0
+
+
+def test_preview_cache_preserves_tier1_pngs_and_orders_untracked_pg_pngs_by_mtime(tmp_path: Path):
+    pdf_path = tmp_path / "four_pages.pdf"
+    _make_multipage_pdf(pdf_path, [f"Page {i} preview" for i in range(1, 5)])
+
+    # Part A: End-to-end RPC mixing render_tier1_figure (default cache_dir) + render_pdf_page_preview at LRU cap
+    shared_cache = tmp_path / "shared_cache"
+    shared_cache.mkdir()
+    stray_tier1_root = shared_cache / "tier1_legacy_sibling.png"
+    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(stray_tier1_root)
+
+    raster_src = tmp_path / "fig_t1.png"
+    Image.new("RGB", (240, 120), color=(255, 255, 255)).save(raster_src)
+    tier1_spec = {
+        "schema_version": "1.0",
+        "fig_id": "fig_cache_01",
+        "source": {"type": "raster_png", "asset_relpath": str(raster_src)},
+        "coord_mode": "px",
+        "target_dpi": 150,
+        "labels": [
+            {
+                "id": "lbl_1",
+                "text_vi": "Động mạch cảnh",
+                "bbox": [10, 10, 140, 45],
+                "fill": "#ffffff",
+                "size_vi": 10.0,
+            }
+        ],
+    }
+
+    proc = _spawn_worker_proc()
+    try:
+        t1_resp, _ = _rpc_roundtrip(
+            proc,
+            "r_t1_default",
+            "render_tier1_figure",
+            {
+                "spec": tier1_spec,
+                "workspace_root": str(tmp_path),
+                "cache_dir": str(shared_cache),
+            },
+        )
+        assert t1_resp["type"] == "response"
+        t1_png = Path(t1_resp["result"]["out_png"])
+        assert t1_png.is_file()
+        assert t1_png.parent == shared_cache / "tier1"
+
+        # Fill PreviewCache beyond max_entries=2 in the same shared_cache
+        for pno in (1, 2, 3, 4):
+            prev_resp, _ = _rpc_roundtrip(
+                proc,
+                f"r_pg_{pno}",
+                "render_pdf_page_preview",
+                {
+                    "pdf_path": str(pdf_path),
+                    "page_1based": pno,
+                    "dpi": 72,
+                    "cache_dir": str(shared_cache),
+                    "max_entries": 2,
+                },
+            )
+            assert prev_resp["type"] == "response"
+
+        assert t1_png.is_file(), "Tier-1 default preview PNG must survive PreviewCache LRU eviction"
+        assert stray_tier1_root.is_file(), "Non-pg_*.png sibling must never be evicted by PreviewCache"
+        assert len(list(shared_cache.glob("pg_*.png"))) == 2
+
+        sd, _ = _rpc_roundtrip(proc, "r_sd_cache", "shutdown", {})
+        assert sd["type"] == "response"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+    # Part B: Untracked pg_*.png files must be merged by actual st_mtime_ns, not blindly prepended
+    lru_dir = tmp_path / "mtime_order_cache"
+    cache = PreviewCache(lru_dir, max_entries=3)
+    p1 = cache.render_page(pdf_path, 1, dpi=72)
+    p2 = cache.render_page(pdf_path, 2, dpi=72)
+    t1_ns = p1.stat().st_mtime_ns
+    t2_ns = p2.stat().st_mtime_ns
+
+    ext_old = lru_dir / "pg_external_old.png"
+    ext_fresh = lru_dir / "pg_external_fresh.png"
+    Image.new("RGB", (32, 32), color=(1, 2, 3)).save(ext_old)
+    Image.new("RGB", (32, 32), color=(4, 5, 6)).save(ext_fresh)
+    os.utime(ext_old, ns=(t1_ns - 10_000_000_000, t1_ns - 10_000_000_000))
+    os.utime(ext_fresh, ns=(t2_ns + 10_000_000_000, t2_ns + 10_000_000_000))
+
+    # Render p3 (which will get mtime > ext_fresh); 5 pg_*.png total -> keep newest 3: {p2, ext_fresh, p3}
+    p3 = cache.render_page(pdf_path, 3, dpi=72)
+
+    surviving = sorted(p.name for p in lru_dir.glob("pg_*.png"))
+    assert len(surviving) == 3
+    assert not ext_old.exists(), "Older untracked pg_*.png should be evicted first"
+    assert not p1.exists(), "Oldest tracked pg_*.png should be evicted before newer untracked pg_*.png"
+    assert p2.exists()
+    assert ext_fresh.exists(), "Newer untracked pg_*.png must NOT be evicted ahead of older tracked entries"
+    assert p3.exists()
+
+
+def test_legacy_bridge_epub3_lite_fails_cleanly_on_xml_error_without_fallback(tmp_path: Path):
+    book_dir = tmp_path / "broken_lite_legacy"
+    tools_dir = book_dir / "tools"
+    tools_dir.mkdir(parents=True)
+
+    # Mock build_epub.py emits a zip EPUB whose XHTML references a missing image -> build_lite_epub returns xml_ok=False
+    (tools_dir / "build_epub.py").write_text(
+        """import argparse, zipfile
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--unit", required=True)
+args = p.parse_args()
+out = Path(__file__).resolve().parents[1] / "output" / args.unit
+out.mkdir(parents=True, exist_ok=True)
+epub = out / f"{args.unit}_Reader.epub"
+with zipfile.ZipFile(epub, "w") as zf:
+    zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+    zf.writestr(
+        "META-INF/container.xml",
+        '<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+    )
+    zf.writestr(
+        "OEBPS/content.opf",
+        '<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><manifest><item id="c1" href="ch01.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>',
+    )
+    zf.writestr(
+        "OEBPS/ch01.xhtml",
+        '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><img src="images/missing_fig.png" alt="broken"/></body></html>',
+    )
+print("MOCK_EPUB_BUILT", flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    # Case 1: Both epub3 and epub3_lite requested (shared-script post-pass branch)
+    res_both = rebuild_legacy_unit(
+        book_dir=book_dir,
+        slug="ch01",
+        variants=["epub3", "epub3_lite"],
+    )
+    assert res_both["status"] == "FAIL"
+    assert "epub3_lite" not in res_both["outputs"], "Must NEVER fall back to non-lite epub_out under outputs['epub3_lite']"
+    assert "epub3_lite" not in res_both["variants_run"]
+    assert res_both["error"] and "XML validation failed" in res_both["error"]
+    assert any(entry["variant"] == "epub3_lite" and entry["status"] == "FAIL" for entry in res_both["logs"])
+    assert not (book_dir / "output" / "ch01" / "ch01_Reader_Lite.epub").exists()
+
+    # Case 2: Only epub3_lite requested (standalone branch)
+    res_only = rebuild_legacy_unit(
+        book_dir=book_dir,
+        slug="ch01",
+        variants=["epub3_lite"],
+    )
+    assert res_only["status"] == "FAIL"
+    assert "epub3_lite" not in res_only["outputs"]
+    assert "epub3_lite" not in res_only["variants_run"]
+    assert res_only["error"] and "XML validation failed" in res_only["error"]
+    assert any(entry["variant"] == "epub3_lite" and entry["status"] == "FAIL" for entry in res_only["logs"])
+

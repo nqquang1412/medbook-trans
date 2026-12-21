@@ -368,17 +368,60 @@ def rebuild_legacy_unit(
     lite_out_path = bdir / "output" / clean_slug / f"{clean_slug}_Reader_Lite.epub"
     pre_build_lite_mtime = lite_out_path.stat().st_mtime_ns if lite_out_path.is_file() else None
 
-    def _ensure_fresh_lite_epub() -> Path | None:
-        epub_out = _find_variant_output(bdir, clean_slug, "epub3")
+    def _ensure_fresh_lite_epub() -> tuple[Path | None, str | None]:
         cur_lite_mtime = lite_out_path.stat().st_mtime_ns if lite_out_path.is_file() else None
         script_updated_lite = (
             cur_lite_mtime is not None
             and (pre_build_lite_mtime is None or cur_lite_mtime != pre_build_lite_mtime)
         )
-        if epub_out is not None and zipfile.is_zipfile(epub_out) and not script_updated_lite:
+        if script_updated_lite:
+            return lite_out_path, None
+
+        epub_out = _find_variant_output(bdir, clean_slug, "epub3")
+        if epub_out is None:
+            return None, f"Cannot build epub3_lite: base EPUB not found for {clean_slug}"
+        if not zipfile.is_zipfile(epub_out):
+            return None, f"Cannot build epub3_lite: base EPUB is not a valid zip archive: {epub_out}"
+
+        try:
             epub_mod = load_shared_epub_builder()
-            epub_mod.build_lite_epub(epub_out, lite_out_path)
-        return _find_variant_output(bdir, clean_slug, "epub3_lite") or epub_out
+            lite_res = epub_mod.build_lite_epub(epub_out, lite_out_path)
+        except Exception as exc:
+            lite_out_path.unlink(missing_ok=True)
+            return None, f"build_lite_epub raised error for {clean_slug}: {exc}"
+
+        if not isinstance(lite_res, dict) or not lite_res.get("xml_ok"):
+            lite_out_path.unlink(missing_ok=True)
+            errs = lite_res.get("errors") if isinstance(lite_res, dict) else [repr(lite_res)]
+            return None, f"build_lite_epub XML validation failed for {clean_slug}: {errs}"
+
+        if not lite_out_path.is_file():
+            return None, f"build_lite_epub did not produce expected file: {lite_out_path}"
+        return lite_out_path, None
+
+    def _fail_lite_epub(err_msg: str) -> dict[str, Any]:
+        logs.append(
+            {
+                "variant": "epub3_lite",
+                "script": "shared/engine/epub_builder.py::build_lite_epub",
+                "command": [],
+                "returncode": 1,
+                "status": "FAIL",
+                "stdout": "",
+                "stderr": err_msg,
+                "duration_sec": 0.0,
+            }
+        )
+        return {
+            "status": "FAIL",
+            "book_id": book_id,
+            "slug": clean_slug,
+            "variants_run": variants_run,
+            "outputs": outputs,
+            "logs": logs,
+            "cancelled": False,
+            "error": err_msg,
+        }
 
     for idx, variant in enumerate(requested):
         if cancel_event is not None and cancel_event.is_set():
@@ -399,9 +442,10 @@ def rebuild_legacy_unit(
 
         # Avoid invoking build_epub.py twice when both epub3 and epub3_lite are requested
         if variant == "epub3_lite" and script_path in executed_scripts:
-            found_lite = _ensure_fresh_lite_epub()
-            if found_lite is not None:
-                outputs["epub3_lite"] = str(found_lite)
+            found_lite, lite_err = _ensure_fresh_lite_epub()
+            if lite_err is not None or found_lite is None:
+                return _fail_lite_epub(lite_err or f"Failed to produce epub3_lite for {clean_slug}")
+            outputs["epub3_lite"] = str(found_lite)
             variants_run.append(variant)
             _emit(pct_end, "legacy_epub3_lite", f"Đã xử lý {variant} cho {clean_slug}")
             continue
@@ -445,13 +489,17 @@ def rebuild_legacy_unit(
             }
 
         executed_scripts[script_path] = True
-        variants_run.append(variant)
 
         if variant == "epub3_lite":
-            found = _ensure_fresh_lite_epub()
-        else:
-            found = _find_variant_output(bdir, clean_slug, variant)
+            found_lite, lite_err = _ensure_fresh_lite_epub()
+            if lite_err is not None or found_lite is None:
+                return _fail_lite_epub(lite_err or f"Failed to produce epub3_lite for {clean_slug}")
+            outputs["epub3_lite"] = str(found_lite)
+            variants_run.append(variant)
+            continue
 
+        variants_run.append(variant)
+        found = _find_variant_output(bdir, clean_slug, variant)
         if found is not None:
             outputs[variant] = str(found)
 

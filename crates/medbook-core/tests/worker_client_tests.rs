@@ -335,3 +335,35 @@ async fn spawn_fails_cleanly_with_stderr_when_worker_module_missing() {
         other => panic!("Expected CoreError::WorkerProcess, got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn spawn_fails_cleanly_with_captured_stderr_when_worker_exits_at_startup() {
+    let tmp = std::env::temp_dir().join(format!(
+        "medbook_failing_worker_{}",
+        uuid::Uuid::new_v4()
+    ));
+    let pkg_dir = tmp.join("python").join("booktranslate_core");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(pkg_dir.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        pkg_dir.join("worker_main.py"),
+        "import sys\nsys.stderr.write('MEDBOOK_STDERR_SENTINEL_12345: synthetic startup crash\\n')\nsys.stderr.flush()\nraise SystemExit(1)\n",
+    )
+    .unwrap();
+
+    let err = match WorkerClient::spawn_default(&tmp).await {
+        Ok(_) => panic!("spawn should fail when worker_main.py exits with code 1"),
+        Err(err) => err,
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    match err {
+        CoreError::WorkerProcess(msg) => {
+            assert!(
+                msg.contains("MEDBOOK_STDERR_SENTINEL_12345"),
+                "Expected captured Python stderr sentinel in error message, got: {msg}"
+            );
+        }
+        other => panic!("Expected CoreError::WorkerProcess, got: {other:?}"),
+    }
+}

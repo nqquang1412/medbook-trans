@@ -397,7 +397,8 @@ def _handle_render_tier1_figure(ctx: JobContext, params: dict[str, Any]) -> dict
             if isinstance(raw_cache_dir, str) and raw_cache_dir.strip()
             else Path(os.environ.get("MEDBOOK_PREVIEW_CACHE_DIR", "").strip() or (Path(tempfile.gettempdir()) / "medbook_studio_preview_cache"))
         )
-        cache_base.mkdir(parents=True, exist_ok=True)
+        tier1_dir = cache_base / "tier1"
+        tier1_dir.mkdir(parents=True, exist_ok=True)
         src_stat_sig: list[Any] = []
         src_obj = spec.get("source")
         if isinstance(src_obj, dict):
@@ -414,7 +415,7 @@ def _handle_render_tier1_figure(ctx: JobContext, params: dict[str, Any]) -> dict
                 ensure_ascii=False,
             ).encode("utf-8")
         ).hexdigest()[:24]
-        out_png = cache_base / f"tier1_{digest}.png"
+        out_png = tier1_dir / f"tier1_{digest}.png"
 
     ctx.check_cancelled()
     ctx.progress(15.0, "render_tier1_figure", "Đang xuất hình Việt hóa Tầng 1 (300 DPI sRGB)...")
