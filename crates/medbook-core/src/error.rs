@@ -35,6 +35,16 @@ pub enum CoreError {
 
     #[error("Database error: {0}")]
     Db(#[from] rusqlite::Error),
+
+    #[error("Worker RPC error ({code}): {message}")]
+    WorkerRpc {
+        code: i64,
+        message: String,
+        data: Option<serde_json::Value>,
+    },
+
+    #[error("Worker process error: {0}")]
+    WorkerProcess(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
