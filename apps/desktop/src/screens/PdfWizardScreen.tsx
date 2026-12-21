@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CALLOUT_FILL_ROLE_OPTIONS,
+  extractErrorMessage,
   STYLE_ROLE_OPTIONS,
   WizardStyleMapper,
 } from "../components/WizardStyleMapper";
@@ -792,8 +793,7 @@ export function PdfWizardScreen({
       hydrateStateFromReport(result);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg =
-        err instanceof Error ? err.message : "Không thể khảo sát cấu trúc tệp PDF.";
+      const msg = extractErrorMessage(err, "Không thể khảo sát cấu trúc tệp PDF.");
       setInspectError(msg);
     } finally {
       if (mountedRef.current) {
@@ -811,7 +811,7 @@ export function PdfWizardScreen({
       await api.cancelJob(activeJob.job_id);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg = err instanceof Error ? err.message : "Không thể hủy tác vụ hiện tại.";
+      const msg = extractErrorMessage(err, "Không thể hủy tác vụ hiện tại.");
       if (step === 1) {
         setInspectError(msg);
       } else {
@@ -958,8 +958,7 @@ export function PdfWizardScreen({
       setSavedProfileSnapshot(JSON.stringify(builtProfile));
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg =
-        err instanceof Error ? err.message : "Không thể lưu book_profile.json.";
+      const msg = extractErrorMessage(err, "Không thể lưu book_profile.json.");
       setSaveError(msg);
     } finally {
       if (mountedRef.current) {
@@ -982,8 +981,7 @@ export function PdfWizardScreen({
       setPilotResult(result);
     } catch (err) {
       if (!mountedRef.current) return;
-      const msg =
-        err instanceof Error ? err.message : "Kiểm thử Pilot 1 chương thất bại.";
+      const msg = extractErrorMessage(err, "Kiểm thử Pilot 1 chương thất bại.");
       setPilotError(msg);
     } finally {
       if (mountedRef.current) {
@@ -996,6 +994,7 @@ export function PdfWizardScreen({
 
   const goToStep = (nextStep: WizardStep) => {
     if (nextStep > 1 && !report) return;
+    if (nextStep === 4 && !metadataValid) return;
     setStep(nextStep);
     requestAnimationFrame(() => {
       stepHeadingRef.current?.focus();
@@ -1086,7 +1085,8 @@ export function PdfWizardScreen({
           {STEP_ITEMS.map((item) => {
             const isActive = step === item.id;
             const isCompleted = step > item.id && report !== null;
-            const isDisabled = item.id > 1 && !report;
+            const isBlockedByMetadata = item.id === 4 && report !== null && !metadataValid;
+            const isDisabled = (item.id > 1 && !report) || isBlockedByMetadata;
             return (
               <li key={item.id} className="wizard-step-item">
                 <button
@@ -1096,6 +1096,11 @@ export function PdfWizardScreen({
                   }`}
                   aria-current={isActive ? "step" : undefined}
                   disabled={isDisabled}
+                  title={
+                    isBlockedByMetadata
+                      ? "Hoàn thiện thông tin hợp lệ ở Bước 3 (Mã sách, tên sách, ít nhất 1 ấn phẩm) trước khi sang Bước 4."
+                      : undefined
+                  }
                   onClick={() => goToStep(item.id)}
                 >
                   {item.label}
@@ -1710,6 +1715,22 @@ export function PdfWizardScreen({
               )}
             </div>
 
+            {!metadataValid && (
+              <div className="studio-alert studio-alert--danger" role="alert">
+                <span>
+                  Không thể lưu hồ sơ vì thông tin ở Bước 3 chưa hợp lệ (kiểm tra Mã sách{" "}
+                  <code>book_id</code>, tên sách tiếng Anh/Việt và ít nhất 1 ấn phẩm đầu ra).
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm"
+                  onClick={() => goToStep(3)}
+                >
+                  Quay lại Bước 3 để sửa
+                </button>
+              </div>
+            )}
+
             <div className="wizard-save-row">
               <label className="wizard-checkbox-inline">
                 <input
@@ -1798,7 +1819,10 @@ export function PdfWizardScreen({
                     id="wizard-pilot-select"
                     className="wizard-select"
                     value={pilotSlug}
-                    onChange={(ev) => setPilotSlug(ev.target.value)}
+                    onChange={(ev) => {
+                      setPilotSlug(ev.target.value);
+                      setCustomPilotSlug("");
+                    }}
                   >
                     {tocChapterOptions.map(({ slug, ch }) => (
                       <option key={slug} value={slug}>
@@ -1844,7 +1868,9 @@ export function PdfWizardScreen({
                   }
                   onClick={() => void handleRunPilot()}
                 >
-                  {piloting ? "Đang chạy Pilot..." : "Chạy kiểm thử Pilot 1 chương"}
+                  {piloting
+                    ? `Đang chạy Pilot (${effectivePilotSlug})...`
+                    : `Chạy kiểm thử Pilot 1 chương (${effectivePilotSlug})`}
                 </button>
               </div>
             </div>

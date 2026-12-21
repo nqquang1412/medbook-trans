@@ -504,13 +504,12 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
     expect(imgAfterStale.getAttribute("src")).toBe("data:image/png;base64,PAGE2_FRESH");
   });
 
-  it("handles overwrite guard error, deliverable minimum guard, and disjoint style rule clamping", async () => {
+  it("handles Tauri plain-string overwrite guard rejection, invalid metadata stepper guard, deliverable minimum guard, and disjoint style rule clamping", async () => {
     const { api, report } = createMockApiHarness();
+    // Tauri v2 invoke rejects with a plain string from Rust Result<T, String>
     vi.mocked(api.saveBookProfile)
       .mockRejectedValueOnce(
-        new Error(
-          "Book 'miller_basics_8e' already exists (has book_profile.json or legacy tools/). Pass overwrite=true to confirm overwriting."
-        )
+        "Book 'miller_basics_8e' already exists (has book_profile.json or legacy tools/). Pass overwrite=true to confirm overwriting."
       )
       .mockResolvedValueOnce("D:/BookTranslate/books/miller_basics_8e/book_profile.json");
 
@@ -523,7 +522,7 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
     fireEvent.click(screen.getByRole("button", { name: /Quét cấu trúc PDF/i }));
     await screen.findByText(/PDF Nền ảnh ghép & Font tổng hợp/i);
 
-    // Jump to Step 3 to verify minimum 1 deliverable guard
+    // Step 3: verify minimum 1 deliverable guard & invalid book_id blocks Step 4 in stepper
     fireEvent.click(screen.getByRole("button", { name: /3\.\s*Preset & Ấn phẩm/i }));
     const reflowBox = screen.getByLabelText(/pdf_reflow_a4/i) as HTMLInputElement;
     const epub3Box = screen.getByLabelText(/EPUB 3 chuẩn/i) as HTMLInputElement;
@@ -533,12 +532,32 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
     expect(reflowBox.checked).toBe(true);
     expect(screen.getByText(/ít nhất 1 ấn phẩm/i)).toBeTruthy();
 
-    // Jump to Step 4 and trigger overwrite guard error -> check overwrite -> retry succeeds
-    fireEvent.click(screen.getByRole("button", { name: /4\.\s*Lưu & Pilot 1 chương/i }));
+    // Entering invalid book_id disables Step 4 in both stepper and footer with explanatory title
+    const bookIdInput = screen.getByLabelText(/Mã sách/i);
+    fireEvent.change(bookIdInput, { target: { value: "Invalid Book!" } });
+    const step4NavBtn = screen.getByRole("button", {
+      name: /4\.\s*Lưu & Pilot 1 chương/i,
+    }) as HTMLButtonElement;
+    const step4NextBtn = screen.getByRole("button", {
+      name: /Tiếp theo: Lưu & Pilot 1 chương/i,
+    }) as HTMLButtonElement;
+    expect(step4NavBtn.disabled).toBe(true);
+    expect(step4NavBtn.getAttribute("title")).toContain("Bước 3");
+    expect(step4NextBtn.disabled).toBe(true);
+    expect(screen.getByText(/Mã sách không hợp lệ/i)).toBeTruthy();
+
+    // Fix book_id -> Step 4 re-enables
+    fireEvent.change(bookIdInput, { target: { value: "miller_basics_8e" } });
+    expect(step4NavBtn.disabled).toBe(false);
+
+    // Jump to Step 4 and trigger plain-string overwrite guard rejection -> overwrite hint activates
+    fireEvent.click(step4NavBtn);
     fireEvent.click(screen.getByRole("button", { name: /Lưu book_profile\.json/i }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("already exists");
+    expect(alert.textContent).toContain("Pass overwrite=true");
+    expect(alert.textContent).toContain("Xác nhận ghi đè");
 
     const overwriteCheckbox = screen.getByLabelText(/Xác nhận ghi đè/i) as HTMLInputElement;
     expect(overwriteCheckbox.checked).toBe(false);
@@ -550,6 +569,30 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
       expect(api.saveBookProfile).toHaveBeenCalledTimes(2);
     });
     expect(vi.mocked(api.saveBookProfile).mock.calls[1][1]).toBe(true);
+
+    // Verify selecting a TOC chapter in #wizard-pilot-select clears previously typed customPilotSlug
+    const customSlugInput = screen.getByLabelText(/Hoặc slug tùy chỉnh/i) as HTMLInputElement;
+    fireEvent.change(customSlugInput, { target: { value: "ch99" } });
+    expect(customSlugInput.value).toBe("ch99");
+    expect(
+      screen.getByRole("button", { name: /Chạy kiểm thử Pilot 1 chương \(ch99\)/i })
+    ).toBeTruthy();
+
+    const pilotSelect = screen.getByLabelText(/Chọn chương Pilot/i);
+    fireEvent.change(pilotSelect, { target: { value: "ch02" } });
+    expect(customSlugInput.value).toBe("");
+
+    const pilotBtnCh02 = screen.getByRole("button", {
+      name: /Chạy kiểm thử Pilot 1 chương \(ch02\)/i,
+    });
+    fireEvent.click(pilotBtnCh02);
+    await waitFor(() => {
+      expect(api.runWizardPilot).toHaveBeenCalledWith(
+        "miller_basics_8e",
+        report.pdf_path,
+        "ch02"
+      );
+    });
 
     // Pure helper unit check: adjacent competing clusters stay strictly disjoint
     const built = buildProfileFromWizardState(
@@ -650,5 +693,40 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
 
     unmount();
     expect(harness.unlistenJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces plain-string Tauri rejections in inspectPdf and renderPagePreview", async () => {
+    const { api, report } = createMockApiHarness();
+    vi.mocked(api.inspectPdf).mockRejectedValueOnce(
+      "PDF path does not exist: D:/missing.pdf"
+    );
+
+    const { unmount } = render(<PdfWizardScreen api={api} onBack={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Đường dẫn tệp PDF nguồn"), {
+      target: { value: "D:/missing.pdf" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Quét cấu trúc PDF/i }));
+
+    const inspectAlert = await screen.findByRole("alert");
+    expect(inspectAlert.textContent).toContain("PDF path does not exist: D:/missing.pdf");
+    unmount();
+
+    vi.mocked(api.renderPagePreview).mockRejectedValueOnce(
+      "PyMuPDF failed to open page 1"
+    );
+    render(
+      <WizardStyleMapper
+        api={api}
+        report={report}
+        clusterRoles={{}}
+        fillRoles={{}}
+        enabledWatermarks={{}}
+        onClusterRoleChange={vi.fn()}
+        onFillRoleChange={vi.fn()}
+        onWatermarkToggle={vi.fn()}
+      />
+    );
+    const previewAlert = await screen.findByRole("alert");
+    expect(previewAlert.textContent).toContain("PyMuPDF failed to open page 1");
   });
 });

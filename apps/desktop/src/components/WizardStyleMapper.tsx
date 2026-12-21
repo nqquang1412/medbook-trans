@@ -41,6 +41,25 @@ const PREVIEW_DPI = 120;
 
 const VALID_STYLE_ROLE_SET = new Set<string>(STYLE_ROLE_OPTIONS.map((opt) => opt.value));
 
+export function extractErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err.trim();
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim();
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    const msg = (err as { message: string }).message.trim();
+    if (msg.length > 0) return msg;
+  }
+  return fallback;
+}
+
 function normalizeStyleRole(value: string | undefined): StyleRole {
   if (value && VALID_STYLE_ROLE_SET.has(value)) {
     return value as StyleRole;
@@ -114,10 +133,10 @@ export function WizardStyleMapper({
         setPreviewLoading(false);
       } catch (err) {
         if (!mountedRef.current || previewSeqRef.current !== seq) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : `Không thể dựng ảnh xem trước trang ${currentPage}.`;
+        const msg = extractErrorMessage(
+          err,
+          `Không thể dựng ảnh xem trước trang ${currentPage}.`
+        );
         setPreviewError(msg);
         setPreviewLoading(false);
       }
