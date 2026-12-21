@@ -1261,5 +1261,109 @@ def test_derive_style_rules_keeps_adjacent_half_point_clusters_disjoint():
     validate_profile(prof)
 
 
+def test_split_book_filters_invalid_and_watermark_toc_and_classifies_front_and_back_covers(tmp_path: Path):
+    """Regression: pre-chapter front matter, negative-page/watermark bookmarks, IBC, and unnumbered TOCs."""
+    # Case 1: Elsevier-style TOC mirroring Miller's Basics 8e (Book Title, IFC, Half Title, Title,
+    # Section I -> Ch 1..5, Index, IBC, negative-page watermark bookmark + positive-page watermark bookmark)
+    src_pdf = tmp_path / "millers_like.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 16):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 90), f"Synthetic Page {i}", fontsize=12)
+        doc.set_toc([
+            [1, "Millers Basics of Anesthesia 8th Edition", 1],
+            [1, "IFC", 2],
+            [1, "Half Title", 3],
+            [1, "Title", 4],
+            [1, "Copyright", 5],
+            [1, "Section I - Introduction", 6],
+            [2, "1 - \ufeffScope of Anesthesia Practice", 6],
+            [2, "2 - \ufeffLEARNING ANESTHESIA", 7],
+            [2, "3 - \ufeffClinician Well-Being", 9],
+            [2, "4 - \ufeffBasic Pharmacologic Principles", 10],
+            [2, "5 - \ufeffClinical Cardiac and Pulmonary Physiology", 11],
+            [1, "Index", 13],
+            [1, "IBC", 14],
+            [1, "booksmedicos.org", 15],
+            [1, "external-watermark.example", -1],
+        ])
+        doc.save(src_pdf)
+
+    profile = _base_profile(
+        str(src_pdf),
+        book_id="millers_like_book",
+        title_en="Miller's Basics Like Book",
+        title_vi="Sách Mẫu Miller",
+        publisher_preset="elsevier",
+        geometry={"page_size_pt": [595.0, 842.0], "columns": 2, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+        ignore_text_patterns=[r"booksmedicos\.org", r"[invalid_regex"],
+    )
+    out_dir = tmp_path / "millers_like_out"
+    res = split_book(src_pdf, profile, out_dir, only_slugs=["ch02", "ch05"])
+
+    toc_text = (out_dir / "raw" / "book_toc.json").read_text(encoding="utf-8")
+    assert "booksmedicos.org" not in toc_text.lower()
+    assert "external-watermark.example" not in toc_text.lower()
+    manifest = json.loads(toc_text)
+    validate_book_ir(manifest)
+
+    by_slug = {u["slug"]: u for u in manifest["units"]}
+    # Real Chapters 1..5 retain exact canonical ch01..ch05 slugs (no ch01_2..ch04_2 collision!)
+    assert by_slug["ch01"]["title_en"] == "1 - Scope of Anesthesia Practice"
+    assert by_slug["ch01"]["pdf_pages_1based"] == [6, 6]
+    assert by_slug["ch02"]["title_en"] == "2 - LEARNING ANESTHESIA"
+    assert by_slug["ch02"]["pdf_pages_1based"] == [7, 8]
+    assert by_slug["ch03"]["title_en"] == "3 - Clinician Well-Being"
+    assert by_slug["ch04"]["title_en"] == "4 - Basic Pharmacologic Principles"
+    assert by_slug["ch05"]["title_en"] == "5 - Clinical Cardiac and Pulmonary Physiology"
+    assert by_slug["ch05"]["pdf_pages_1based"] == [11, 12]
+
+    # Pre-chapter L1 entries classified cleanly as front_matter*
+    front_titles = {u["title_en"] for u in manifest["units"] if u["kind"] == "front_matter"}
+    assert {"Millers Basics of Anesthesia 8th Edition", "IFC", "Half Title", "Title", "Copyright"}.issubset(front_titles)
+
+    # Trailing IBC becomes custom (unit01), not a bogus ch05_2 chapter
+    assert by_slug["index"]["kind"] == "index"
+    assert by_slug["unit01"]["kind"] == "custom"
+    assert by_slug["unit01"]["title_en"] == "IBC"
+
+    # Pilot split extracted only ch02 (2 pages) and ch05 (2 pages)
+    assert res["extracted_count"] == 2
+    assert sorted(p.name for p in (out_dir / "raw").glob("*.pdf")) == ["ch02.pdf", "ch05.pdf"]
+    with pymupdf.open(out_dir / "raw" / "ch02.pdf") as d2:
+        assert len(d2) == 2
+    with pymupdf.open(out_dir / "raw" / "ch05.pdf") as d5:
+        assert len(d5) == 2
+
+    # Case 2: Unnumbered chapter TOC (no Part/Section or numbered chapters) still emits ch01, ch02
+    unnum_pdf = tmp_path / "unnumbered.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 5):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 90), f"Unnumbered Page {i}", fontsize=12)
+        doc.set_toc([
+            [1, "Airway Management", 1],
+            [1, "Hemodynamic Monitoring", 3],
+        ])
+        doc.save(unnum_pdf)
+
+    unnum_profile = _base_profile(
+        str(unnum_pdf),
+        book_id="unnum_book",
+        title_en="Unnumbered Book",
+        title_vi="Sách Không Đánh Số",
+        geometry={"page_size_pt": [595.0, 842.0], "columns": 1, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    unnum_out = tmp_path / "unnum_out"
+    split_book(unnum_pdf, unnum_profile, unnum_out)
+    unnum_manifest = json.loads((unnum_out / "raw" / "book_toc.json").read_text(encoding="utf-8"))
+    validate_book_ir(unnum_manifest)
+    assert [(u["slug"], u["kind"]) for u in unnum_manifest["units"]] == [
+        ("ch01", "chapter"),
+        ("ch02", "chapter"),
+    ]
+
+
+
 
 

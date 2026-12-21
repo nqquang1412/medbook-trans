@@ -21,13 +21,41 @@ ABBR_RE = re.compile(r"^(?:List\s+of\s+)?Abbreviations?\b", re.IGNORECASE)
 GLOSSARY_RE = re.compile(r"^Glossary\b", re.IGNORECASE)
 INDEX_RE = re.compile(r"^Index\b", re.IGNORECASE)
 FRONT_RE = re.compile(
-    r"^(?:Front\s*Matter|Preface|Foreword|Contributors?|Acknowledgments?|Contents|Table\s+of\s+Contents|Cover|Title\s+Page|Copyright|Dedication)\b",
+    r"^(?:(?:Front\s*Matter|Preface|Foreword|Contributors?|Acknowledgments?|Contents|Table\s+of\s+Contents|Cover|IFC|OFC|Inside\s+Front\s+Cover|Outside\s+Front\s+Cover|Half\s+Title|Title\s+Page|Copyright|Dedication)\b|Title$)",
+    re.IGNORECASE,
+)
+BACK_COVER_RE = re.compile(
+    r"^(?:IBC|OBC|Inside\s+Back\s+Cover|Outside\s+Back\s+Cover|Back\s+Cover)\b",
     re.IGNORECASE,
 )
 
 
 def _clean_title(text: str) -> str:
     return normalize_text(text)
+
+
+def _compile_ignore_patterns(profile: dict[str, Any]) -> list[re.Pattern[str]]:
+    patterns: list[re.Pattern[str]] = []
+    for raw in profile.get("ignore_text_patterns") or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            patterns.append(re.compile(raw, re.IGNORECASE))
+        except re.error:
+            continue
+    return patterns
+
+
+def _is_ignored_toc_title(title: str, ignore_patterns: list[re.Pattern[str]]) -> bool:
+    if not ignore_patterns:
+        return False
+    is_structural = bool(CHAPTER_NUM_RE.match(title) or PART_RE.match(title))
+    for pat in ignore_patterns:
+        if pat.fullmatch(title):
+            return True
+        if not is_structural and len(pat.pattern) >= 6 and pat.search(title):
+            return True
+    return False
 
 
 def _parse_exclude_ranges(profile: dict[str, Any]) -> list[tuple[int, int]]:
@@ -46,9 +74,11 @@ def _is_page_excluded(page_1based: int, exclude_ranges: list[tuple[int, int]]) -
     return any(s <= page_1based <= e for s, e in exclude_ranges)
 
 
-def _classify_unit_kind(title: str) -> str:
+def _classify_unit_kind(title: str, *, before_first_chapter: bool = False) -> str:
     if FRONT_RE.match(title):
         return "front_matter"
+    if BACK_COVER_RE.match(title):
+        return "custom"
     if ABBR_RE.match(title):
         return "abbreviations"
     if APPENDIX_RE.match(title):
@@ -59,6 +89,8 @@ def _classify_unit_kind(title: str) -> str:
         return "index"
     if CHAPTER_NUM_RE.match(title):
         return "chapter"
+    if before_first_chapter:
+        return "front_matter"
     return "chapter"
 
 
@@ -131,15 +163,20 @@ def _build_manifest_structure(
     total_pages: int,
     profile: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ignore_patterns = _compile_ignore_patterns(profile)
     cleaned_toc: list[tuple[int, str, int]] = []
     for entry in toc_raw:
         if len(entry) < 3:
             continue
         lvl = int(entry[0])
         title = _clean_title(str(entry[1]))
-        p1 = max(1, min(total_pages, int(entry[2])))
-        if title:
-            cleaned_toc.append((lvl, title, p1))
+        raw_p1 = int(entry[2])
+        if raw_p1 < 1 or not title:
+            continue
+        if _is_ignored_toc_title(title, ignore_patterns):
+            continue
+        p1 = min(total_pages, raw_p1)
+        cleaned_toc.append((lvl, title, p1))
 
     exclude_ranges = _parse_exclude_ranges(profile)
     parts: list[dict[str, Any]] = []
@@ -160,6 +197,12 @@ def _build_manifest_structure(
         current_part_id: str | None = None
         part_index = 0
         l12 = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl in (1, 2)]
+        first_content_idx: int | None = None
+        for i, (lvl_i, title_i, _p1_i) in enumerate(l12):
+            next_is_l2_i = (i + 1 < len(l12)) and (l12[i + 1][0] == 2)
+            if (lvl_i == 1 and (PART_RE.match(title_i) or next_is_l2_i)) or CHAPTER_NUM_RE.match(title_i):
+                first_content_idx = i
+                break
 
         for idx, (lvl, title, p1) in enumerate(l12):
             if lvl == 1:
@@ -175,7 +218,8 @@ def _build_manifest_structure(
                         "unit_slugs": [],
                     })
                 else:
-                    kind = _classify_unit_kind(title)
+                    before_first = first_content_idx is not None and idx < first_content_idx
+                    kind = _classify_unit_kind(title, before_first_chapter=before_first)
                     slug = _slug_for_unit(kind, title, counters, used_slugs)
                     raw_units.append({
                         "slug": slug,
@@ -203,10 +247,14 @@ def _build_manifest_structure(
                             part["unit_slugs"].append(slug)
                             break
     else:
-        for lvl, title, p1 in cleaned_toc:
-            if lvl != 1:
-                continue
-            kind = _classify_unit_kind(title)
+        l1 = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl == 1]
+        first_numbered_idx = next(
+            (i for i, (_l, t, _p) in enumerate(l1) if CHAPTER_NUM_RE.match(t) or PART_RE.match(t)),
+            None,
+        )
+        for idx, (_lvl, title, p1) in enumerate(l1):
+            before_first = first_numbered_idx is not None and idx < first_numbered_idx
+            kind = _classify_unit_kind(title, before_first_chapter=before_first)
             slug = _slug_for_unit(kind, title, counters, used_slugs)
             raw_units.append({
                 "slug": slug,
