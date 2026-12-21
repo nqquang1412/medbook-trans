@@ -182,7 +182,7 @@ pub enum ReferenceNum {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ReferenceEntry {
     Plain(String),
     Detailed {
@@ -299,7 +299,7 @@ pub struct TableData {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum FigureRef {
     Id(String),
     Detailed {

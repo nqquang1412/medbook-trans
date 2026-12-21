@@ -5,13 +5,13 @@ use medbook_core::ir::adapter::{
     detect_dialect, read_batch_ir, read_unit_sidecars, write_batch_ir, write_unit_sidecars,
 };
 use medbook_core::ir::profile::{
-    BookProfileV1, Deliverable, LanguageVariant, PageGeometry, PdfClass, PublisherPreset,
-    Tier1Policy,
+    BlankPagePolicy, BookProfileV1, Deliverable, ExcludeRange, LanguageVariant, PageGeometry,
+    PdfClass, PublisherPreset, Tier1Policy,
 };
 use medbook_core::ir::tier1::{Tier1CoordMode, Tier1FigureSpec, Tier1Label, Tier1Source};
 use medbook_core::ir::{
-    BatchIR, BookManifestIR, EquationEntry, LegacyDialect, SplitSpec, TableCellSpan, TableData,
-    UnitIR, UnitKind, UnitLayoutIR, UnitSidecarsIR,
+    BatchIR, BookManifestIR, EquationEntry, FigureRef, LegacyDialect, ReferenceEntry, SplitSpec,
+    TableCellSpan, TableData, UnitIR, UnitKind, UnitLayoutIR, UnitSidecarsIR,
 };
 
 #[test]
@@ -702,4 +702,365 @@ fn roundtrip_diverse_edge_case_batches_and_en_batch_lossless() {
         LegacyDialect::Oxford5th
     );
     assert!(detect_dialect(&tmp.join("does_not_exist")).is_err());
+}
+
+fn assert_no_legacy_meta_keys(val: &serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                assert!(
+                    !k.starts_with("__medbook_legacy_"),
+                    "Internal adapter key leaked into CanonicalV1 JSON: {k}"
+                );
+                assert_no_legacy_meta_keys(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                assert_no_legacy_meta_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn cross_dialect_canonical_v1_writes_strip_internal_legacy_metadata() {
+    let tmp = std::env::temp_dir().join("medbook_ir_cross_dialect_canon_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Legacy batch -> CanonicalV1 batch
+    let legacy_batch_src =
+        Path::new("D:/BookTranslate/books/jaffe_6th/output/app_a/batches/batch_01_vi.json");
+    let legacy_batch = read_batch_ir(legacy_batch_src, LegacyDialect::Jaffe6th).unwrap();
+    let canon_batch_dst = tmp.join("jaffe_as_canonical_v1.json");
+    write_batch_ir(&canon_batch_dst, &legacy_batch, LegacyDialect::CanonicalV1).unwrap();
+    let canon_batch_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&canon_batch_dst).unwrap()).unwrap();
+    assert_no_legacy_meta_keys(&canon_batch_val);
+    let reloaded_batch = read_batch_ir(&canon_batch_dst, LegacyDialect::CanonicalV1).unwrap();
+    assert_eq!(reloaded_batch.units.len(), legacy_batch.units.len());
+
+    // 2. Legacy sidecars (tier1_specs.json) -> CanonicalV1 sidecars.v1.json
+    let legacy_sc_dir = Path::new("D:/BookTranslate/books/barash_9th/output/ch10");
+    let legacy_sc = read_unit_sidecars(legacy_sc_dir, LegacyDialect::Barash9th).unwrap();
+    let canon_sc_dir = tmp.join("barash_ch10_canonical");
+    write_unit_sidecars(&canon_sc_dir, &legacy_sc, LegacyDialect::CanonicalV1).unwrap();
+    let canon_sc_val: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(canon_sc_dir.join("sidecars.v1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_no_legacy_meta_keys(&canon_sc_val);
+    let reloaded_sc = read_unit_sidecars(&canon_sc_dir, LegacyDialect::CanonicalV1).unwrap();
+    assert_eq!(reloaded_sc.figures.len(), legacy_sc.figures.len());
+}
+
+#[test]
+fn tier1_specs_label_delete_insert_reorder_preserves_identity() {
+    let tmp = std::env::temp_dir().join("medbook_ir_tier1_label_identity_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let src_dir = tmp.join("src_unit");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let seed = serde_json::json!({
+        "assets/fig_demo.png": [
+            {
+                "coord_mode": "px",
+                "pad": 0.0,
+                "redact_bbox": null,
+                "bbox": [10, 20, 100, 40],
+                "fill": "none",
+                "color": "#111111",
+                "size_vi": 10.0,
+                "text_vi": "Nhãn 0",
+                "custom_legacy_tag": "from_label_0"
+            },
+            {
+                "coord_mode": "px",
+                "pad": 0.0,
+                "redact_bbox": [11, 50, 110, 70],
+                "bbox": [10, 50, 110, 70],
+                "fill": "#ffffff",
+                "color": "#222222",
+                "size_vi": 11.0,
+                "text_vi": "Nhãn 1",
+                "custom_legacy_tag": "from_label_1"
+            },
+            {
+                "coord_mode": "px",
+                "pad": 0.0,
+                "redact_bbox": [12, 80, 120, 100],
+                "bbox": [10, 80, 120, 100],
+                "fill": "#fff1d7",
+                "color": "#333333",
+                "size_vi": 12.0,
+                "text_vi": "Nhãn 2",
+                "custom_legacy_tag": "from_label_2"
+            }
+        ]
+    });
+    std::fs::write(
+        src_dir.join("tier1_specs.json"),
+        serde_json::to_string_pretty(&seed).unwrap(),
+    )
+    .unwrap();
+
+    let mut sidecars = read_unit_sidecars(&src_dir, LegacyDialect::Barash9th).unwrap();
+    let labels = &mut sidecars.figures[0].labels;
+    assert_eq!(labels.len(), 3);
+
+    // Delete label 0, reorder remaining to [label 2, label 1], and insert a brand-new label at index 0
+    labels.remove(0);
+    labels.swap(0, 1);
+    labels.insert(
+        0,
+        Tier1Label {
+            id: "lbl_inserted".into(),
+            bbox: [5.0, 5.0, 50.0, 25.0],
+            redact_bbox: None,
+            redact_bboxes: vec![],
+            text_vi: "Nhãn mới chèn".into(),
+            html_vi: None,
+            fill: Some("#ffffff".into()),
+            size_vi: Some(9.5),
+            pad: Some(0.0),
+            angle: None,
+            dir: None,
+            align: None,
+            bold: None,
+            italic: None,
+            color: Some("#000000".into()),
+            family: None,
+            max_width: None,
+        },
+    );
+
+    let out_dir = tmp.join("out_unit");
+    write_unit_sidecars(&out_dir, &sidecars, LegacyDialect::Barash9th).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("tier1_specs.json")).unwrap())
+            .unwrap();
+    let out_labels = raw["assets/fig_demo.png"].as_array().unwrap();
+    assert_eq!(out_labels.len(), 3);
+
+    // Inserted label at index 0 must NOT inherit deleted label 0's legacy tag or explicit null redact_bbox
+    assert_eq!(out_labels[0]["text_vi"], "Nhãn mới chèn");
+    assert!(out_labels[0].get("custom_legacy_tag").is_none());
+    assert!(out_labels[0].get("redact_bbox").is_none());
+
+    // Original label 2 (moved to index 1) must keep its OWN legacy tag and integer bbox
+    assert_eq!(out_labels[1]["text_vi"], "Nhãn 2");
+    assert_eq!(out_labels[1]["custom_legacy_tag"], "from_label_2");
+    assert_eq!(
+        out_labels[1]["redact_bbox"],
+        serde_json::json!([12, 80, 120, 100])
+    );
+
+    // Original label 1 (moved to index 2) must keep its OWN legacy tag and integer bbox
+    assert_eq!(out_labels[2]["text_vi"], "Nhãn 1");
+    assert_eq!(out_labels[2]["custom_legacy_tag"], "from_label_1");
+    assert_eq!(
+        out_labels[2]["redact_bbox"],
+        serde_json::json!([11, 50, 110, 70])
+    );
+}
+
+#[test]
+fn editing_legacy_split_cardinality_and_missing_fields_preserves_all_targets_and_ratios() {
+    let tmp = std::env::temp_dir().join("medbook_ir_split_cardinality_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Expand a real Miller singular split (split_target_uid + split_ratio) to 2 targets + 2 ratios
+    let miller_src =
+        Path::new("D:/BookTranslate/books/miller_10th/output/ch01/batches/batch_01_vi.json");
+    let mut miller = read_batch_ir(miller_src, LegacyDialect::Miller10th).unwrap();
+    let split_idx = miller
+        .units
+        .iter()
+        .position(|u| u.split.as_ref().is_some_and(|s| s.target_uids.len() == 1))
+        .expect("Miller ch01 batch_01 must contain a singular split unit");
+    let sp = miller.units[split_idx].split.as_mut().unwrap();
+    sp.target_uids.push("p2_col_right_0_e01_cont".into());
+    sp.ratios = vec![0.35, 0.65];
+
+    let miller_dst = tmp.join("miller_expanded_split.json");
+    write_batch_ir(&miller_dst, &miller, LegacyDialect::Miller10th).unwrap();
+    let miller_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&miller_dst).unwrap()).unwrap();
+    let u_expanded = &miller_raw["units"][split_idx];
+    assert_eq!(u_expanded["split_needed"], true);
+    assert_eq!(u_expanded["split_target_uids"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        u_expanded["split_target_uids"][1],
+        "p2_col_right_0_e01_cont"
+    );
+    assert_eq!(u_expanded["split_ratios"], serde_json::json!([0.35, 0.65]));
+    assert!(
+        u_expanded.get("split_target_uid").is_none(),
+        "Expanded multi-target split must not emit truncated singular split_target_uid"
+    );
+    assert!(
+        u_expanded.get("split_ratio").is_none(),
+        "Expanded Miller multi-ratio split must not emit truncated singular split_ratio"
+    );
+
+    // 2. Add ratios to a Barash split that originally lacked split_ratios
+    let barash_seed = tmp.join("barash_ratioless_seed.json");
+    std::fs::write(
+        &barash_seed,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "book_id": "barash_9th",
+            "slug": "ch01",
+            "batch_index": 1,
+            "page_range": [1, 2],
+            "units_count": 1,
+            "units": [
+                {
+                    "uid": "u0001",
+                    "kind": "p",
+                    "page": 1,
+                    "en": "Hello world",
+                    "vi": "Xin ||SPLIT|| chào",
+                    "split_needed": true,
+                    "split_target_uids": ["u0002"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut barash_b = read_batch_ir(&barash_seed, LegacyDialect::Barash9th).unwrap();
+    barash_b.units[0].split.as_mut().unwrap().ratios = vec![0.4, 0.6];
+    let barash_out = tmp.join("barash_ratios_added.json");
+    write_batch_ir(&barash_out, &barash_b, LegacyDialect::Barash9th).unwrap();
+    let barash_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&barash_out).unwrap()).unwrap();
+    assert_eq!(
+        barash_raw["units"][0]["split_ratios"],
+        serde_json::json!([0.4, 0.6])
+    );
+
+    // 3. Add target_uids to a Miller split that originally lacked target UIDs
+    let miller_seed = tmp.join("miller_targetless_seed.json");
+    std::fs::write(
+        &miller_seed,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "chapter_number": 1,
+            "chapter_slug": "ch01",
+            "batch_index": 1,
+            "pages_1based": [1],
+            "book_pages": [2],
+            "units_count": 2,
+            "units": [
+                {
+                    "uid": "u1",
+                    "kind": "p",
+                    "page": 1,
+                    "en": "A",
+                    "vi": "A ||SPLIT|| B",
+                    "split_needed": true,
+                    "split_ratio": 0.5
+                },
+                {
+                    "uid": "u2",
+                    "kind": "p",
+                    "page": 1,
+                    "en": "C",
+                    "vi": "C ||SPLIT|| D ||SPLIT|| E",
+                    "split_needed": true,
+                    "split_ratio": 0.3
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut miller_b = read_batch_ir(&miller_seed, LegacyDialect::Miller10th).unwrap();
+    miller_b.units[0].split.as_mut().unwrap().target_uids = vec!["u1_cont".into()];
+    miller_b.units[1].split.as_mut().unwrap().target_uids =
+        vec!["u2_cont1".into(), "u2_cont2".into()];
+    let miller_t_out = tmp.join("miller_targets_added.json");
+    write_batch_ir(&miller_t_out, &miller_b, LegacyDialect::Miller10th).unwrap();
+    let miller_t_raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&miller_t_out).unwrap()).unwrap();
+    assert_eq!(miller_t_raw["units"][0]["split_target_uid"], "u1_cont");
+    assert_eq!(
+        miller_t_raw["units"][1]["split_target_uids"],
+        serde_json::json!(["u2_cont1", "u2_cont2"])
+    );
+}
+
+#[test]
+fn deny_unknown_fields_on_tier1_source_and_untagged_detailed_variants() {
+    // 1. Tier1Source::PdfVector with unknown field must fail
+    let bad_pdf_source = serde_json::json!({
+        "type": "pdf_vector",
+        "pdf_path": "raw/ch01.pdf",
+        "page_1based": 1,
+        "crop_rect_pt": [0.0, 0.0, 100.0, 100.0],
+        "unexpected": true
+    });
+    assert!(
+        serde_json::from_value::<Tier1Source>(bad_pdf_source).is_err(),
+        "Tier1Source::PdfVector must reject unknown fields"
+    );
+
+    // 2. Tier1Source::RasterPng with unknown field must fail
+    let bad_raster_source = serde_json::json!({
+        "type": "raster_png",
+        "asset_relpath": "assets/fig_1.png",
+        "unexpected": 42
+    });
+    assert!(
+        serde_json::from_value::<Tier1Source>(bad_raster_source).is_err(),
+        "Tier1Source::RasterPng must reject unknown fields"
+    );
+
+    // 3. ReferenceEntry::Detailed with unknown field must fail
+    let bad_ref = serde_json::json!({
+        "text_en": "1. Barash PG. Clinical Anesthesia.",
+        "unexpected": "nope"
+    });
+    assert!(
+        serde_json::from_value::<ReferenceEntry>(bad_ref).is_err(),
+        "ReferenceEntry::Detailed must reject unknown fields"
+    );
+    assert!(serde_json::from_value::<ReferenceEntry>(serde_json::json!("Plain ref")).is_ok());
+
+    // 4. FigureRef::Detailed with unknown field must fail
+    let bad_fig_ref = serde_json::json!({
+        "fig_id": "fig_1_1",
+        "unexpected": 123
+    });
+    assert!(
+        serde_json::from_value::<FigureRef>(bad_fig_ref).is_err(),
+        "FigureRef::Detailed must reject unknown fields"
+    );
+    assert!(serde_json::from_value::<FigureRef>(serde_json::json!("fig_1_1")).is_ok());
+
+    // 5. ExcludeRange::Detailed with unknown field must fail
+    let bad_exclude = serde_json::json!({
+        "start": 1,
+        "end": 4,
+        "unexpected": true
+    });
+    assert!(
+        serde_json::from_value::<ExcludeRange>(bad_exclude).is_err(),
+        "ExcludeRange::Detailed must reject unknown fields"
+    );
+    assert!(serde_json::from_value::<ExcludeRange>(serde_json::json!([1, 4])).is_ok());
+
+    // 6. BlankPagePolicy::Detailed with unknown field must fail
+    let bad_blank = serde_json::json!({
+        "mode": "drop_in_reflow",
+        "unexpected": "extra"
+    });
+    assert!(
+        serde_json::from_value::<BlankPagePolicy>(bad_blank).is_err(),
+        "BlankPagePolicy::Detailed must reject unknown fields"
+    );
+    assert!(serde_json::from_value::<BlankPagePolicy>(serde_json::json!("drop_in_reflow")).is_ok());
 }

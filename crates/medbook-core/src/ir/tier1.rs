@@ -5,7 +5,7 @@ use crate::error::{CoreError, Result};
 
 /// Source asset descriptor for Tier-1 figure localization (`tier1_spec.v1.schema.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum Tier1Source {
     #[serde(rename = "pdf_vector")]
     PdfVector {

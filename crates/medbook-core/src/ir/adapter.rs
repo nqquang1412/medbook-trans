@@ -14,6 +14,7 @@ use crate::ir::{
     TableCellSpan, TableData, UnitIR, UnitKind, UnitSidecarsIR,
 };
 
+const LEGACY_META_PREFIX: &str = "__medbook_legacy_";
 const LEGACY_TOP_META_KEY: &str = "__medbook_legacy_top";
 const LEGACY_UNIT_META_KEY: &str = "__medbook_legacy_unit";
 const LEGACY_TIER1_LABELS_KEY: &str = "__medbook_legacy_tier1_labels";
@@ -369,7 +370,8 @@ pub fn write_batch_ir(path: &Path, batch: &BatchIR, dialect: LegacyDialect) -> R
     }
 
     if dialect == LegacyDialect::CanonicalV1 {
-        let json = serde_json::to_string_pretty(batch)?;
+        let clean = strip_legacy_meta_from_batch(batch);
+        let json = serde_json::to_string_pretty(&clean)?;
         return write_text(path, &json);
     }
 
@@ -593,10 +595,11 @@ pub fn write_unit_sidecars(
     }
 
     if dialect == LegacyDialect::CanonicalV1 {
-        if sidecars.equations.is_empty()
-            && sidecars.endnotes.is_empty()
-            && sidecars.figures.is_empty()
-            && sidecars.raw_extra.is_empty()
+        let clean = strip_legacy_meta_from_sidecars(sidecars);
+        if clean.equations.is_empty()
+            && clean.endnotes.is_empty()
+            && clean.figures.is_empty()
+            && clean.raw_extra.is_empty()
         {
             return Ok(());
         }
@@ -604,7 +607,7 @@ pub fn write_unit_sidecars(
             path: unit_dir.to_path_buf(),
             source,
         })?;
-        let json = serde_json::to_string_pretty(sidecars)?;
+        let json = serde_json::to_string_pretty(&clean)?;
         return write_text(&unit_dir.join("sidecars.v1.json"), &json);
     }
 
@@ -1394,7 +1397,9 @@ fn write_legacy_split(
         Some(spec) => {
             out.insert("split_needed".into(), Value::Bool(true));
             if let Some(m) = meta {
-                if m.had_target_uids {
+                // Target UIDs: preserve singular/plural when cardinality <= 1,
+                // upgrade to plural `split_target_uids` on multi-target expansion or newly added targets.
+                if spec.target_uids.len() > 1 {
                     out.insert(
                         "split_target_uids".into(),
                         Value::Array(
@@ -1405,25 +1410,87 @@ fn write_legacy_split(
                                 .collect(),
                         ),
                     );
-                }
-                if m.had_target_uid {
-                    if let Some(first) = spec.target_uids.first() {
-                        out.insert("split_target_uid".into(), Value::String(first.clone()));
+                } else if spec.target_uids.len() == 1 {
+                    if m.had_target_uids {
+                        out.insert(
+                            "split_target_uids".into(),
+                            Value::Array(vec![Value::String(spec.target_uids[0].clone())]),
+                        );
                     }
+                    if m.had_target_uid {
+                        out.insert(
+                            "split_target_uid".into(),
+                            Value::String(spec.target_uids[0].clone()),
+                        );
+                    }
+                    if !m.had_target_uids && !m.had_target_uid {
+                        match dialect {
+                            LegacyDialect::Mgh10th | LegacyDialect::Miller10th => {
+                                out.insert(
+                                    "split_target_uid".into(),
+                                    Value::String(spec.target_uids[0].clone()),
+                                );
+                            }
+                            _ => {
+                                out.insert(
+                                    "split_target_uids".into(),
+                                    Value::Array(vec![Value::String(spec.target_uids[0].clone())]),
+                                );
+                            }
+                        }
+                    }
+                } else if m.had_target_uids {
+                    out.insert("split_target_uids".into(), Value::Array(vec![]));
                 }
-                if m.had_ratios {
+
+                // Ratios: preserve singular/plural when cardinality <= 1,
+                // upgrade to plural `split_ratios` on multi-ratio expansion or newly added ratios.
+                if spec.ratios.len() > 1 {
                     out.insert(
                         "split_ratios".into(),
                         preserve_f64_array(&spec.ratios, m.orig_ratios_raw.as_deref()),
                     );
-                }
-                if m.had_ratio {
-                    if let Some(&first) = spec.ratios.first() {
+                    if m.had_ratio
+                        && (m.had_ratios
+                            || matches!(
+                                dialect,
+                                LegacyDialect::Morgan7th | LegacyDialect::Oxford5th
+                            ))
+                    {
                         out.insert(
                             "split_ratio".into(),
-                            preserve_f64(first, m.orig_ratio_raw.as_ref()),
+                            preserve_f64(spec.ratios[0], m.orig_ratio_raw.as_ref()),
                         );
                     }
+                } else if spec.ratios.len() == 1 {
+                    if m.had_ratios {
+                        out.insert(
+                            "split_ratios".into(),
+                            preserve_f64_array(&spec.ratios, m.orig_ratios_raw.as_deref()),
+                        );
+                    }
+                    if m.had_ratio {
+                        out.insert(
+                            "split_ratio".into(),
+                            preserve_f64(spec.ratios[0], m.orig_ratio_raw.as_ref()),
+                        );
+                    }
+                    if !m.had_ratios && !m.had_ratio {
+                        match dialect {
+                            LegacyDialect::Mgh10th | LegacyDialect::Miller10th => {
+                                out.insert("split_ratio".into(), serde_json::json!(spec.ratios[0]));
+                            }
+                            LegacyDialect::Morgan7th | LegacyDialect::Oxford5th => {
+                                out.insert("split_ratios".into(), serde_json::json!(spec.ratios));
+                                out.insert("split_ratio".into(), serde_json::json!(spec.ratios[0]));
+                            }
+                            _ => {
+                                out.insert("split_ratios".into(), serde_json::json!(spec.ratios));
+                            }
+                        }
+                    }
+                } else if m.had_ratios {
+                    out.insert("split_ratios".into(), Value::Array(vec![]));
                 }
             } else {
                 match dialect {
@@ -1671,6 +1738,7 @@ fn legacy_tier1_entry_to_spec(
 ) -> Result<Tier1FigureSpec> {
     let mut coord_mode = Tier1CoordMode::Px;
     let mut labels = Vec::with_capacity(labels_arr.len());
+    let mut orig_labels_by_id = Map::new();
 
     for (idx, item) in labels_arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| {
@@ -1728,12 +1796,16 @@ fn legacy_tier1_entry_to_spec(
             .map(str::to_string);
         let max_width = obj.get("max_width").and_then(Value::as_f64);
 
+        let label_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("lbl_{:03}", idx + 1));
+
+        orig_labels_by_id.insert(label_id.clone(), item.clone());
+
         labels.push(Tier1Label {
-            id: obj
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("lbl_{:03}", idx + 1)),
+            id: label_id,
             bbox,
             redact_bbox,
             redact_bboxes,
@@ -1756,7 +1828,7 @@ fn legacy_tier1_entry_to_spec(
     let mut raw_extra = Map::new();
     raw_extra.insert(
         LEGACY_TIER1_LABELS_KEY.into(),
-        Value::Array(labels_arr.to_vec()),
+        Value::Object(orig_labels_by_id),
     );
 
     let spec = Tier1FigureSpec {
@@ -1785,10 +1857,10 @@ fn spec_to_legacy_tier1_entry(spec: &Tier1FigureSpec) -> (String, Vec<Value>) {
             .unwrap_or_else(|| format!("assets/{}.png", spec.fig_id)),
     };
 
-    let orig_labels = spec
+    let orig_labels_by_id = spec
         .raw_extra
         .get(LEGACY_TIER1_LABELS_KEY)
-        .and_then(Value::as_array);
+        .and_then(Value::as_object);
 
     let coord_mode_str = match spec.coord_mode {
         Tier1CoordMode::Norm => "norm",
@@ -1797,9 +1869,9 @@ fn spec_to_legacy_tier1_entry(spec: &Tier1FigureSpec) -> (String, Vec<Value>) {
     };
 
     let mut out_labels = Vec::with_capacity(spec.labels.len());
-    for (idx, lbl) in spec.labels.iter().enumerate() {
-        let orig_obj = orig_labels
-            .and_then(|arr| arr.get(idx))
+    for lbl in &spec.labels {
+        let orig_obj = orig_labels_by_id
+            .and_then(|map| map.get(&lbl.id))
             .and_then(Value::as_object);
         let mut obj = orig_obj.cloned().unwrap_or_default();
 
@@ -1944,4 +2016,32 @@ fn preserve_f64_array(new_vals: &[f64], orig: Option<&[Value]>) -> Value {
 
 fn preserve_bbox4(new_bbox: [f64; 4], orig: Option<&Value>) -> Value {
     preserve_f64_array(&new_bbox, orig.and_then(Value::as_array).map(Vec::as_slice))
+}
+
+fn strip_legacy_meta_keys(map: &mut Map<String, Value>) {
+    map.retain(|k, _| !k.starts_with(LEGACY_META_PREFIX));
+}
+
+fn strip_legacy_meta_from_batch(batch: &BatchIR) -> BatchIR {
+    let mut clean = batch.clone();
+    strip_legacy_meta_keys(&mut clean.raw_top_extra);
+    for u in &mut clean.units {
+        strip_legacy_meta_keys(&mut u.raw_extra);
+    }
+    clean
+}
+
+fn strip_legacy_meta_from_sidecars(sidecars: &UnitSidecarsIR) -> UnitSidecarsIR {
+    let mut clean = sidecars.clone();
+    strip_legacy_meta_keys(&mut clean.raw_extra);
+    for eq in clean.equations.values_mut() {
+        strip_legacy_meta_keys(&mut eq.raw_extra);
+    }
+    for en in &mut clean.endnotes {
+        strip_legacy_meta_keys(&mut en.raw_extra);
+    }
+    for fig in &mut clean.figures {
+        strip_legacy_meta_keys(&mut fig.raw_extra);
+    }
+    clean
 }

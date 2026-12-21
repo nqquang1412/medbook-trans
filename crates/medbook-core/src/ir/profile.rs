@@ -127,7 +127,7 @@ pub struct CalloutRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ExcludeRange {
     Pair([u32; 2]),
     Detailed {
@@ -165,7 +165,7 @@ pub enum BlankPageMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum BlankPagePolicy {
     Mode(BlankPageMode),
     Detailed {
