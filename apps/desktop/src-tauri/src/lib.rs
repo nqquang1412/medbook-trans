@@ -2,12 +2,13 @@ pub mod commands;
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use medbook_core::db::StudioDb;
 use medbook_core::watcher::{WorkspaceEvent, WorkspaceWatcher};
-use medbook_core::worker_client::WorkerClient;
+use medbook_core::worker_client::{is_pid_alive, WorkerClient};
 use tauri::http::{
     header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE},
     Response, StatusCode,
@@ -27,6 +28,7 @@ pub struct StudioState {
     pub db: Mutex<StudioDb>,
     pub worker: AsyncMutex<Option<Arc<WorkerClient>>>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
+    shutting_down: AtomicBool,
 }
 
 impl StudioState {
@@ -43,6 +45,7 @@ impl StudioState {
             db: Mutex::new(db),
             worker: AsyncMutex::new(None),
             watcher: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -62,34 +65,52 @@ impl StudioState {
         (workspace_root, studio_root, preview_cache_dir, db_path)
     }
 
-    /// Returns an active `WorkerClient`, spawning the managed Python worker lazily if needed.
+    /// Returns an active `WorkerClient`, spawning (or respawning after a crash) the managed
+    /// Python worker lazily if needed.
     ///
-    /// Releases the internal mutex before returning so concurrent RPC calls and `cancel_job`
-    /// never block each other.
+    /// Rejects calls once [`Self::shutdown_all`] has begun, and releases the internal mutex
+    /// before returning so concurrent RPC calls and `cancel_job` never block each other.
     pub async fn get_worker(&self) -> Result<Arc<WorkerClient>, String> {
         let mut guard = self.worker.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Studio is shutting down; Python worker is unavailable".to_string());
+        }
         if let Some(existing) = guard.as_ref() {
-            if existing.child_pid().is_some() {
+            if existing.child_pid().is_some_and(is_pid_alive) {
                 return Ok(Arc::clone(existing));
+            }
+            if let Some(stale) = guard.take() {
+                let _ = stale.shutdown().await;
             }
         }
         let client = WorkerClient::spawn_default(&self.studio_root)
             .await
             .map_err(|err| format!("Failed to spawn Python worker: {err}"))?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            let _ = client.shutdown().await;
+            return Err("Studio is shutting down; Python worker is unavailable".to_string());
+        }
         let arc = Arc::new(client);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
     }
 
-    /// Returns the currently spawned worker without starting a new one.
+    /// Returns the currently spawned live worker without starting a new one.
     pub async fn get_existing_worker(&self) -> Option<Arc<WorkerClient>> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return None;
+        }
         let guard = self.worker.lock().await;
-        guard.as_ref().cloned()
+        guard
+            .as_ref()
+            .filter(|w| w.child_pid().is_some_and(is_pid_alive))
+            .cloned()
     }
 
     /// Cleanly stops the filesystem watcher and terminates the Python worker process tree.
-    /// Safe to invoke multiple times (idempotent).
+    /// Prevents any late IPC call from spawning a new worker. Safe to invoke multiple times.
     pub async fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.watcher.lock() {
             let _ = guard.take();
         }
@@ -243,10 +264,8 @@ pub fn validate_allowed_image_path(
             "NUL byte is forbidden in image path".into(),
         ));
     }
-    if decoded_path.starts_with(r"\\") || decoded_path.starts_with("//") {
-        return Err(ImagePathError::Forbidden(
-            "UNC network paths are forbidden".into(),
-        ));
+    if let Err(msg) = reject_unc_or_device_path(decoded_path) {
+        return Err(ImagePathError::Forbidden(msg));
     }
 
     // Defense-in-depth: reject raw `..` segments across both '/' and '\\' separators before FS access.
@@ -409,11 +428,37 @@ fn is_allowed_book_asset_relative(rel: &[String]) -> bool {
         && eq_path_comp(assets_seg, "assets")
 }
 
-fn is_strictly_inside(root: &Path, target: &Path) -> bool {
+pub(crate) fn reject_unc_or_device_path(raw: &str) -> Result<(), String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+    {
+        return Err("UNC / network paths are forbidden".to_string());
+    }
+    for comp in Path::new(raw).components() {
+        if let Component::Prefix(p) = comp {
+            match p.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_) => {
+                    return Err(
+                        "UNC, verbatim, or device namespace paths are forbidden".to_string()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_strictly_inside(root: &Path, target: &Path) -> bool {
     relative_components(root, target).is_some_and(|rel| !rel.is_empty())
 }
 
-fn relative_components(root: &Path, target: &Path) -> Option<Vec<String>> {
+pub(crate) fn relative_components(root: &Path, target: &Path) -> Option<Vec<String>> {
     let root_comps = normalized_components(root);
     let target_comps = normalized_components(target);
     if target_comps.len() <= root_comps.len() {
@@ -827,5 +872,119 @@ mod tests {
             validate_allowed_image_path(r"\\attacker-host\share\leak.png", &cache, &ws)
                 .unwrap_err();
         assert_eq!(err_unc.status_code(), StatusCode::FORBIDDEN);
+
+        for mixed_unc in [
+            r"\/host\share\a.png",
+            r"/\host/share/a.png",
+            r"//host/share/a.png",
+            r"\\?\UNC\host\share\a.png",
+            r"\\.\pipe\evil.png",
+        ] {
+            let err = validate_allowed_image_path(mixed_unc, &cache, &ws).unwrap_err();
+            assert_eq!(
+                err.status_code(),
+                StatusCode::FORBIDDEN,
+                "expected FORBIDDEN for {mixed_unc}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_worker_rejects_after_shutdown_all() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let studio_root = ws.join("studio");
+        let cache = studio_root.join(".data").join("preview_cache");
+        let state = StudioState::new(ws, studio_root, cache, StudioDb::open_in_memory().unwrap());
+
+        state.shutdown_all().await;
+        let err = state
+            .get_worker()
+            .await
+            .err()
+            .expect("get_worker must reject after shutdown_all");
+        assert!(
+            err.contains("shutting down"),
+            "unexpected error message: {err}"
+        );
+        assert!(state.get_existing_worker().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_worker_detects_crashed_worker_and_respawns_cleanly() {
+        let studio_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("studio root from CARGO_MANIFEST_DIR")
+            .to_path_buf();
+        let workspace_root = studio_root
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let tmp = TempDir::new().unwrap();
+        let cache = tmp.path().join("preview_cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let state = StudioState::new(
+            workspace_root,
+            studio_root,
+            cache,
+            StudioDb::open_in_memory().unwrap(),
+        );
+
+        let w1 = state.get_worker().await.expect("spawn initial worker");
+        let pid1 = w1.child_pid().expect("initial worker pid");
+        assert!(is_pid_alive(pid1), "initial worker should be alive");
+
+        // Simulate unexpected mid-session crash without calling WorkerClient::shutdown().
+        force_kill_pid_for_test(pid1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && is_pid_alive(pid1) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!is_pid_alive(pid1), "killed worker PID should no longer be alive");
+        // Verify child_pid() alone still reports Some(pid1) before shutdown, proving is_pid_alive check is essential.
+        assert_eq!(w1.child_pid(), Some(pid1));
+
+        let w2 = state
+            .get_worker()
+            .await
+            .expect("get_worker must respawn after crash");
+        let pid2 = w2.child_pid().expect("respawned worker pid");
+        assert_ne!(pid2, pid1, "respawned worker must have a fresh PID");
+        assert!(is_pid_alive(pid2), "respawned worker must be alive");
+
+        let ping_res = w2
+            .call("ping", serde_json::json!({}), None)
+            .await
+            .expect("respawned worker ping should succeed");
+        assert_eq!(ping_res.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        state.shutdown_all().await;
+        assert!(!is_pid_alive(pid2), "shutdown_all must leave zero orphan worker");
+        assert!(
+            state.get_worker().await.is_err(),
+            "late get_worker after shutdown_all must fail"
+        );
+    }
+
+    fn force_kill_pid_for_test(pid: u32) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
     }
 }

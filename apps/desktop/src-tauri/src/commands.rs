@@ -19,7 +19,10 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::{build_medbook_img_url, StudioState, JOB_PROGRESS_EVENT_NAME};
+use crate::{
+    build_medbook_img_url, is_strictly_inside, reject_unc_or_device_path, relative_components,
+    strip_verbatim_prefix, StudioState, JOB_PROGRESS_EVENT_NAME,
+};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const ERR_CODE_CANCELLED: i64 = -32800;
@@ -789,14 +792,15 @@ fn read_fallback_qa_report(unit_dir: &Path) -> Option<Value> {
     None
 }
 
-fn resolve_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("pdf_path must not be empty".to_string());
     }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("pdf_path must not reference a UNC network path".to_string());
+    if trimmed.contains('\0') {
+        return Err("pdf_path must not contain NUL bytes".to_string());
     }
+    reject_unc_or_device_path(trimmed).map_err(|msg| format!("pdf_path: {msg}"))?;
     if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
         return Err("pdf_path must not contain '..' path traversal".to_string());
     }
@@ -811,11 +815,31 @@ fn resolve_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String>
     if !ext_ok {
         return Err("pdf_path must reference a .pdf file".to_string());
     }
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        Ok(workspace_root.join(path))
+        workspace_root.join(path)
+    };
+
+    let canon_ws = canonicalize_clean_err(workspace_root, "workspace_root")?;
+    let canon_target = canonicalize_clean_err(&candidate, "pdf_path")?;
+
+    if !canon_target.is_file() {
+        return Err("pdf_path must reference an existing regular file".to_string());
     }
+    let canon_ext_ok = canon_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !canon_ext_ok {
+        return Err("Resolved pdf_path must reference a .pdf file".to_string());
+    }
+    if !is_strictly_inside(&canon_ws, &canon_target) {
+        return Err("pdf_path must reside strictly inside workspace_root".to_string());
+    }
+
+    Ok(canon_target)
 }
 
 pub(crate) fn normalize_tier1_source_paths(
@@ -824,41 +848,139 @@ pub(crate) fn normalize_tier1_source_paths(
     slug: &str,
     spec: &mut Tier1FigureSpec,
 ) -> Result<(), String> {
+    let canon_ws = canonicalize_clean_err(workspace_root, "workspace_root")?;
+
     match &mut spec.source {
         Tier1Source::PdfVector { pdf_path, .. } => {
-            if pdf_path.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err("Tier-1 pdf_path must not contain '..'".to_string());
+            let trimmed = pdf_path.trim();
+            validate_raw_tier1_path(trimmed, "Tier-1 pdf_path")?;
+            let ext_ok = Path::new(trimmed)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if !ext_ok {
+                return Err("Tier-1 pdf_path must reference a .pdf file".to_string());
             }
-            let raw = Path::new(pdf_path.as_str());
-            if !raw.is_absolute() && !workspace_root.join(raw).is_file() {
-                let under_book = format!("books/{book_id}/{}", pdf_path.replace('\\', "/"));
+
+            let raw = Path::new(trimmed);
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                let norm = trimmed.replace('\\', "/");
+                let direct = workspace_root.join(&norm);
+                let under_book = workspace_root.join(format!("books/{book_id}/{norm}"));
                 let under_unit =
-                    format!("books/{book_id}/output/{slug}/{}", pdf_path.replace('\\', "/"));
-                if workspace_root.join(&under_book).is_file() {
-                    *pdf_path = under_book;
-                } else if workspace_root.join(&under_unit).is_file() {
-                    *pdf_path = under_unit;
+                    workspace_root.join(format!("books/{book_id}/output/{slug}/{norm}"));
+                if direct.is_file() {
+                    direct
+                } else if under_book.is_file() {
+                    under_book
+                } else if under_unit.is_file() {
+                    under_unit
+                } else {
+                    direct
                 }
+            };
+
+            let canon_target = canonicalize_clean_err(&candidate, "Tier-1 pdf_path")?;
+            if !canon_target.is_file() {
+                return Err("Tier-1 pdf_path must reference an existing regular file".to_string());
             }
+            let canon_ext_ok = canon_target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+            if !canon_ext_ok {
+                return Err("Resolved Tier-1 pdf_path must reference a .pdf file".to_string());
+            }
+            let rel = relative_components(&canon_ws, &canon_target).ok_or_else(|| {
+                "Tier-1 pdf_path must reside strictly inside workspace_root".to_string()
+            })?;
+            *pdf_path = rel.join("/");
         }
         Tier1Source::RasterPng { asset_relpath } => {
-            if asset_relpath.split(['/', '\\']).any(|seg| seg == "..") {
-                return Err("Tier-1 asset_relpath must not contain '..'".to_string());
+            let trimmed = asset_relpath.trim();
+            validate_raw_tier1_path(trimmed, "Tier-1 asset_relpath")?;
+            let ext_ok = is_allowed_tier1_image_ext(Path::new(trimmed));
+            if !ext_ok {
+                return Err(
+                    "Tier-1 asset_relpath must reference a .png, .jpg, or .jpeg file".to_string(),
+                );
             }
-            let raw = Path::new(asset_relpath.as_str());
-            if !raw.is_absolute() && !workspace_root.join(raw).is_file() {
-                let norm = asset_relpath.replace('\\', "/");
-                let under_unit = format!("books/{book_id}/output/{slug}/{norm}");
-                let under_book = format!("books/{book_id}/{norm}");
-                if workspace_root.join(&under_unit).is_file() {
-                    *asset_relpath = under_unit;
-                } else if workspace_root.join(&under_book).is_file() {
-                    *asset_relpath = under_book;
+
+            let raw = Path::new(trimmed);
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                let norm = trimmed.replace('\\', "/");
+                let direct = workspace_root.join(&norm);
+                let under_unit =
+                    workspace_root.join(format!("books/{book_id}/output/{slug}/{norm}"));
+                let under_book = workspace_root.join(format!("books/{book_id}/{norm}"));
+                if direct.is_file() {
+                    direct
+                } else if under_unit.is_file() {
+                    under_unit
+                } else if under_book.is_file() {
+                    under_book
+                } else {
+                    direct
                 }
+            };
+
+            let canon_target = canonicalize_clean_err(&candidate, "Tier-1 asset_relpath")?;
+            if !canon_target.is_file() {
+                return Err(
+                    "Tier-1 asset_relpath must reference an existing regular file".to_string(),
+                );
             }
+            if !is_allowed_tier1_image_ext(&canon_target) {
+                return Err(
+                    "Resolved Tier-1 asset_relpath must reference a .png, .jpg, or .jpeg file"
+                        .to_string(),
+                );
+            }
+            let rel = relative_components(&canon_ws, &canon_target).ok_or_else(|| {
+                "Tier-1 asset_relpath must reside strictly inside workspace_root".to_string()
+            })?;
+            *asset_relpath = rel.join("/");
         }
     }
     Ok(())
+}
+
+fn validate_raw_tier1_path(raw: &str, label: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if raw.contains('\0') {
+        return Err(format!("{label} must not contain NUL bytes"));
+    }
+    reject_unc_or_device_path(raw).map_err(|msg| format!("{label}: {msg}"))?;
+    if raw.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("{label} must not contain '..'"));
+    }
+    Ok(())
+}
+
+fn canonicalize_clean_err(path: &Path, label: &str) -> Result<PathBuf, String> {
+    fs::canonicalize(path)
+        .map(|p| strip_verbatim_prefix(&p))
+        .map_err(|err| format!("Failed to resolve {label} ({}): {err}", path.display()))
+}
+
+fn is_allowed_tier1_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("png")
+                || e.eq_ignore_ascii_case("jpg")
+                || e.eq_ignore_ascii_case("jpeg")
+        })
 }
 
 fn recompute_unit_status_after_qa(unit: &UnitRow) -> &'static str {
@@ -970,5 +1092,136 @@ mod tests {
 
         let dialect = resolve_book_dialect(&book_dir).unwrap();
         assert_eq!(dialect, LegacyDialect::CanonicalV1);
+    }
+
+    #[test]
+    fn resolve_pdf_path_enforces_workspace_containment_and_blocks_mixed_unc() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let sibling_evil = tmp.path().join("workspace_evil");
+        let outside = tmp.path().join("outside");
+        let valid_pdf = ws.join("books/hadzic_3rd/raw/ch01.pdf");
+
+        fs::create_dir_all(valid_pdf.parent().unwrap()).unwrap();
+        fs::create_dir_all(&sibling_evil).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(&valid_pdf, b"%PDF-1.7").unwrap();
+        let evil_pdf = sibling_evil.join("leak.pdf");
+        fs::write(&evil_pdf, b"%PDF-1.7").unwrap();
+        let outside_pdf = outside.join("secret.pdf");
+        fs::write(&outside_pdf, b"%PDF-1.7").unwrap();
+
+        // Valid relative & absolute PDFs inside workspace succeed.
+        assert!(resolve_pdf_path(&ws, "books/hadzic_3rd/raw/ch01.pdf").is_ok());
+        assert!(resolve_pdf_path(&ws, &valid_pdf.to_string_lossy()).is_ok());
+
+        // Mixed-slash & standard UNC paths are rejected before canonicalization.
+        for unc in [
+            r"/\host/share/a.pdf",
+            r"\/host\share\a.pdf",
+            r"\\host\share\a.pdf",
+            r"//host/share/a.pdf",
+            r"\\?\UNC\host\share\a.pdf",
+        ] {
+            let err = resolve_pdf_path(&ws, unc).unwrap_err();
+            assert!(
+                err.contains("UNC") || err.contains("forbidden"),
+                "expected UNC rejection for {unc}, got: {err}"
+            );
+        }
+
+        // Out-of-workspace and sibling-prefix PDFs are rejected strictly.
+        let err_out = resolve_pdf_path(&ws, &outside_pdf.to_string_lossy()).unwrap_err();
+        assert!(err_out.contains("workspace_root"), "unexpected: {err_out}");
+
+        let err_sib = resolve_pdf_path(&ws, &evil_pdf.to_string_lossy()).unwrap_err();
+        assert!(err_sib.contains("workspace_root"), "unexpected: {err_sib}");
+    }
+
+    #[test]
+    fn normalize_tier1_source_paths_rejects_mixed_unc_and_out_of_workspace_sources() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("books/hadzic_3rd/raw")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_pdf = outside.join("secret.pdf");
+        let outside_png = outside.join("secret.png");
+        fs::write(&outside_pdf, b"%PDF-1.7").unwrap();
+        fs::write(&outside_png, b"\x89PNG").unwrap();
+
+        // Mixed-slash UNC in RasterPng
+        let mut spec_unc_png = Tier1FigureSpec {
+            schema_version: "1.0".into(),
+            fig_id: "fig_unc".into(),
+            source: Tier1Source::RasterPng {
+                asset_relpath: r"\/host\share\a.png".into(),
+            },
+            coord_mode: Tier1CoordMode::Px,
+            target_dpi: 300,
+            labels: Vec::new(),
+            out_relpath: None,
+            notes: None,
+            raw_extra: Map::new(),
+        };
+        assert!(normalize_tier1_source_paths(&ws, "hadzic_3rd", "ch13", &mut spec_unc_png).is_err());
+
+        // Mixed-slash UNC in PdfVector
+        let mut spec_unc_pdf = Tier1FigureSpec {
+            schema_version: "1.0".into(),
+            fig_id: "fig_unc_pdf".into(),
+            source: Tier1Source::PdfVector {
+                pdf_path: r"/\host/share/a.pdf".into(),
+                page_1based: 1,
+                crop_rect_pt: [0.0, 0.0, 100.0, 100.0],
+            },
+            coord_mode: Tier1CoordMode::PdfPt,
+            target_dpi: 300,
+            labels: Vec::new(),
+            out_relpath: None,
+            notes: None,
+            raw_extra: Map::new(),
+        };
+        assert!(normalize_tier1_source_paths(&ws, "hadzic_3rd", "ch13", &mut spec_unc_pdf).is_err());
+
+        // Out-of-workspace absolute RasterPng
+        let mut spec_out_png = Tier1FigureSpec {
+            schema_version: "1.0".into(),
+            fig_id: "fig_out_png".into(),
+            source: Tier1Source::RasterPng {
+                asset_relpath: outside_png.to_string_lossy().into_owned(),
+            },
+            coord_mode: Tier1CoordMode::Px,
+            target_dpi: 300,
+            labels: Vec::new(),
+            out_relpath: None,
+            notes: None,
+            raw_extra: Map::new(),
+        };
+        let err_png =
+            normalize_tier1_source_paths(&ws, "hadzic_3rd", "ch13", &mut spec_out_png).unwrap_err();
+        assert!(err_png.contains("workspace_root"), "unexpected: {err_png}");
+
+        // Out-of-workspace absolute PdfVector
+        let mut spec_out_pdf = Tier1FigureSpec {
+            schema_version: "1.0".into(),
+            fig_id: "fig_out_pdf".into(),
+            source: Tier1Source::PdfVector {
+                pdf_path: outside_pdf.to_string_lossy().into_owned(),
+                page_1based: 1,
+                crop_rect_pt: [0.0, 0.0, 100.0, 100.0],
+            },
+            coord_mode: Tier1CoordMode::PdfPt,
+            target_dpi: 300,
+            labels: Vec::new(),
+            out_relpath: None,
+            notes: None,
+            raw_extra: Map::new(),
+        };
+        let err_pdf =
+            normalize_tier1_source_paths(&ws, "hadzic_3rd", "ch13", &mut spec_out_pdf).unwrap_err();
+        assert!(err_pdf.contains("workspace_root"), "unexpected: {err_pdf}");
     }
 }
