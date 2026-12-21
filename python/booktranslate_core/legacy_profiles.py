@@ -339,15 +339,17 @@ from __future__ import annotations
 BANNER_ROLE_MAP: dict[str, dict[str, str]] = {
     "procedure_title": {
         "role": "procedure",
-        "accent": "#007087",
-        "banner_bg": "#007087",
-        "bg": "#E2F3F3",
+        "accent": "#1c2c38",
+        "text": "#111b24",
+        "border_top": "#1c2c38",
+        "bg": "transparent",
     },
     "phase_header": {
         "role": "phase",
-        "accent": "#006B84",
-        "banner_bg": "#006B84",
-        "bg": "#C8E8E6",
+        "accent": "#009294",
+        "text": "#ffffff",
+        "banner_bg": "#009294",
+        "bg": "#009294",
     },
     "summary_grid": {
         "role": "summary",
@@ -363,17 +365,19 @@ BANNER_ROLE_MAP: dict[str, dict[str, str]] = {
         "bg": "#E2F3F3",
         "zebra": "#C8E8E6",
     },
-    "surgical_banner": {
-        "role": "surgical",
-        "accent": "#EA803A",
-        "banner_bg": "#EA803A",
-        "bg": "#FDF2EA",
-    },
     "anesthetic_banner": {
         "role": "anesthetic",
-        "accent": "#9EBA3D",
-        "banner_bg": "#EA803A",
-        "bg": "#DCEABA",
+        "accent": "#9eba3d",
+        "text": "#4f6b12",
+        "border": "#9eba3d",
+        "bg": "#f5f9e8",
+    },
+    "surgical_banner": {
+        "role": "surgical",
+        "accent": "#ea803a",
+        "text": "#d96920",
+        "border": "#ea803a",
+        "bg": "#fff7f0",
     },
     "anesthetic_grid": {
         "role": "anesthetic",
@@ -383,21 +387,22 @@ BANNER_ROLE_MAP: dict[str, dict[str, str]] = {
     },
     "eras_box": {
         "role": "eras",
-        "accent": "#0085C0",
-        "banner_bg": "#0085C0",
-        "bg": "#E8F4FA",
+        "accent": "#0085c0",
+        "border": "#0085c0",
+        "bg": "#edf6fb",
     },
 }
 
 BANNER_CSS: str = """
-.jaffe-procedure-title { background: #007087; color: #FFFFFF; }
+.jaffe-procedure-title { background: transparent; color: #111b24; border-top: 2.2pt solid #1c2c38; }
 .jaffe-summary-grid thead th { background: #007087; color: #FFFFFF; }
 .jaffe-summary-grid tbody tr:nth-child(even) { background: #C8E8E6; }
-.jaffe-surgical-banner { background: #EA803A; color: #FFFFFF; }
-.jaffe-anesthetic-banner { background: #EA803A; border-left: 6px solid #9EBA3D; color: #FFFFFF; }
+.jaffe-anesthetic-banner { background: #f5f9e8; color: #4f6b12; border-left: 4pt solid #9eba3d; }
+.jaffe-surgical-banner { background: #fff7f0; color: #d96920; border-left: 4pt solid #ea803a; }
+.jaffe-phase-header { background: #009294; color: #ffffff; }
 .jaffe-anesthetic-grid thead th { background: #9EBA3D; color: #1B2809; }
 .jaffe-anesthetic-grid tbody tr:nth-child(even) { background: #DCEABA; }
-.jaffe-eras-box { background: #E8F4FA; border-left: 4px solid #0085C0; }
+.jaffe-eras-box { background: #edf6fb; border-left: 3.5pt solid #0085c0; }
 """.strip()
 
 

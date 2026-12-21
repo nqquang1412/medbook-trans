@@ -48,6 +48,7 @@ from booktranslate_core._render_common import (
     prepare_reference_anchors,
     render_html_to_pdf_chrome,
     resolve_profile,
+    resolve_safe_asset_path,
     sanitize_pdf_images_srgb_no_jpx,
     style_fig_caption,
     style_multimedia_pills,
@@ -289,7 +290,7 @@ div.callout-card.warning_box {{
   border-left-color: #c0392b;
 }}
 div.callout-card.jaffe-eras-box {{
-  background: #e8f4fa;
+  background: #edf6fb;
   border-left: 3.5pt solid #0085c0;
 }}
 div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
@@ -297,33 +298,32 @@ div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
   border-left: 3.5pt solid #5b2c6f;
 }}
 h2.sec-h1.jaffe-procedure-title {{
-  background: #007087;
-  color: #ffffff;
-  border-top: none;
-  border-radius: 3pt;
-  padding: 5pt 9pt;
+  background: transparent;
+  color: #111b24;
+  border-top: 2.2pt solid #1c2c38;
+  border-radius: 0;
+  padding: 4pt 0 3pt 0;
 }}
 h3.sec-h2.jaffe-anesthetic-banner {{
-  background: #007087;
-  color: #ffffff;
+  background: #f5f9e8;
+  color: #4f6b12;
   font-style: normal;
-  border-left: 4pt solid #005061;
+  border-left: 4pt solid #9eba3d;
   padding: 4pt 8pt;
   border-radius: 2pt;
 }}
 h3.sec-h2.jaffe-surgical-banner {{
-  background: #9eba3d;
-  color: #161616;
+  background: #fff7f0;
+  color: #d96920;
   font-style: normal;
-  border-left: 4pt solid #6c8222;
+  border-left: 4pt solid #ea803a;
   padding: 4pt 8pt;
   border-radius: 2pt;
 }}
 h3.sec-h2.jaffe-phase-header {{
-  background: #ea803a;
-  color: #161616;
+  background: #009294;
+  color: #ffffff;
   font-style: normal;
-  border-left: 4pt solid #b8581a;
   padding: 3.5pt 8pt;
   border-radius: 2pt;
 }}
@@ -692,6 +692,7 @@ def _assemble_reflow_html(
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
     endnote_items = normalize_endnotes(ir.get("endnotes") or [])
+    blank_policy = str(profile.get("blank_page_policy") or "drop_in_reflow")
     blank_pages, flowcharts_by_page = collect_legacy_semantic_metadata(ir["manifest"], profile)
 
     unit_kind, unit_num = parse_unit_slug(slug)
@@ -710,7 +711,7 @@ def _assemble_reflow_html(
             continue
         u_obj = units_by_uid[uid]
         u_extra = u_obj.get("raw_extra") if isinstance(u_obj.get("raw_extra"), dict) else {}
-        if u_extra.get("is_blank") is True:
+        if blank_policy != "keep" and u_extra.get("is_blank") is True:
             continue
         if blank_pages and int(u_obj.get("page_1based") or 1) in blank_pages:
             continue
@@ -841,8 +842,13 @@ def _assemble_reflow_html(
         norm_key = fc_rel.strip().replace("\\", "/").lower()
         if not norm_key or norm_key in emitted_fc_keys:
             return
-        raw_p = Path(fc_rel) if Path(fc_rel).is_absolute() else (unit_dir / fc_rel)
-        if not raw_p.is_file():
+        raw_p = resolve_safe_asset_path(
+            unit_dir,
+            fc_rel,
+            label="flowchart_asset_vi",
+            book_dir=unit_dir.parent.parent,
+        )
+        if raw_p is None:
             return
         img_p = ensure_srgb_image_file(raw_p, srgb_cache_dir)
         emitted_fc_keys.add(norm_key)

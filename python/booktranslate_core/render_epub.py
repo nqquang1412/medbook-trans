@@ -34,6 +34,7 @@ from booktranslate_core._render_common import (
     plain_text,
     prepare_reference_anchors,
     resolve_profile,
+    resolve_safe_asset_path,
     style_fig_caption,
     style_multimedia_pills,
     style_table_title,
@@ -171,7 +172,7 @@ div.callout-card.warning_box {{
   border-left-color: #c0392b;
 }}
 div.callout-card.jaffe-eras-box {{
-  background: #e8f4fa;
+  background: #edf6fb;
   border-left: 4px solid #0085c0;
 }}
 div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
@@ -179,33 +180,32 @@ div.callout-card.block_at_a_glance, div.callout-card.block-at-a-glance {{
   border-left: 4px solid #5b2c6f;
 }}
 h2.sec-h1.jaffe-procedure-title {{
-  background: #007087;
-  color: #ffffff;
-  border-top: none;
-  border-radius: 4px;
-  padding: 0.35em 0.65em;
+  background: transparent;
+  color: #111b24;
+  border-top: 2.2pt solid #1c2c38;
+  border-radius: 0;
+  padding: 0.25em 0 0.2em;
 }}
 h3.sec-h2.jaffe-anesthetic-banner {{
-  background: #007087;
-  color: #ffffff;
+  background: #f5f9e8;
+  color: #4f6b12;
   font-style: normal;
-  border-left: 5px solid #005061;
+  border-left: 5px solid #9eba3d;
   padding: 0.3em 0.6em;
   border-radius: 3px;
 }}
 h3.sec-h2.jaffe-surgical-banner {{
-  background: #9eba3d;
-  color: #161616;
+  background: #fff7f0;
+  color: #d96920;
   font-style: normal;
-  border-left: 5px solid #6c8222;
+  border-left: 5px solid #ea803a;
   padding: 0.3em 0.6em;
   border-radius: 3px;
 }}
 h3.sec-h2.jaffe-phase-header {{
-  background: #ea803a;
-  color: #161616;
+  background: #009294;
+  color: #ffffff;
   font-style: normal;
-  border-left: 5px solid #b8581a;
   padding: 0.28em 0.6em;
   border-radius: 3px;
 }}
@@ -457,6 +457,7 @@ def assemble_epub_chapter_doc(
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
     endnote_items = normalize_endnotes(ir.get("endnotes") or [])
+    blank_policy = str(resolved_profile.get("blank_page_policy") or "drop_in_reflow")
     blank_pages, flowcharts_by_page = collect_legacy_semantic_metadata(ir["manifest"], resolved_profile)
 
     unit_kind, unit_num = parse_unit_slug(slug)
@@ -474,7 +475,7 @@ def assemble_epub_chapter_doc(
             continue
         u_obj = units_by_uid[uid]
         u_extra = u_obj.get("raw_extra") if isinstance(u_obj.get("raw_extra"), dict) else {}
-        if u_extra.get("is_blank") is True:
+        if blank_policy != "keep" and u_extra.get("is_blank") is True:
             continue
         if blank_pages and int(u_obj.get("page_1based") or 1) in blank_pages:
             continue
@@ -631,8 +632,13 @@ def assemble_epub_chapter_doc(
         norm_key = fc_rel.strip().replace("\\", "/").lower()
         if not norm_key or norm_key in emitted_fc_keys:
             return
-        raw_p = Path(fc_rel) if Path(fc_rel).is_absolute() else (udir / fc_rel)
-        if not raw_p.is_file():
+        raw_p = resolve_safe_asset_path(
+            udir,
+            fc_rel,
+            label="flowchart_asset_vi",
+            book_dir=udir.parent.parent,
+        )
+        if raw_p is None:
             return
         img_p = ensure_srgb_image_file(raw_p, cache_dir)
         ep_name = _register_epub_image(img_p)

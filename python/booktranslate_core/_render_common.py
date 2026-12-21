@@ -636,6 +636,95 @@ JAFFE_LEGACY_CLASS_MAP: dict[str, str] = {
 }
 
 
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _check_no_unsafe_path_tokens(raw: str, label: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError(f"{label} must be a non-empty path")
+    if "\x00" in s:
+        raise ValueError(f"{label} contains NUL byte: {s!r}")
+    if s.startswith(r"\\") or s.startswith("//"):
+        raise ValueError(f"{label} must not be a UNC or device path: {s!r}")
+    if _DRIVE_PREFIX_RE.match(s) and (len(s) < 3 or s[2] not in ("/", "\\")):
+        raise ValueError(f"{label} must not be a drive-relative path: {s!r}")
+    rest = s[2:] if _DRIVE_PREFIX_RE.match(s) else s
+    if ":" in rest:
+        raise ValueError(f"{label} must not contain NTFS ADS colon: {s!r}")
+    if any(part == ".." for part in s.replace("\\", "/").split("/")):
+        raise ValueError(f"{label} must not contain path traversal '..': {s!r}")
+    return s
+
+
+def resolve_safe_asset_path(
+    unit_dir: Path,
+    raw_rel: str,
+    *,
+    label: str = "flowchart_asset_vi",
+    book_dir: Path | None = None,
+) -> Path | None:
+    """Validates a relative asset path and resolves it strictly inside ``unit_dir`` (or ``book_dir`` for ``assets/``)."""
+    s = _check_no_unsafe_path_tokens(raw_rel, label)
+    if s.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(s):
+        raise ValueError(f"{label} must be a relative path inside unit_dir: {raw_rel!r}")
+    norm_rel = "/".join(p for p in s.replace("\\", "/").split("/") if p and p != ".")
+    if not norm_rel:
+        raise ValueError(f"{label} resolved to an empty relative path: {raw_rel!r}")
+
+    unit_root = unit_dir.resolve()
+    cand = (unit_root / norm_rel).resolve()
+    if not cand.is_relative_to(unit_root):
+        raise ValueError(f"{label} escapes unit_dir: {raw_rel!r}")
+    if cand.is_file():
+        return cand
+
+    if book_dir is not None and norm_rel.lower().startswith("assets/"):
+        book_root = book_dir.resolve()
+        bcand = (book_root / norm_rel).resolve()
+        if not bcand.is_relative_to(book_root):
+            raise ValueError(f"{label} escapes book_dir: {raw_rel!r}")
+        if bcand.is_file():
+            return bcand
+    return None
+
+
+def resolve_contained_raw_pdf(
+    raw_val: str | Path,
+    allowed_roots: Sequence[Path],
+    *,
+    label: str = "raw_pdf",
+) -> Path | None:
+    """Validates and resolves a manifest/hook ``raw_pdf`` strictly inside ``allowed_roots``."""
+    s = _check_no_unsafe_path_tokens(str(raw_val), label)
+    resolved_roots: list[Path] = []
+    for root in allowed_roots:
+        try:
+            rr = Path(root).resolve()
+            if rr not in resolved_roots:
+                resolved_roots.append(rr)
+        except OSError:
+            continue
+
+    cand = Path(s)
+    if cand.is_absolute() or s.startswith(("/", "\\")):
+        c_res = cand.resolve()
+        if not any(c_res.is_relative_to(rr) for rr in resolved_roots):
+            raise ValueError(f"{label} resolves outside allowed book roots: {raw_val!r}")
+        return c_res if c_res.is_file() else None
+
+    norm_rel = "/".join(p for p in s.replace("\\", "/").split("/") if p and p != ".")
+    if not norm_rel:
+        raise ValueError(f"{label} resolved to an empty relative path: {raw_val!r}")
+    for rr in resolved_roots:
+        c_res = (rr / norm_rel).resolve()
+        if not c_res.is_relative_to(rr):
+            raise ValueError(f"{label} escapes allowed root {rr}: {raw_val!r}")
+        if c_res.is_file():
+            return c_res
+    return None
+
+
 def _normalize_asset_rel(raw: str) -> str:
     s = str(raw or "").strip().replace("\\", "/")
     while s.startswith("./"):

@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 from pathlib import Path
+import re
 import zipfile
 
 from PIL import Image
@@ -447,9 +448,44 @@ def test_render_reflow_and_epub_support_endnotes_jaffe_banners_barash_theme_and_
         "jaffe-eras-box",
     ):
         assert cls_name in jf_meta["full_html"], f"Missing {cls_name} in Jaffe Reflow HTML"
-    assert "#007087" in jf_meta["full_html"].lower()
-    assert "#9eba3d" in jf_meta["full_html"].lower()
-    assert "#ea803a" in jf_meta["full_html"].lower()
+
+    def _css_rule_for_class(css_text: str, cls_name: str) -> str:
+        m = re.search(rf"\.{re.escape(cls_name)}\s*\{{([^}}]+)\}}", css_text, re.IGNORECASE)
+        assert m is not None, f"Missing CSS rule for .{cls_name}"
+        return m.group(1).lower()
+
+    expected_jaffe_rules = {
+        "jaffe-procedure-title": ("#111b24", "2.2pt solid #1c2c38"),
+        "jaffe-anesthetic-banner": ("#9eba3d", "#4f6b12", "#f5f9e8"),
+        "jaffe-surgical-banner": ("#ea803a", "#d96920", "#fff7f0"),
+        "jaffe-phase-header": ("#009294", "#ffffff"),
+        "jaffe-eras-box": ("#edf6fb", "#0085c0"),
+    }
+    jf_hook_dir = tmp_path / "jaffe_hook_check"
+    generate_minimal_profile_hook("jaffe_6th", jf_hook_dir)
+    jf_hook_mod = load_profile_hooks(jf_hook_dir, build_legacy_book_profile("jaffe_6th", book_dir=jf_hook_dir))
+    assert jf_hook_mod is not None
+    assert jf_hook_mod.BANNER_ROLE_MAP["procedure_title"]["text"].lower() == "#111b24"
+    assert jf_hook_mod.BANNER_ROLE_MAP["procedure_title"]["border_top"].lower() == "#1c2c38"
+    assert jf_hook_mod.BANNER_ROLE_MAP["anesthetic_banner"]["border"].lower() == "#9eba3d"
+    assert jf_hook_mod.BANNER_ROLE_MAP["anesthetic_banner"]["text"].lower() == "#4f6b12"
+    assert jf_hook_mod.BANNER_ROLE_MAP["anesthetic_banner"]["bg"].lower() == "#f5f9e8"
+    assert jf_hook_mod.BANNER_ROLE_MAP["surgical_banner"]["border"].lower() == "#ea803a"
+    assert jf_hook_mod.BANNER_ROLE_MAP["surgical_banner"]["text"].lower() == "#d96920"
+    assert jf_hook_mod.BANNER_ROLE_MAP["surgical_banner"]["bg"].lower() == "#fff7f0"
+    assert jf_hook_mod.BANNER_ROLE_MAP["phase_header"]["bg"].lower() == "#009294"
+    assert jf_hook_mod.BANNER_ROLE_MAP["phase_header"]["text"].lower() == "#ffffff"
+    assert jf_hook_mod.BANNER_ROLE_MAP["eras_box"]["bg"].lower() == "#edf6fb"
+    assert jf_hook_mod.BANNER_ROLE_MAP["eras_box"]["border"].lower() == "#0085c0"
+    for cls_name, tokens in expected_jaffe_rules.items():
+        reflow_block = _css_rule_for_class(jf_meta["full_html"], cls_name)
+        hook_block = _css_rule_for_class(jf_hook_mod.BANNER_CSS, cls_name)
+        for tok in tokens:
+            assert tok in reflow_block, f"{cls_name} missing {tok} in Reflow CSS: {reflow_block}"
+            assert tok in hook_block, f"{cls_name} missing {tok} in legacy_profiles BANNER_CSS: {hook_block}"
+        if cls_name == "jaffe-procedure-title":
+            assert "#007087" not in reflow_block
+            assert "#007087" not in hook_block
 
     jf_ref = build_reflow_unit(jf_dir, jf_profile)
     assert jf_ref["pass"] is True
@@ -459,15 +495,13 @@ def test_render_reflow_and_epub_support_endnotes_jaffe_banners_barash_theme_and_
         jf_xhtml = zf.read("OEBPS/ch01_2.xhtml").decode("utf-8")
         css_name = next(n for n in zf.namelist() if n.endswith(".css"))
         jf_css = zf.read(css_name).decode("utf-8").lower()
-        for cls_name in (
-            "jaffe-procedure-title",
-            "jaffe-anesthetic-banner",
-            "jaffe-surgical-banner",
-            "jaffe-phase-header",
-            "jaffe-eras-box",
-        ):
+        for cls_name, tokens in expected_jaffe_rules.items():
             assert cls_name in jf_xhtml
-            assert cls_name in jf_css
+            epub_block = _css_rule_for_class(jf_css, cls_name)
+            for tok in tokens:
+                assert tok in epub_block, f"{cls_name} missing {tok} in EPUB CSS: {epub_block}"
+            if cls_name == "jaffe-procedure-title":
+                assert "#007087" not in epub_block
 
     # 3. barash_9th: unit_theme_override from manifest.raw_extra.theme (never blind palette.section_colors)
     br_dir = tmp_path / "barash_9th" / "app05"
@@ -813,3 +847,233 @@ def test_merge_full_book_output_dir_isolates_staging_from_output(tmp_path: Path)
     assert _sha256_bytes(sentinel) == sentinel_sha
     assert sorted(p.name for p in orig_out.iterdir()) == ["ch01"]
     assert sorted(p.name for p in (orig_out / "ch01").iterdir()) == ["sentinel.txt"]
+
+
+def test_render_1to1_drop_all_remaps_bookmarks_and_intra_links(tmp_path: Path) -> None:
+    book_dir = tmp_path / "drop_book"
+    raw_pdf = book_dir / "raw" / "ch01.pdf"
+    raw_pdf.parent.mkdir(parents=True)
+    with pymupdf.open() as doc:
+        p1 = doc.new_page(width=420.0, height=595.0)
+        p1.insert_text((36.0, 56.0), "1. Title", fontsize=14.0, fontname="hebo")
+        p1.insert_text((36.0, 96.0), "See Figure 1-1.", fontsize=10.0, fontname="helv")
+        doc.new_page(width=420.0, height=595.0)  # blank page 2
+        p3 = doc.new_page(width=420.0, height=595.0)
+        p3.insert_text((36.0, 56.0), "Section After Blank", fontsize=12.0, fontname="hebo")
+        p3.insert_text((36.0, 96.0), "Figure 1-1. Anatomy.", fontsize=9.0, fontname="helv")
+        doc.save(raw_pdf)
+
+    unit_dir = book_dir / "output" / "ch01"
+    _write_minimal_unit(
+        unit_dir,
+        book_id="drop_book",
+        slug="ch01",
+        title_vi="Chương 1: Kiểm định Trang trống",
+        page_count=3,
+        units=[
+            {
+                "uid": "u1",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "bbox_pt": [30.0, 36.0, 390.0, 68.0],
+                "en": "1. Title",
+                "vi": "1. Tiêu đề",
+            },
+            {
+                "uid": "u2",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "bbox_pt": [30.0, 80.0, 390.0, 118.0],
+                "en": "See Figure 1-1.",
+                "vi": "Xem Hình 1–1 để đánh giá bệnh nhân.",
+            },
+            {
+                "uid": "u3",
+                "kind": "section_h1",
+                "page_1based": 3,
+                "bbox_pt": [30.0, 36.0, 390.0, 68.0],
+                "en": "Section After Blank",
+                "vi": "Mục Sau Trang Trống",
+            },
+            {
+                "uid": "u4",
+                "kind": "figure_caption",
+                "page_1based": 3,
+                "bbox_pt": [30.0, 80.0, 390.0, 118.0],
+                "en": "Figure 1-1. Anatomy.",
+                "vi": "HÌNH 1–1. Giải phẫu đường thở.",
+            },
+        ],
+        layout_extra={"pages_meta": {"2": {"is_blank": True}}},
+    )
+    profile = {
+        "schema_version": "1.0",
+        "book_id": "drop_book",
+        "title_en": "Drop Book",
+        "title_vi": "Sách Drop",
+        "source_pdf": "ch01.pdf",
+        "pdf_class": "vector_born_digital",
+        "publisher_preset": "custom",
+        "language_variant": "us",
+        "geometry": {"page_size_pt": [420.0, 595.0], "columns": 1},
+        "deliverables": ["pdf_1to1"],
+        "blank_page_policy": "drop_all",
+        "tier1_policy": {
+            "vector_fill_false": True,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+    }
+
+    res = build_1to1_unit(unit_dir, profile)
+    assert res["pass"] is True
+    assert res["pages"] == 2
+    assert res["intra_links_added"] >= 1
+    with pymupdf.open(res["pdf_path"]) as out_doc:
+        toc = out_doc.get_toc()
+        sec_bm = [bm for bm in toc if "Mục Sau Trang Trống" in bm[1]]
+        assert len(sec_bm) == 1
+        assert sec_bm[0][2] == 2
+        p0_links = [lk for lk in out_doc[0].get_links() if lk.get("kind") == pymupdf.LINK_GOTO]
+        assert p0_links
+        assert all(lk["page"] == 1 for lk in p0_links)
+
+
+def test_is_blank_honors_blank_page_policy_keep_vs_drop_in_reflow(tmp_path: Path) -> None:
+    unit_dir = tmp_path / "blank_policy_book" / "ch01"
+    _write_minimal_unit(
+        unit_dir,
+        book_id="blank_policy_book",
+        slug="ch01",
+        title_vi="Chương 1: Chính sách Trang trống",
+        page_count=2,
+        units=[
+            {"uid": "u1", "kind": "chapter_title", "page_1based": 1, "en": "Ch 1", "vi": "Chương 1"},
+            {
+                "uid": "u2",
+                "kind": "paragraph",
+                "page_1based": 2,
+                "en": "Marker",
+                "vi": "NỘI DUNG TRANG ĐÁNH DẤU TRỐNG CHO BỆNH NHÂN",
+                "raw_extra": {"is_blank": True},
+            },
+        ],
+        layout_extra={"blank_pages_1based": [2], "pages_meta": {"2": {"is_blank": True}}},
+    )
+    base_profile = {
+        "schema_version": "1.0",
+        "book_id": "blank_policy_book",
+        "title_en": "Blank Policy",
+        "title_vi": "Chính sách Trang trống",
+        "source_pdf": "ch01.pdf",
+        "pdf_class": "vector_born_digital",
+        "publisher_preset": "custom",
+        "language_variant": "us",
+        "geometry": {"page_size_pt": [595.28, 841.89], "columns": 1},
+        "deliverables": ["pdf_reflow_a4", "epub3"],
+        "tier1_policy": {
+            "vector_fill_false": True,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+    }
+
+    keep_profile = {**base_profile, "blank_page_policy": "keep"}
+    keep_meta = _assemble_reflow_html(load_unit_ir(unit_dir), resolve_profile(keep_profile), tmp_path / "kp_cache")
+    assert "NỘI DUNG TRANG ĐÁNH DẤU TRỐNG" in keep_meta["full_html"]
+    keep_ep = build_epub_unit(unit_dir, keep_profile, lite=False)
+    assert keep_ep["pass"] is True
+    with zipfile.ZipFile(keep_ep["epub_path"], "r") as zf:
+        assert "NỘI DUNG TRANG ĐÁNH DẤU TRỐNG" in zf.read("OEBPS/ch01.xhtml").decode("utf-8")
+
+    drop_profile = {**base_profile, "blank_page_policy": "drop_in_reflow"}
+    drop_meta = _assemble_reflow_html(load_unit_ir(unit_dir), resolve_profile(drop_profile), tmp_path / "dr_cache")
+    assert "NỘI DUNG TRANG ĐÁNH DẤU TRỐNG" not in drop_meta["full_html"]
+    drop_ep = build_epub_unit(unit_dir, drop_profile, lite=False)
+    assert drop_ep["pass"] is True
+    with zipfile.ZipFile(drop_ep["epub_path"], "r") as zf:
+        assert "NỘI DUNG TRANG ĐÁNH DẤU TRỐNG" not in zf.read("OEBPS/ch01.xhtml").decode("utf-8")
+
+
+def test_path_containment_rejects_traversal_and_unc_for_raw_pdf_and_flowchart(tmp_path: Path) -> None:
+    book_dir = tmp_path / "sec_book"
+    unit_dir = book_dir / "output" / "ch01"
+    (book_dir / "raw").mkdir(parents=True)
+    outside_pdf = tmp_path / "outside.pdf"
+    outside_pdf.write_bytes(b"%PDF-1.4\n")
+    profile = resolve_profile(
+        {
+            "schema_version": "1.0",
+            "book_id": "sec_book",
+            "title_en": "Sec",
+            "title_vi": "Kiểm định Đường dẫn",
+            "source_pdf": "ch01.pdf",
+            "pdf_class": "vector_born_digital",
+            "publisher_preset": "custom",
+            "language_variant": "us",
+            "geometry": {"page_size_pt": [595.28, 841.89], "columns": 1},
+            "deliverables": ["pdf_1to1", "pdf_reflow_a4", "epub3"],
+            "tier1_policy": {
+                "vector_fill_false": True,
+                "raster_default_dpi": 300,
+                "force_srgb": True,
+                "transcode_jpx": True,
+            },
+        }
+    )
+
+    bad_paths = [
+        "../outside.pdf",
+        r"\\evil\share\payload.pdf",
+        "//evil/share/payload.pdf",
+        "raw/ch01.pdf:ads",
+        "C:relative.pdf",
+        str(outside_pdf),
+    ]
+    for bad in bad_paths:
+        with pytest.raises(ValueError):
+            _resolve_raw_pdf(
+                unit_dir,
+                "ch01",
+                profile,
+                None,
+                None,
+                manifest={"raw_extra": {"raw_pdf": bad}},
+                hooks=None,
+            )
+
+    # Flowchart asset containment in Reflow and EPUB
+    for idx, bad_fc in enumerate(
+        (
+            "../../outside.png",
+            r"\\evil\share\fc.png",
+            "//evil/share/fc.png",
+            "assets/fc.png:stream",
+            "C:fc.png",
+            str(tmp_path / "outside.png"),
+        )
+    ):
+        fc_unit = tmp_path / f"fc_bad_{idx}" / "output" / "ch01"
+        _write_minimal_unit(
+            fc_unit,
+            book_id="sec_book",
+            slug="ch01",
+            title_vi="Kiểm định Flowchart",
+            units=[
+                {"uid": "u1", "kind": "chapter_title", "page_1based": 1, "en": "FC", "vi": "FC"},
+                {
+                    "uid": "u2",
+                    "kind": "flowchart_node",
+                    "page_1based": 1,
+                    "en": "N",
+                    "vi": "N",
+                    "raw_extra": {"flowchart_asset_vi": bad_fc},
+                },
+            ],
+        )
+        with pytest.raises(ValueError):
+            _assemble_reflow_html(load_unit_ir(fc_unit), profile, tmp_path / f"cache_{idx}")
+        with pytest.raises(ValueError):
+            build_epub_unit(fc_unit, profile, lite=False)

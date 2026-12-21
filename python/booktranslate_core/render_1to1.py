@@ -32,7 +32,9 @@ from booktranslate_core._render_common import (
     load_unit_ir,
     normalize_cell_spans,
     plain_text,
+    resolve_contained_raw_pdf,
     resolve_profile,
+    _check_no_unsafe_path_tokens,
     sanitize_pdf_images_srgb_no_jpx,
     style_fig_caption,
     style_table_title,
@@ -187,6 +189,7 @@ def _resolve_raw_pdf(
     hooks: Any | None = None,
 ) -> Path:
     if raw_pdf is not None:
+        _check_no_unsafe_path_tokens(str(raw_pdf), "raw_pdf")
         p = Path(raw_pdf)
         if p.is_file():
             return p
@@ -196,13 +199,20 @@ def _resolve_raw_pdf(
     book_roots: list[Path] = [unit_dir.parent.parent, unit_dir.parent]
     if workspace_root is not None and book_id:
         book_roots.append(Path(workspace_root) / "books" / book_id)
+    allowed_roots: list[Path] = list(book_roots)
+    if workspace_root is not None:
+        allowed_roots.append(Path(workspace_root))
 
     if hooks is not None and callable(getattr(hooks, "resolve_raw_pdf", None)):
         for bdir in book_roots:
             hook_cand = hooks.resolve_raw_pdf(bdir, slug)
             if hook_cand is not None:
-                hp = Path(hook_cand)
-                if hp.is_file():
+                hp = resolve_contained_raw_pdf(
+                    hook_cand,
+                    [bdir, *([Path(workspace_root)] if workspace_root is not None else [])],
+                    label="hook.resolve_raw_pdf",
+                )
+                if hp is not None:
                     return hp
 
     candidates: list[Path] = []
@@ -210,15 +220,13 @@ def _resolve_raw_pdf(
         m_extra = manifest.get("raw_extra")
         raw_rel = str((m_extra or {}).get("raw_pdf") or "").strip() if isinstance(m_extra, dict) else ""
         if raw_rel:
-            rp = Path(raw_rel)
-            if rp.is_absolute():
-                candidates.append(rp)
-            elif ".." not in raw_rel.replace("\\", "/").split("/"):
-                for bdir in book_roots:
-                    candidates.append(bdir / rp)
-                if workspace_root is not None:
-                    candidates.append(Path(workspace_root) / rp)
-                candidates.append(unit_dir / rp)
+            mp = resolve_contained_raw_pdf(
+                raw_rel,
+                allowed_roots,
+                label="manifest.raw_extra.raw_pdf",
+            )
+            if mp is not None:
+                return mp
 
     candidates.extend([
         unit_dir.parent.parent / "raw" / f"{slug}.pdf",
@@ -659,7 +667,58 @@ def build_1to1_unit(
                     "overflow": ov,
                 })
 
-        # Wire intra-unit clickable LINK_GOTO links (Hình X–Y, Bảng X–Y)
+        # Preserve blank pages in 1:1 whenever blank_page_policy != "drop_all".
+        # Delete blank pages BEFORE wiring intra-unit links and remap all anchors/bookmarks.
+        if blank_page_policy == "drop_all" and pages_meta:
+            deleted_p0: set[int] = {
+                int(p1_s) - 1
+                for p1_s, pm in pages_meta.items()
+                if isinstance(pm, dict)
+                and pm.get("is_blank")
+                and str(p1_s).isdigit()
+                and not items_by_page.get(int(p1_s))
+                and 1 <= int(p1_s) <= len(out_doc)
+            }
+            if deleted_p0:
+                old_to_new_p0: dict[int, int] = {}
+                new_idx = 0
+                for old_idx in range(len(out_doc)):
+                    if old_idx not in deleted_p0:
+                        old_to_new_p0[old_idx] = new_idx
+                        new_idx += 1
+                kept_old_sorted = sorted(old_to_new_p0.keys())
+                for idx_drop in sorted(deleted_p0, reverse=True):
+                    out_doc.delete_page(idx_drop)
+
+                def _remap_p0(old_p0: int) -> int | None:
+                    if old_p0 in old_to_new_p0:
+                        return old_to_new_p0[old_p0]
+                    for k_old in kept_old_sorted:
+                        if k_old > old_p0:
+                            return old_to_new_p0[k_old]
+                    return old_to_new_p0[kept_old_sorted[-1]] if kept_old_sorted else None
+
+                fig_anchors = {
+                    k: (old_to_new_p0[tp0], tpt)
+                    for k, (tp0, tpt) in fig_anchors.items()
+                    if tp0 in old_to_new_p0
+                }
+                tbl_anchors = {
+                    k: (old_to_new_p0[tp0], tpt)
+                    for k, (tp0, tpt) in tbl_anchors.items()
+                    if tp0 in old_to_new_p0
+                }
+                remapped_bookmarks: list[list[Any]] = []
+                for bm in bookmarks:
+                    lvl, title, p1_old = bm[0], bm[1], int(bm[2])
+                    new_p0 = _remap_p0(p1_old - 1)
+                    if new_p0 is not None:
+                        remapped_bookmarks.append([lvl, title, new_p0 + 1])
+                bookmarks = remapped_bookmarks
+
+        expected_pages_out = len(out_doc)
+
+        # Wire intra-unit clickable LINK_GOTO links (Hình X–Y, Bảng X–Y) on final page indices
         intra_links_added = 0
         for p0, page in enumerate(out_doc):
             txt = page.get_text("text")
@@ -689,25 +748,6 @@ def build_1to1_unit(
                         "to": tgt_pt,
                     })
                     intra_links_added += 1
-
-        # Preserve blank pages in 1:1 whenever blank_page_policy != "drop_all"
-        if blank_page_policy == "drop_all" and pages_meta:
-            drop_indices = sorted(
-                (
-                    int(p1_s) - 1
-                    for p1_s, pm in pages_meta.items()
-                    if isinstance(pm, dict)
-                    and pm.get("is_blank")
-                    and str(p1_s).isdigit()
-                    and not items_by_page.get(int(p1_s))
-                    and 1 <= int(p1_s) <= len(out_doc)
-                ),
-                reverse=True,
-            )
-            for idx_drop in drop_indices:
-                out_doc.delete_page(idx_drop)
-
-        expected_pages_out = len(out_doc)
 
         # Harvest cross-chapter links for merge_book.py
         cross_links = harvest_cross_links(out_doc, current_slug=slug, header_exclude_y=36.0)
