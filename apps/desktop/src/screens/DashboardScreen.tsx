@@ -12,6 +12,8 @@ export interface DashboardScreenProps {
   api: TauriApi;
   onOpenWorkbench: (bookId: string, slug: string) => void;
   onOpenTier1: (bookId: string, slug: string) => void;
+  onOpenWizard?: () => void;
+  initialSelectedBookId?: string | null;
 }
 
 type UnitFilterMode = "all" | "needs_qa" | "errors" | "translating";
@@ -94,6 +96,8 @@ export function DashboardScreen({
   api,
   onOpenWorkbench,
   onOpenTier1,
+  onOpenWizard,
+  initialSelectedBookId,
 }: DashboardScreenProps) {
   const [books, setBooks] = useState<BookRow[]>([]);
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
@@ -236,8 +240,8 @@ export function DashboardScreen({
 
   // Initial load of book catalog
   useEffect(() => {
-    void loadBooksCatalog();
-  }, [loadBooksCatalog]);
+    void loadBooksCatalog(initialSelectedBookId);
+  }, [loadBooksCatalog, initialSelectedBookId]);
 
   // Subscribe to Tauri live workspace watcher & worker job progress events with strict cleanup
   useEffect(() => {
@@ -551,6 +555,13 @@ export function DashboardScreen({
           </div>
 
           <div className="dashboard-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => onOpenWizard?.()}
+            >
+              + Thêm PDF mới
+            </button>
             <button
               type="button"
               className="btn-secondary"

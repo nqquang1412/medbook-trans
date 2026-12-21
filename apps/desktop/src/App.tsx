@@ -1,11 +1,12 @@
 import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
 import { DashboardScreen } from "./screens/DashboardScreen";
+import { PdfWizardScreen } from "./screens/PdfWizardScreen";
 import { Tier1EditorScreen } from "./screens/Tier1EditorScreen";
 import { WorkbenchScreen } from "./screens/WorkbenchScreen";
 import type { TauriApi } from "./types/contracts";
 
-export type StudioRoute = "dashboard" | "tier1" | "workbench";
+export type StudioRoute = "dashboard" | "wizard" | "tier1" | "workbench";
 
 export interface SelectedUnit {
   bookId: string;
@@ -23,6 +24,11 @@ const ROUTE_ITEMS: { id: StudioRoute; label: string; description: string }[] = [
     description: "Quản lý đa đầu sách, trạng thái chương, trình theo dõi thư mục và cầu nối Antigravity.",
   },
   {
+    id: "wizard",
+    label: "Wizard PDF",
+    description: "Khảo sát PDF vector/ảnh ghép, gán vai trò trực quan và tạo book_profile.json.",
+  },
+  {
     id: "tier1",
     label: "Tier-1 Editor",
     description: "Chỉnh sửa hình Việt hóa Tầng 1 chế độ kép (pdf_vector & raster_png) xuất 300 DPI sRGB.",
@@ -38,15 +44,27 @@ export function App({ api }: AppProps) {
   const studioApi = useMemo(() => api ?? createTauriApi(), [api]);
   const [route, setRoute] = useState<StudioRoute>("dashboard");
   const [selectedUnit, setSelectedUnit] = useState<SelectedUnit | null>(null);
+  const [preferredBookId, setPreferredBookId] = useState<string | null>(null);
 
   const activeRouteMeta = ROUTE_ITEMS.find((item) => item.id === route) ?? ROUTE_ITEMS[0];
 
+  const handleOpenWizard = useCallback(() => {
+    setRoute("wizard");
+  }, []);
+
+  const handleProfileSaved = useCallback((bookId: string) => {
+    setPreferredBookId(bookId);
+    setRoute("dashboard");
+  }, []);
+
   const handleOpenWorkbench = useCallback((bookId: string, slug: string) => {
+    setPreferredBookId(bookId);
     setSelectedUnit({ bookId, slug });
     setRoute("workbench");
   }, []);
 
   const handleOpenTier1 = useCallback((bookId: string, slug: string) => {
+    setPreferredBookId(bookId);
     setSelectedUnit({ bookId, slug });
     setRoute("tier1");
   }, []);
@@ -92,6 +110,15 @@ export function App({ api }: AppProps) {
             api={studioApi}
             onOpenWorkbench={handleOpenWorkbench}
             onOpenTier1={handleOpenTier1}
+            onOpenWizard={handleOpenWizard}
+            initialSelectedBookId={preferredBookId}
+          />
+        ) : route === "wizard" ? (
+          <PdfWizardScreen
+            api={studioApi}
+            onProfileSaved={handleProfileSaved}
+            onOpenWorkbench={handleOpenWorkbench}
+            onBack={handleBackToDashboard}
           />
         ) : route === "tier1" ? (
           selectedUnit ? (

@@ -691,4 +691,32 @@ describe("DashboardScreen", () => {
       }
     }
   });
+
+  it("invokes onOpenWizard when clicking '+ Thêm PDF mới' and navigates to Wizard PDF inside App", async () => {
+    const { api } = createMockApiHarness();
+    const onOpenWizard = vi.fn();
+
+    const { unmount } = render(
+      <DashboardScreen
+        api={api}
+        onOpenWorkbench={vi.fn()}
+        onOpenTier1={vi.fn()}
+        onOpenWizard={onOpenWizard}
+      />
+    );
+
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /\+ Thêm PDF mới/i }));
+    expect(onOpenWizard).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Verify full App navigation wiring to Wizard PDF route
+    render(<App api={api} />);
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /\+ Thêm PDF mới/i }));
+    expect(
+      screen.getByRole("button", { name: "Wizard PDF" }).getAttribute("aria-current")
+    ).toBe("page");
+    expect(screen.getByLabelText("Đường dẫn tệp PDF nguồn")).toBeTruthy();
+  });
 });
