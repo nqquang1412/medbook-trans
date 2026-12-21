@@ -1,3 +1,4 @@
+import copy
 import json
 from pathlib import Path
 import jsonschema
@@ -605,3 +606,82 @@ def test_worker_rpc_validates_all_five_envelopes_and_rejects_invalid():
         v.validate({"type": "error", "id": "req-003", "code": "CANCELLED", "message": "bad code type"})
     with pytest.raises(jsonschema.ValidationError):
         v.validate({"type": "cancel"})
+
+
+_STRIPPED_META_KEYS = {"$schema", "$id", "title", "description", "$defs"}
+
+
+def _resolve_json_pointer(root_schema: dict, ref: str):
+    assert ref.startswith("#/"), f"Expected internal JSON pointer, got {ref!r}"
+    target = root_schema
+    for part in ref[2:].split("/"):
+        key = part.replace("~1", "/").replace("~0", "~")
+        target = target[key]
+    return target
+
+
+def _normalize_schema_node(node, root_schema: dict, _active_refs: frozenset[str] = frozenset()):
+    if isinstance(node, list):
+        return [_normalize_schema_node(item, root_schema, _active_refs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    if "$ref" in node:
+        ref = node["$ref"]
+        assert ref not in _active_refs, f"Cyclic $ref detected: {ref}"
+        resolved = _normalize_schema_node(
+            _resolve_json_pointer(root_schema, ref),
+            root_schema,
+            _active_refs | {ref},
+        )
+        siblings = {
+            k: (
+                {pk: _normalize_schema_node(pv, root_schema, _active_refs) for pk, pv in v.items()}
+                if k == "properties" and isinstance(v, dict)
+                else _normalize_schema_node(v, root_schema, _active_refs)
+            )
+            for k, v in node.items()
+            if k != "$ref" and k not in _STRIPPED_META_KEYS
+        }
+        if siblings and isinstance(resolved, dict):
+            return {**resolved, **siblings}
+        return resolved
+
+    out = {}
+    for k, v in node.items():
+        if k in _STRIPPED_META_KEYS:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {
+                prop_name: _normalize_schema_node(prop_schema, root_schema, _active_refs)
+                for prop_name, prop_schema in v.items()
+            }
+        else:
+            out[k] = _normalize_schema_node(v, root_schema, _active_refs)
+    return out
+
+
+def test_book_ir_tier1_figure_spec_matches_tier1_schema_structurally():
+    tier1_schema = json.loads((SCHEMAS_DIR / "tier1_spec.v1.schema.json").read_text(encoding="utf-8"))
+    book_ir_schema = json.loads((SCHEMAS_DIR / "book_ir.v1.schema.json").read_text(encoding="utf-8"))
+
+    norm_tier1 = _normalize_schema_node(tier1_schema, tier1_schema)
+    norm_book_ir_tier1 = _normalize_schema_node(
+        book_ir_schema["$defs"]["Tier1FigureSpec"],
+        book_ir_schema,
+    )
+    assert norm_book_ir_tier1 == norm_tier1, (
+        "book_ir.v1.schema.json#/$defs/Tier1FigureSpec has drifted from tier1_spec.v1.schema.json"
+    )
+
+    # Negative sanity checks: mutating either copy must break structural parity
+    mutated_tier1 = copy.deepcopy(tier1_schema)
+    mutated_tier1["$defs"]["PdfVectorFill"]["oneOf"][3]["enum"].append("drifted_fill")
+    assert _normalize_schema_node(mutated_tier1, mutated_tier1) != norm_book_ir_tier1
+
+    mutated_book_ir = copy.deepcopy(book_ir_schema)
+    mutated_book_ir["$defs"]["Tier1FigureSpec"]["oneOf"][0]["properties"]["target_dpi"]["maximum"] = 600
+    assert (
+        _normalize_schema_node(mutated_book_ir["$defs"]["Tier1FigureSpec"], mutated_book_ir)
+        != norm_tier1
+    )
