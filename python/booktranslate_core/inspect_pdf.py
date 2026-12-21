@@ -25,13 +25,16 @@ WATERMARK_URL_RE = re.compile(
     re.IGNORECASE,
 )
 TABLE_BANNER_RE = re.compile(
-    r"^Table\s+[A-Z]?\d+(?:[.-]\d+)?(?:\s*[:.\u2013-]|\s+[A-Z]|\s*$)",
+    r"^(?:Table|TABLE)\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?(?:\s*[:.\u2013\u2014-](?:\s|$)|\s+[A-Z]|\s*$)"
+)
+TABLE_ID_RE = re.compile(r"^(?:Table|TABLE)\s+((?:[A-Z][.-]?)?\d+(?:[.-]\d+)?)\b")
+FIG_CAPTION_RE = re.compile(r"^(?:Fig(?:ure)?\.?)\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?\b", re.IGNORECASE)
+CALLOUT_STRONG_RE = re.compile(
+    r"^(?:Box\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?|Key\s+(?:Points?|Concepts?)|Clinical\s+Pearls?|Pearls?)\b",
     re.IGNORECASE,
 )
-TABLE_ID_RE = re.compile(r"^Table\s+([A-Z]?\d+(?:[.-]\d+)?)\b", re.IGNORECASE)
-FIG_CAPTION_RE = re.compile(r"^(?:Fig(?:ure)?\.?)\s+[A-Z]?\d+(?:[.-]\d+)?\b", re.IGNORECASE)
 CALLOUT_TITLE_RE = re.compile(
-    r"^(?:Box\s+[A-Z]?\d+(?:[.-]\d+)?|Key\s+(?:Points?|Concepts?)|Clinical\s+Pearls?|Pearls?|Summary|Note)\b",
+    r"^(?:Box\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?|Key\s+(?:Points?|Concepts?)|Clinical\s+Pearls?|Pearls?|(?:Summary|Note)(?:\s*[:.\u2013\u2014-]|\s*$))",
     re.IGNORECASE,
 )
 CHAPTER_BANNER_RE = re.compile(r"^(?:Chapter|Part|Section)\b", re.IGNORECASE)
@@ -443,6 +446,25 @@ def _detect_watermarks(
     return results
 
 
+def _matches_snippet_plurality(
+    snippets: list[str],
+    pattern: re.Pattern[str],
+    *,
+    single_strict_pattern: re.Pattern[str] | None = None,
+) -> bool:
+    """Requires a plurality of snippets to match so one outlier cannot reclassify a cluster."""
+    if not snippets:
+        return False
+    hits = sum(1 for s in snippets if pattern.match(s))
+    n = len(snippets)
+    if n >= 2:
+        return hits >= 2 and (hits / float(n)) >= 0.40
+    s0 = snippets[0]
+    if single_strict_pattern is not None:
+        return bool(single_strict_pattern.match(s0)) and len(s0) <= 60
+    return hits == 1 and len(s0) <= 100
+
+
 def _suggest_cluster_role(
     key: tuple[float, bool, bool, str],
     dominant_body_key: tuple[float, bool, bool, str] | None,
@@ -509,11 +531,18 @@ def _suggest_cluster_role(
         return "paragraph"
 
     # Explicit structural caption/banner/callout prefixes near or below body size
-    if any(FIG_CAPTION_RE.match(s) for s in snippets) and sz <= body_size + 0.5:
+    if _matches_snippet_plurality(snippets, FIG_CAPTION_RE) and sz <= body_size + 0.5:
         return "figure_caption"
-    if any(TABLE_BANNER_RE.match(s) for s in snippets) and sz <= body_size + 1.5:
+    if _matches_snippet_plurality(snippets, TABLE_BANNER_RE) and sz <= body_size + 1.5:
         return "table_title"
-    if any(CALLOUT_TITLE_RE.match(s) for s in snippets) and sz <= body_size + 2.0:
+    if (
+        _matches_snippet_plurality(
+            snippets,
+            CALLOUT_TITLE_RE,
+            single_strict_pattern=CALLOUT_STRONG_RE,
+        )
+        and sz <= body_size + 2.0
+    ):
         return "callout_title"
 
     # Colored non-black, non-white text
@@ -775,13 +804,33 @@ def _sample_raster_fills(
     ]
 
 
+def _rule_matches_cluster_attrs(
+    rule: dict[str, Any],
+    other_cluster: dict[str, Any],
+    other_meta: dict[str, Any],
+) -> bool:
+    """Returns True when ``rule``'s non-size constraints could match spans from ``other_cluster``."""
+    rule_col = rule.get("color_hex")
+    other_col = str(other_cluster.get("color_hex", "#000000"))
+    if isinstance(rule_col, str) and rule_col.lower() != other_col.lower():
+        return False
+    if rule.get("non_black_color") is True and _is_near_black_hex(other_col):
+        return False
+    if rule.get("bold") is True and not other_cluster.get("is_bold"):
+        return False
+    if rule.get("italic") is True and not other_cluster.get("is_italic"):
+        return False
+    if rule.get("all_caps") is True and float(other_meta.get("all_caps_ratio", 0.0)) < 0.75:
+        return False
+    return True
+
+
 def _derive_style_rules(
     style_clusters: list[dict[str, Any]],
     cluster_meta: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Derives schema-valid StyleRule objects from inspected style clusters."""
-    rules: list[dict[str, Any]] = []
-    seen_sigs: set[tuple[tuple[str, Any], ...]] = set()
+    """Derives schema-valid StyleRule objects with disjoint bounds across adjacent clusters."""
+    provisional: list[tuple[dict[str, Any], float, dict[str, Any]]] = []
 
     for cl in style_clusters:
         role = cl["suggested_role"]
@@ -793,10 +842,16 @@ def _derive_style_rules(
         if cl["char_count"] < 3 and role not in ("chapter_banner", "chapter_title"):
             continue
 
+        # Body/heading clusters are quantized on a 0.5pt grid (max error ±0.25pt): use ±0.24pt
+        # below 16pt so adjacent 0.5pt clusters never overlap each other or swallow paragraph text.
+        half_w = 0.24 if sz < 16.0 else 0.50
+        lo = round(max(0.5, sz - half_w), 2)
+        hi = round(sz + half_w, 2)
+
         rule: dict[str, Any] = {
             "role": role,
-            "min_size": round(max(0.5, sz - 0.5), 2),
-            "max_size": round(sz + 0.5, 2),
+            "min_size": lo,
+            "max_size": hi,
         }
         col = cl["color_hex"]
         meta = cluster_meta.get(cl["cluster_id"], {})
@@ -824,6 +879,36 @@ def _derive_style_rules(
             rule["bold"] = True
         if cl["is_italic"]:
             rule["italic"] = True
+
+        provisional.append((rule, sz, cl))
+
+    # Clamp bounds against competing different-role clusters so higher-priority rules cannot swallow body text
+    rules: list[dict[str, Any]] = []
+    seen_sigs: set[tuple[tuple[str, Any], ...]] = set()
+    for rule, sz, cl in provisional:
+        role = rule["role"]
+        lo = float(rule["min_size"])
+        hi = float(rule["max_size"])
+        for _other_rule, other_sz, other_cl in provisional:
+            if other_cl["suggested_role"] == role or other_sz == sz:
+                continue
+            other_meta = cluster_meta.get(other_cl["cluster_id"], {})
+            if not _rule_matches_cluster_attrs(rule, other_cl, other_meta):
+                continue
+            mid = (sz + other_sz) / 2.0
+            if other_sz > sz:
+                upper_cap = mid - 0.01
+                if other_cl["suggested_role"] == "paragraph":
+                    upper_cap = min(upper_cap, other_sz - 0.26)
+                hi = min(hi, round(max(lo, upper_cap), 2))
+            else:
+                lower_cap = mid + 0.01
+                if other_cl["suggested_role"] == "paragraph":
+                    lower_cap = max(lower_cap, other_sz + 0.26)
+                lo = max(lo, round(min(hi, lower_cap), 2))
+
+        rule["min_size"] = round(max(0.5, lo), 2)
+        rule["max_size"] = round(max(rule["min_size"], hi), 2)
 
         sig = tuple(sorted(rule.items()))
         if sig not in seen_sigs:

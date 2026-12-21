@@ -1058,4 +1058,207 @@ def test_inspect_real_millers_basics_if_present():
     assert len(draft.get("ignore_text_patterns", [])) >= 1
 
 
+def test_suggest_role_ignores_outlier_summary_and_prose_table_reference(tmp_path: Path):
+    from booktranslate_core.inspect_pdf import TABLE_BANNER_RE, _suggest_cluster_role
+
+    # TABLE_BANNER_RE must match true table titles/headers and reject lowercase prose continuations
+    assert TABLE_BANNER_RE.match("Table 1.1")
+    assert TABLE_BANNER_RE.match("Table 1.1 Summary of Volatile Agents")
+    assert TABLE_BANNER_RE.match("TABLE 2-3: Hemodynamic Effects")
+    assert TABLE_BANNER_RE.match("Table A.1 \u2013 Overview")
+    assert not TABLE_BANNER_RE.match("Table 2.1 shows that volatile anesthetics reduce SVR.")
+    assert not TABLE_BANNER_RE.match("Table 1.1 is summarized in the next section.")
+
+    dom_body = (10.0, False, False, "#000000")
+
+    # Colored H1 cluster containing a single "SUMMARY" heading must remain section_h1
+    h1_role = _suggest_cluster_role(
+        key=(10.5, False, False, "#80144a"),
+        dominant_body_key=dom_body,
+        body_size=10.0,
+        char_count=200,
+        wm_chars=0,
+        inline_chars=0,
+        snippets=[
+            "ANESTHESIOLOGY AS A MULTIDISCIPLINARY SPECIALTY",
+            "PERIOPERATIVE PATIENT CARE",
+            "ANESTHESIA WORKFORCE",
+            "SUMMARY",
+        ],
+        all_caps_ratio=1.0,
+        has_all_caps_colored_h1=True,
+        has_large_chapter_title=True,
+    )
+    assert h1_role == "section_h1"
+
+    # Single-snippet colored H1 named "SUMMARY" must also stay section_h1 (not callout_title)
+    h1_single_summary = _suggest_cluster_role(
+        key=(10.5, False, False, "#80144a"),
+        dominant_body_key=dom_body,
+        body_size=10.0,
+        char_count=40,
+        wm_chars=0,
+        inline_chars=0,
+        snippets=["SUMMARY"],
+        all_caps_ratio=1.0,
+        has_all_caps_colored_h1=True,
+        has_large_chapter_title=True,
+    )
+    assert h1_single_summary == "section_h1"
+
+    # Italic prose cluster with a "Note that..." sentence must remain paragraph
+    italic_role = _suggest_cluster_role(
+        key=(10.0, False, True, "#000000"),
+        dominant_body_key=dom_body,
+        body_size=10.0,
+        char_count=180,
+        wm_chars=0,
+        inline_chars=0,
+        snippets=[
+            "Note that hypotension may occur after induction.",
+            "Volatile agents depress myocardial contractility.",
+            "Airway reflexes diminish with deepening anesthesia.",
+        ],
+        all_caps_ratio=0.05,
+        has_all_caps_colored_h1=False,
+        has_large_chapter_title=False,
+    )
+    assert italic_role == "paragraph"
+
+    # Non-dominant prose cluster containing a wrapped "Table 2.1 shows that..." line stays paragraph
+    prose_table_ref_role = _suggest_cluster_role(
+        key=(9.5, False, False, "#000000"),
+        dominant_body_key=dom_body,
+        body_size=10.0,
+        char_count=220,
+        wm_chars=0,
+        inline_chars=0,
+        snippets=[
+            "Table 2.1 shows that MAC declines progressively with age.",
+            "Hemodynamic responses vary across surgical stimuli.",
+        ],
+        all_caps_ratio=0.05,
+        has_all_caps_colored_h1=False,
+        has_large_chapter_title=False,
+    )
+    assert prose_table_ref_role == "paragraph"
+
+    # Genuine explicit callout clusters still classify as callout_title
+    callout_role = _suggest_cluster_role(
+        key=(10.5, True, False, "#204489"),
+        dominant_body_key=dom_body,
+        body_size=10.0,
+        char_count=60,
+        wm_chars=0,
+        inline_chars=0,
+        snippets=["Box 1.1", "Box 1.2"],
+        all_caps_ratio=0.2,
+        has_all_caps_colored_h1=True,
+        has_large_chapter_title=True,
+    )
+    assert callout_role == "callout_title"
+
+    # End-to-end: wrapped prose "Table 2.1 shows that..." must not inflate tables_estimate
+    pdf_path = tmp_path / "prose_table_ref.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=612, height=792)
+        p.insert_text((60, 100), "PERIOPERATIVE MEDICINE", fontsize=10.6, fontname="helv", color=(0x80 / 255.0, 0x14 / 255.0, 0x4A / 255.0))
+        p.insert_text((60, 125), "Table 2.1 shows that MAC decreases with advancing patient age.", fontsize=10.0, fontname="helv", color=(0, 0, 0))
+        p.insert_text((60, 140), "Clinical monitoring ensures safe titration during maintenance.", fontsize=10.0, fontname="helv", color=(0, 0, 0))
+        doc.save(pdf_path)
+
+    rep = inspect_pdf(pdf_path, sample_pages=5)
+    assert rep["tables_estimate"] == 0
+
+
+def test_derive_style_rules_keeps_adjacent_half_point_clusters_disjoint():
+    from booktranslate_core.inspect_pdf import _derive_style_rules
+
+    clusters = [
+        {
+            "cluster_id": "sc_01",
+            "size": 10.0,
+            "is_bold": False,
+            "is_italic": False,
+            "color_hex": "#000000",
+            "char_count": 5000,
+            "char_share_pct": 70.0,
+            "sample_text": "Body prose paragraph text.",
+            "suggested_role": "paragraph",
+        },
+        {
+            "cluster_id": "sc_02",
+            "size": 9.5,
+            "is_bold": False,
+            "is_italic": False,
+            "color_hex": "#000000",
+            "char_count": 800,
+            "char_share_pct": 11.2,
+            "sample_text": "Table cell value 10 mg",
+            "suggested_role": "table_body",
+        },
+        {
+            "cluster_id": "sc_03",
+            "size": 9.5,
+            "is_bold": False,
+            "is_italic": False,
+            "color_hex": "#111111",
+            "char_count": 400,
+            "char_share_pct": 5.6,
+            "sample_text": "Fig. 1.1 Airway anatomy.",
+            "suggested_role": "figure_caption",
+        },
+        {
+            "cluster_id": "sc_04",
+            "size": 10.5,
+            "is_bold": False,
+            "is_italic": False,
+            "color_hex": "#000000",
+            "char_count": 200,
+            "char_share_pct": 2.8,
+            "sample_text": "Clinical Overview",
+            "suggested_role": "section_h2",
+        },
+    ]
+    meta = {c["cluster_id"]: {"alpha_chars": 50, "all_caps_ratio": 0.1} for c in clusters}
+    rules = _derive_style_rules(clusters, meta)
+
+    para_rule = next(r for r in rules if r["role"] == "paragraph")
+    tb_rule = next(r for r in rules if r["role"] == "table_body")
+    fc_rule = next(r for r in rules if r["role"] == "figure_caption")
+    h2_rule = next(r for r in rules if r["role"] == "section_h2")
+
+    # 9.5pt table_body and figure_caption must NOT overlap 10.0pt paragraph
+    assert tb_rule["max_size"] < 10.0
+    assert tb_rule["max_size"] < para_rule["min_size"]
+    assert fc_rule["max_size"] < 10.0
+    assert fc_rule["max_size"] < para_rule["min_size"]
+    # 10.5pt black heading must NOT overlap 10.0pt paragraph
+    assert h2_rule["min_size"] > 10.0
+    assert h2_rule["min_size"] > para_rule["max_size"]
+
+    # Simulate top-down classifier on a 10.0pt and 10.1pt black paragraph span
+    for raw_sz in (10.0, 10.1):
+        matched = next(
+            r["role"]
+            for r in rules
+            if r["min_size"] <= raw_sz <= r["max_size"]
+            and not r.get("non_black_color")
+            and not r.get("bold")
+            and not r.get("italic")
+        )
+        assert matched == "paragraph", f"Raw body size {raw_sz}pt was swallowed by {matched}"
+
+    # Verify generated rules pass BookProfile v1 schema
+    prof = _base_profile(
+        "synthetic.pdf",
+        pdf_class="flattened_raster_synthetic_fonts",
+        deliverables=["pdf_reflow_a4", "epub3"],
+        tier1_policy={"vector_fill_false": False, "raster_default_dpi": 300, "force_srgb": True, "transcode_jpx": True},
+        font_classifier={"mode": "style_attributes", "style_rules": rules},
+    )
+    validate_profile(prof)
+
+
+
 
