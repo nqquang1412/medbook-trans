@@ -211,16 +211,229 @@ def test_tier1_pdf_vector_html_vi_shape_vgrad_and_line_art_preservation(tmp_path
         assert abs(im.height - expected_h) <= 3
 
         # Verify the green vector horizontal line at y=148pt inside keep_line_art's redact_bbox survived!
-        px_x = round((290.0 - 20.0) * 300.0 / 72.0)
-        px_y = round((148.0 - 20.0) * 300.0 / 72.0)
-        # Sample a 3x5 strip around (px_x, px_y) to confirm vivid green line-art pixels remain
-        greens = [
-            im.getpixel((px_x + dx, px_y + dy))
-            for dx in range(-2, 3)
-            for dy in range(-3, 4)
-        ]
+        def _pt_to_px(x_pt: float, y_pt: float) -> tuple[int, int]:
+            return (
+                round((x_pt - 20.0) * 300.0 / 72.0),
+                round((y_pt - 20.0) * 300.0 / 72.0),
+            )
+
+        def _strip(x_pt: float, y_pt: float, rx: int = 2, ry: int = 3) -> list[tuple[int, int, int]]:
+            cx, cy = _pt_to_px(x_pt, y_pt)
+            return [
+                im.getpixel((cx + dx, cy + dy))
+                for dx in range(-rx, rx + 1)
+                for dy in range(-ry, ry + 1)
+            ]
+
+        greens = _strip(290.0, 148.0)
         assert any(g > r + 40 and g > b + 20 for r, g, b in greens), (
             f"Expected preserved green vector line-art under fill=None redaction, got {greens[:6]}"
+        )
+
+        # Finding 1 regression: Box 1 (shape_vgrad) dark-blue border survives & interior has no border smear
+        for bx_pt, by_pt in ((110.0, 30.0), (110.0, 90.0), (30.0, 60.0), (190.0, 60.0)):
+            border_px = _strip(bx_pt, by_pt, rx=3, ry=3)
+            assert any(r < 60 and b > 90 and b > r + 40 for r, g, b in border_px), (
+                f"Box 1 dark-blue border erased at ({bx_pt}, {by_pt}): {border_px[:6]}"
+            )
+        b1_interior = im.getpixel(_pt_to_px(110.0, 33.5))
+        assert b1_interior[0] > 180 and b1_interior[1] > 205 and b1_interior[2] > 230, (
+            f"Box 1 top interior smeared by dark-blue border: {b1_interior}"
+        )
+
+        # Box 2 (shape_vgrad_dark) dark-navy border survives & interior stays navy blue
+        for bx_pt, by_pt in ((290.0, 30.0), (290.0, 90.0), (210.0, 60.0), (370.0, 60.0)):
+            border_px = _strip(bx_pt, by_pt, rx=3, ry=3)
+            assert any(r < 25 and g < 40 and b < 85 for r, g, b in border_px), (
+                f"Box 2 dark-navy border erased at ({bx_pt}, {by_pt}): {border_px[:6]}"
+            )
+        b2_interior = im.getpixel(_pt_to_px(290.0, 34.0))
+        assert b2_interior[2] > 90 and b2_interior[2] > b2_interior[0] + 50, (
+            f"Box 2 top interior corrupted: {b2_interior}"
+        )
+
+        # Box 3 (shape_flat:#f9b8ca) dark-red border survives & interior matches #f9b8ca
+        for bx_pt, by_pt in ((110.0, 120.0), (110.0, 175.0), (30.0, 148.0), (190.0, 148.0)):
+            border_px = _strip(bx_pt, by_pt, rx=3, ry=3)
+            assert any(r > 120 and g < 60 and b < 80 for r, g, b in border_px), (
+                f"Box 3 dark-red border erased at ({bx_pt}, {by_pt}): {border_px[:6]}"
+            )
+        b3_interior = im.getpixel(_pt_to_px(110.0, 124.0))
+        assert b3_interior[0] > 230 and 165 <= b3_interior[1] <= 200 and 185 <= b3_interior[2] <= 220, (
+            f"Box 3 interior did not match #f9b8ca: {b3_interior}"
+        )
+
+
+def test_tier1_pdf_vector_rounded_box_and_flush_edge_preserve_borders(tmp_path: Path):
+    src_pdf = tmp_path / "rounded_and_flush.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=240.0, height=200.0)
+        # Rounded rectangle with exact redact_bbox == box rect
+        rr = pymupdf.Rect(30.0, 20.0, 210.0, 85.0)
+        page.draw_rect(
+            rr,
+            color=(0.12, 0.24, 0.56),
+            fill=(0.86, 0.92, 0.99),
+            width=1.6,
+            radius=0.25,
+        )
+        page.insert_text((52.0, 56.0), "Rounded Decision", fontsize=9.0, fontname="helv")
+
+        # Flush-left box touching x0=0 edge of page.rect (verifies boundary seeding)
+        fl = pymupdf.Rect(0.0, 110.0, 150.0, 175.0)
+        page.draw_rect(
+            fl,
+            color=(0.55, 0.12, 0.18),
+            fill=(0.98, 0.86, 0.88),
+            width=2.0,
+        )
+        page.insert_text((24.0, 146.0), "Flush Edge Node", fontsize=9.0, fontname="helv")
+        doc.save(src_pdf)
+
+    spec = {
+        "schema_version": "1.0",
+        "fig_id": "fig_rounded",
+        "source": {
+            "type": "pdf_vector",
+            "pdf_path": str(src_pdf),
+            "page_1based": 1,
+            "crop_rect_pt": [0.0, 0.0, 240.0, 200.0],
+        },
+        "coord_mode": "pdf_pt",
+        "target_dpi": 300,
+        "labels": [
+            {
+                "id": "rounded_node",
+                "bbox": [42.0, 32.0, 198.0, 73.0],
+                "redact_bbox": [30.0, 20.0, 210.0, 85.0],
+                "text_vi": "Nút bo góc",
+                "fill": "shape_vgrad",
+                "size_vi": 9.0,
+                "pad": 0.0,
+            },
+            {
+                "id": "flush_node",
+                "bbox": [16.0, 122.0, 136.0, 163.0],
+                "redact_bbox": [0.0, 110.0, 150.0, 175.0],
+                "text_vi": "Sát mép trang",
+                "fill": "shape_vgrad",
+                "size_vi": 9.0,
+                "pad": 0.0,
+            },
+        ],
+    }
+    out_png = tmp_path / "fig_rounded_vi.png"
+    res = render_tier1_figure(spec, out_png, tmp_path)
+    assert res["mode"] == "RGB"
+    assert res["noto_fonts_count"] == 0
+    assert res["cmyk_count"] == 0
+    assert res["overflow_labels"] == []
+
+    with Image.open(out_png) as im:
+        def _pt_px(x_pt: float, y_pt: float) -> tuple[int, int]:
+            return (round(x_pt * 300.0 / 72.0), round(y_pt * 300.0 / 72.0))
+
+        def _strip(x_pt: float, y_pt: float) -> list[tuple[int, int, int]]:
+            cx, cy = _pt_px(x_pt, y_pt)
+            return [
+                im.getpixel((max(0, min(im.width - 1, cx + dx)), max(0, min(im.height - 1, cy + dy))))
+                for dx in range(-3, 4)
+                for dy in range(-3, 4)
+            ]
+
+        # All 4 straight edges of rounded box keep dark-blue border
+        for bx, by in ((120.0, 20.0), (120.0, 85.0), (30.0, 52.0), (210.0, 52.0)):
+            s = _strip(bx, by)
+            assert any(r < 60 and b > 100 and b > r + 50 for r, g, b in s), (
+                f"Rounded box border erased at ({bx}, {by}): {s[:6]}"
+            )
+        # Exterior corner of rounded box stays pure white (alpha=0 preserved curve)
+        corner_px = im.getpixel(_pt_px(31.5, 21.5))
+        assert min(corner_px) > 240, f"Rounded corner exterior painted over: {corner_px}"
+        # Interior top stays clean light-blue without dark border smear
+        inner_px = im.getpixel(_pt_px(120.0, 24.0))
+        assert inner_px[0] > 195 and inner_px[1] > 215 and inner_px[2] > 235, (
+            f"Rounded box interior smeared: {inner_px}"
+        )
+        # Flush-left box keeps its left border along x=0.5pt intact
+        flush_left = _strip(0.5, 142.0)
+        assert any(r > 110 and g < 65 and b < 80 for r, g, b in flush_left), (
+            f"Flush-edge left border erased: {flush_left[:6]}"
+        )
+
+
+def test_tier1_pdf_vector_overhanging_redact_bbox_clips_without_misalignment(tmp_path: Path):
+    src_pdf = tmp_path / "overhang.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220.0, height=180.0)
+        # Two-band gradient region touching page top/left edge:
+        # y=0..60 is light blue, y=60..120 is peach
+        page.draw_rect(pymupdf.Rect(0.0, 0.0, 120.0, 60.0), color=None, fill=(0.75, 0.88, 0.99))
+        page.draw_rect(pymupdf.Rect(0.0, 60.0, 120.0, 120.0), color=None, fill=(0.99, 0.84, 0.70))
+        page.insert_text((18.0, 35.0), "Top Band", fontsize=9.0, fontname="helv")
+
+        # Neutral light-gray box overhanging right edge for shape_flat fallback clipping check
+        page.draw_rect(pymupdf.Rect(150.0, 20.0, 220.0, 90.0), color=(0.2, 0.2, 0.2), fill=(0.95, 0.95, 0.95), width=1.0)
+        page.insert_text((160.0, 56.0), "Right Edge", fontsize=8.0, fontname="helv")
+        doc.save(src_pdf)
+
+    spec = {
+        "schema_version": "1.0",
+        "fig_id": "fig_overhang",
+        "source": {
+            "type": "pdf_vector",
+            "pdf_path": str(src_pdf),
+            "page_1based": 1,
+            "crop_rect_pt": [0.0, 0.0, 220.0, 140.0],
+        },
+        "coord_mode": "pdf_pt",
+        "target_dpi": 300,
+        "labels": [
+            {
+                "id": "overhang_vgrad",
+                "bbox": [12.0, 12.0, 110.0, 42.0],
+                # Overhangs page top by 30pt and page left by 20pt!
+                "redact_bbox": [-20.0, -30.0, 120.0, 120.0],
+                "text_vi": "Dải trên",
+                "fill": "auto_vgrad",
+                "size_vi": 8.5,
+                "pad": 2.0,
+            },
+            {
+                "id": "overhang_flat",
+                "bbox": [156.0, 42.0, 214.0, 70.0],
+                "redact_bbox": [150.0, 20.0, 250.0, 90.0],
+                "text_vi": "Mép phải",
+                "fill": "shape_flat:#e8f0fe",
+                "size_vi": 8.0,
+                "pad": 2.0,
+            },
+        ],
+    }
+    out_png = tmp_path / "fig_overhang_vi.png"
+    res = render_tier1_figure(spec, out_png, tmp_path)
+    assert res["mode"] == "RGB"
+    assert res["noto_fonts_count"] == 0
+    assert res["cmyk_count"] == 0
+
+    with Image.open(out_png) as im:
+        def _pt_px(x_pt: float, y_pt: float) -> tuple[int, int]:
+            return (round(x_pt * 300.0 / 72.0), round(y_pt * 300.0 / 72.0))
+
+        # If patch were stretched into unclipped [-22, -32, 122, 122], the y=60 seam
+        # would shift upward to ~y=43pt. Confirm y=50pt stays blue and y=70pt stays peach!
+        above_seam = im.getpixel(_pt_px(60.0, 50.0))
+        below_seam = im.getpixel(_pt_px(60.0, 70.0))
+        assert above_seam[2] > above_seam[0] + 25, (
+            f"Expected blue above y=60pt seam (misaligned overhang patch!), got {above_seam}"
+        )
+        assert below_seam[0] > below_seam[2] + 25, (
+            f"Expected peach below y=60pt seam (misaligned overhang patch!), got {below_seam}"
+        )
+        # Confirm shape_flat fallback painted inside clipped page region cleanly
+        right_fill = im.getpixel(_pt_px(185.0, 30.0))
+        assert right_fill[2] > 235 and right_fill[0] > 215, (
+            f"Expected #e8f0fe fill inside overhanging right-edge box, got {right_fill}"
         )
 
 
@@ -717,4 +930,137 @@ def test_qa_layer1_legacy_dialects_tier1_axis_vi_and_single_split_target_uid(tmp
     assert "BANNED_TERM" in codes
     assert "TRAILING_DECIMAL_ZERO" in codes
     assert any("tier1_axis_vi" in (f["field_path"] or "") for f in report["findings"])
+
+
+def test_qa_layer1_corrupted_or_invalid_sidecars_fails_loudly(tmp_path: Path):
+    unit_dir = tmp_path / "ch_bad_sidecar"
+    batches_dir = unit_dir / "batches"
+    batches_dir.mkdir(parents=True)
+
+    clean_batch = {
+        "schema_version": "1.0",
+        "book_id": "test_book",
+        "slug": "ch_bad_sidecar",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u1",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "en": "Spinal anesthesia is safe.",
+                "vi": "Gây tê tủy sống là kỹ thuật an toàn.",
+            }
+        ],
+    }
+    (batches_dir / "batch_01_vi.json").write_text(
+        json.dumps(clean_batch, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # Case 1: Malformed JSON syntax in sidecars.json
+    sidecars_path = unit_dir / "sidecars.json"
+    sidecars_path.write_text("{ malformed json !!!", encoding="utf-8")
+    report = run_qa_layer1(batches_dir)
+    _validate_qa_report(report)
+    assert report["status"] == "FAIL"
+    assert report["errors_count"] >= 1
+    assert any(
+        f["uid"] == "SIDECARS"
+        and f["severity"] == "error"
+        and f["code"] == "SIDECAR_PARSE_ERROR"
+        and f["field_path"] == "sidecars.json"
+        for f in report["findings"]
+    )
+
+    # Case 2: Wrong schema_version / non-list figures
+    for bad_payload in (
+        {"schema_version": "2.0", "figures": []},
+        {"schema_version": "1.0", "figures": "not-a-list"},
+    ):
+        sidecars_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        rep = run_qa_layer1(batches_dir)
+        _validate_qa_report(rep)
+        assert rep["status"] == "FAIL"
+        assert any(
+            f["uid"] == "SIDECARS"
+            and f["code"] == "SIDECAR_PARSE_ERROR"
+            and f["field_path"] == "sidecars.json"
+            for f in rep["findings"]
+        )
+
+
+def test_qa_layer1_relative_dot_directory_target_passes_schema_and_checks_sidecars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    unit_dir = tmp_path / "ch05"
+    batches_dir = unit_dir / "batches"
+    batches_dir.mkdir(parents=True)
+
+    clean_batch = {
+        "schema_version": "1.0",
+        "book_id": "test_book",
+        "slug": "ch05",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u1",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "en": "Regional anesthesia reduces pain.",
+                "vi": "Gây tê vùng giúp giảm đau hiệu quả.",
+            }
+        ],
+    }
+    (batches_dir / "batch_01_vi.json").write_text(
+        json.dumps(clean_batch, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(batches_dir)
+    report = run_qa_layer1(Path("."))
+    _validate_qa_report(report)
+    assert report["status"] == "PASS"
+    assert report["scope"] == "unit"
+    assert report["target"] == "ch05"
+
+    # Also verify relative Path(".") still resolves sibling ../sidecars.json cleanly
+    bad_sidecar = {
+        "schema_version": "1.0",
+        "book_id": "test_book",
+        "slug": "ch05",
+        "equations": {},
+        "endnotes": [],
+        "figures": [
+            {
+                "schema_version": "1.0",
+                "fig_id": "fig_5_1",
+                "source": {"type": "raster_png", "asset_relpath": "assets/fig_5_1.png"},
+                "coord_mode": "px",
+                "target_dpi": 300,
+                "labels": [
+                    {
+                        "id": "l1",
+                        "bbox": [10, 10, 120, 30],
+                        "text_vi": "Gây mê vùng",
+                        "fill": "auto",
+                    }
+                ],
+            }
+        ],
+    }
+    (unit_dir / "sidecars.json").write_text(
+        json.dumps(bad_sidecar, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    report_fail = run_qa_layer1(Path("."))
+    _validate_qa_report(report_fail)
+    assert report_fail["status"] == "FAIL"
+    assert report_fail["target"] == "ch05"
+    assert any(
+        "fig_5_1" in f["uid"] and f["code"] == "BANNED_TERM"
+        for f in report_fail["findings"]
+    )
 

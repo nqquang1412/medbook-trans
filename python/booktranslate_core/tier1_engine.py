@@ -198,7 +198,7 @@ def _build_vgrad_patch_png(
     page: pymupdf.Page,
     rect: pymupdf.Rect,
     dark_bg: bool = False,
-) -> bytes | None:
+) -> tuple[pymupdf.Rect, bytes] | None:
     """Sample per-scanline vertical background gradient on a PDF page region."""
     clip_r = rect & page.rect
     if clip_r.is_empty or clip_r.width <= 1.0 or clip_r.height <= 1.0:
@@ -264,7 +264,7 @@ def _build_vgrad_patch_png(
     strip.putdata(smooth_rgbs)
     buf = io.BytesIO()
     strip.save(buf, format="PNG")
-    return buf.getvalue()
+    return clip_r, buf.getvalue()
 
 
 def _build_shape_masked_patch_png(
@@ -273,14 +273,25 @@ def _build_shape_masked_patch_png(
     dark_bg: bool = False,
     flat_hex: str | None = None,
     inset_pt: float = 2.0,
-) -> bytes | None:
-    """Build border-preserving shape-aware RGBA patch strictly inside a box."""
+) -> tuple[pymupdf.Rect, bytes] | None:
+    """Build border-preserving shape-aware RGBA patch strictly inside a box.
+
+    Samples an expanded window around ``clip_r`` so surrounding white background is
+    visible even when ``redact_bbox`` coincides exactly with colored box borders or
+    rounded corners, seeds flush sample boundaries into distance erosion, and crops
+    the final RGBA patch back to ``clip_r`` for 1:1 alignment.
+    """
     clip_r = rect & page.rect
     if clip_r.is_empty or clip_r.width <= 2.0 or clip_r.height <= 2.0:
         return None
 
     dpi = 250
-    pix = page.get_pixmap(clip=clip_r, dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+    margin_pt = max(3.0, inset_pt + 1.0)
+    sample_r = _expand_rect(clip_r, margin_pt) & page.rect
+    if sample_r.is_empty or sample_r.width <= 2.0 or sample_r.height <= 2.0:
+        return None
+
+    pix = page.get_pixmap(clip=sample_r, dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
     w, h, n = pix.width, pix.height, pix.n
     if w < 6 or h < 6:
         return None
@@ -386,6 +397,21 @@ def _build_shape_masked_patch_png(
         if not inside[i]:
             dist[i] = 0
             dq.append(i)
+    # Seed perimeter pixels of sample_r still marked inside (e.g. box flush against
+    # page edge or touching another colored region) at dist=1 so inset_pt border
+    # protection always applies even when exterior white pixels are absent.
+    for x in range(w):
+        for idx in (x, (h - 1) * w + x):
+            if inside[idx] and dist[idx] < 0:
+                dist[idx] = 1
+                dq.append(idx)
+    for y in range(1, h - 1):
+        row_off = y * w
+        for idx in (row_off, row_off + w - 1):
+            if inside[idx] and dist[idx] < 0:
+                dist[idx] = 1
+                dq.append(idx)
+
     while dq:
         ci = dq.popleft()
         cd = dist[ci]
@@ -394,16 +420,16 @@ def _build_shape_masked_patch_png(
         cx = ci % w
         cy = ci // w
         nd = cd + 1
-        if cx > 0 and dist[ci - 1] < 0:
+        if cx > 0 and (dist[ci - 1] < 0 or dist[ci - 1] > nd):
             dist[ci - 1] = nd
             dq.append(ci - 1)
-        if cx + 1 < w and dist[ci + 1] < 0:
+        if cx + 1 < w and (dist[ci + 1] < 0 or dist[ci + 1] > nd):
             dist[ci + 1] = nd
             dq.append(ci + 1)
-        if cy > 0 and dist[ci - w] < 0:
+        if cy > 0 and (dist[ci - w] < 0 or dist[ci - w] > nd):
             dist[ci - w] = nd
             dq.append(ci - w)
-        if cy + 1 < h and dist[ci + w] < 0:
+        if cy + 1 < h and (dist[ci + w] < 0 or dist[ci + w] > nd):
             dist[ci + w] = nd
             dq.append(ci + w)
 
@@ -499,9 +525,19 @@ def _build_shape_masked_patch_png(
                 rgba[p4 + 3] = 0
 
     im = Image.frombytes("RGBA", (w, h), bytes(rgba))
+    # Crop from expanded sample_r pixel grid back to exact clip_r bounds
+    cx0 = int(round((clip_r.x0 - sample_r.x0) / sample_r.width * w))
+    cy0 = int(round((clip_r.y0 - sample_r.y0) / sample_r.height * h))
+    cx1 = int(round((clip_r.x1 - sample_r.x0) / sample_r.width * w))
+    cy1 = int(round((clip_r.y1 - sample_r.y0) / sample_r.height * h))
+    cx0 = max(0, min(w - 1, cx0))
+    cy0 = max(0, min(h - 1, cy0))
+    cx1 = max(cx0 + 1, min(w, cx1))
+    cy1 = max(cy0 + 1, min(h, cy1))
+    im_cropped = im.crop((cx0, cy0, cx1, cy1))
     buf = io.BytesIO()
-    im.save(buf, format="PNG")
-    return buf.getvalue()
+    im_cropped.save(buf, format="PNG")
+    return clip_r, buf.getvalue()
 
 
 def _sample_border_rgb01(
@@ -892,7 +928,7 @@ def _render_pdf_vector(
                     page.add_redact_annot(r, fill=False)
                     if isinstance(fill_spec, str) and fill_spec.startswith("shape_flat:"):
                         fhex = fill_spec.split(":", 1)[1].strip()
-                        shape_mask_ops.append((r, False, fhex, 0.7))
+                        shape_mask_ops.append((r, False, fhex, 1.6))
                     else:
                         shape_mask_ops.append(
                             (r, fill_spec == "shape_vgrad_dark", None, 2.1)
@@ -907,36 +943,53 @@ def _render_pdf_vector(
 
         # Apply background-preserving vector/raster patches after vector text removal
         for r_vg, is_dark in auto_vgrad_ops:
-            png_bytes = _build_vgrad_patch_png(page, r_vg, dark_bg=is_dark)
-            if png_bytes:
-                page.insert_image(r_vg, stream=png_bytes, keep_proportion=False)
+            vg_patch = _build_vgrad_patch_png(page, r_vg, dark_bg=is_dark)
+            if vg_patch is not None:
+                clip_r, png_bytes = vg_patch
+                page.insert_image(clip_r, stream=png_bytes, keep_proportion=False)
 
         for r_sm, is_dark, fhex, inset_pt in shape_mask_ops:
-            png_bytes = _build_shape_masked_patch_png(
+            sm_patch = _build_shape_masked_patch_png(
                 page,
                 r_sm,
                 dark_bg=is_dark,
                 flat_hex=fhex,
                 inset_pt=inset_pt,
             )
-            if png_bytes:
-                page.insert_image(r_sm, stream=png_bytes, keep_proportion=False)
+            if sm_patch is not None:
+                clip_r, png_bytes = sm_patch
+                page.insert_image(clip_r, stream=png_bytes, keep_proportion=False)
             elif fhex:
-                draw_r = (
-                    pymupdf.Rect(
-                        r_sm.x0 + inset_pt,
-                        r_sm.y0 + inset_pt,
-                        r_sm.x1 - inset_pt,
-                        r_sm.y1 - inset_pt,
+                clipped_sm = r_sm & page.rect
+                if (
+                    not clipped_sm.is_empty
+                    and clipped_sm.width > 0.5
+                    and clipped_sm.height > 0.5
+                ):
+                    draw_r = (
+                        pymupdf.Rect(
+                            clipped_sm.x0 + inset_pt,
+                            clipped_sm.y0 + inset_pt,
+                            clipped_sm.x1 - inset_pt,
+                            clipped_sm.y1 - inset_pt,
+                        )
+                        if (
+                            clipped_sm.width > 2.0 * inset_pt + 2.0
+                            and clipped_sm.height > 2.0 * inset_pt + 2.0
+                        )
+                        else clipped_sm
                     )
-                    if (r_sm.width > 2.0 * inset_pt + 2.0 and r_sm.height > 2.0 * inset_pt + 2.0)
-                    else r_sm
-                )
-                page.draw_rect(draw_r, color=None, fill=_hex_to_rgb01(fhex), overlay=True)
+                    page.draw_rect(
+                        draw_r,
+                        color=None,
+                        fill=_hex_to_rgb01(fhex),
+                        overlay=True,
+                    )
             else:
-                fb_bytes = _build_vgrad_patch_png(page, r_sm, dark_bg=is_dark)
-                if fb_bytes:
-                    page.insert_image(r_sm, stream=fb_bytes, keep_proportion=False)
+                fb_patch = _build_vgrad_patch_png(page, r_sm, dark_bg=is_dark)
+                if fb_patch is not None:
+                    clip_r, fb_bytes = fb_patch
+                    page.insert_image(clip_r, stream=fb_bytes, keep_proportion=False)
 
         # Pass 2: Insert localized Vietnamese labels (HTML or plain text)
         registered_fonts: set[str] = set()

@@ -354,20 +354,65 @@ def _audit_sidecars_if_present(
     findings: list[dict[str, Any]],
 ) -> None:
     """Audits Book IR v1 ``UnitSidecarsIR`` (``sidecars.json``) Tier-1 figure labels."""
-    sidecars_path = batches_dir.parent / "sidecars.json"
+    sidecars_path = batches_dir.resolve().parent / "sidecars.json"
     if not sidecars_path.is_file():
         return
     try:
         data = json.loads(sidecars_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _append_finding(
+            findings,
+            uid="SIDECARS",
+            severity="error",
+            code="SIDECAR_PARSE_ERROR",
+            message=f"Failed to read/parse sidecars.json: {exc}",
+            field_path="sidecars.json",
+        )
         return
-    if not isinstance(data, dict) or data.get("schema_version") != "1.0":
+    if not isinstance(data, dict):
+        _append_finding(
+            findings,
+            uid="SIDECARS",
+            severity="error",
+            code="SIDECAR_PARSE_ERROR",
+            message="Invalid sidecars.json: root must be a JSON object",
+            field_path="sidecars.json",
+        )
+        return
+    if data.get("schema_version") != "1.0":
+        _append_finding(
+            findings,
+            uid="SIDECARS",
+            severity="error",
+            code="SIDECAR_PARSE_ERROR",
+            message=(
+                f"Invalid sidecars.json: expected schema_version '1.0', "
+                f"got {data.get('schema_version')!r}"
+            ),
+            field_path="sidecars.json",
+        )
         return
     figures = data.get("figures")
     if not isinstance(figures, list):
+        _append_finding(
+            findings,
+            uid="SIDECARS",
+            severity="error",
+            code="SIDECAR_PARSE_ERROR",
+            message="Invalid sidecars.json: 'figures' must be a list",
+            field_path="sidecars.json",
+        )
         return
     for fig_idx, fig in enumerate(figures):
         if not isinstance(fig, dict):
+            _append_finding(
+                findings,
+                uid="SIDECARS",
+                severity="error",
+                code="SIDECAR_PARSE_ERROR",
+                message=f"Invalid sidecars.json: figures[{fig_idx}] must be an object",
+                field_path=f"sidecars.json:figures[{fig_idx}]",
+            )
             continue
         fig_id = str(fig.get("fig_id") or f"fig_{fig_idx}")
         _check_tier1_label_list(
@@ -391,23 +436,24 @@ def run_qa_layer1(
     target_path = Path(target)
     if not target_path.exists():
         raise FileNotFoundError(f"QA target not found: {target_path}")
+    resolved_target = target_path.resolve()
 
-    if target_path.is_dir():
-        files = sorted(target_path.glob("batch_*_vi.json"))
+    if resolved_target.is_dir():
+        files = sorted(resolved_target.glob("batch_*_vi.json"))
         if not files:
             raise FileNotFoundError(
                 f"No batch_*_vi.json files found in directory: {target_path}"
             )
         scope = "unit"
         target_label = (
-            target_path.parent.name
-            if target_path.name == "batches" and target_path.parent.name
-            else target_path.name
+            resolved_target.parent.name
+            if resolved_target.name == "batches" and resolved_target.parent.name
+            else (resolved_target.name or str(resolved_target))
         )
     else:
-        files = [target_path]
+        files = [resolved_target]
         scope = "batch"
-        target_label = target_path.name
+        target_label = resolved_target.name or str(resolved_target)
 
     qa_mod = _load_shared_qa_check()
     traps = _load_traps_from_path(
@@ -672,8 +718,8 @@ def run_qa_layer1(
                         )
 
     # 5. Audit Book IR v1 sidecars.json Tier-1 figure labels when auditing a batches/ dir
-    if target_path.is_dir():
-        _audit_sidecars_if_present(qa_mod, target_path, traps, findings)
+    if resolved_target.is_dir():
+        _audit_sidecars_if_present(qa_mod, resolved_target, traps, findings)
 
     errors_count = sum(1 for f in findings if f["severity"] == "error")
     warnings_count = sum(1 for f in findings if f["severity"] == "warning")
