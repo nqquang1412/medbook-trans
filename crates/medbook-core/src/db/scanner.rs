@@ -16,6 +16,12 @@ use crate::ir::LegacyDialect;
 const HEADER_PREFIX_BYTES: u64 = 4096;
 /// Safety cap when loading `*_audit.json` or `book_profile.json` files.
 const MAX_SMALL_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Staging and archive directories that must never be indexed as translatable units.
+const EXCLUDED_UNIT_DIRS: &[&str] = &["output_migrated", "output_legacy_archive"];
+
+fn is_excluded_unit_dir(slug: &str) -> bool {
+    EXCLUDED_UNIT_DIRS.contains(&slug)
+}
 
 /// Summary metrics returned by [`scan_workspace`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +101,9 @@ pub fn refresh_unit_in_db(
     slug: &str,
     db: &mut StudioDb,
 ) -> Result<Option<UnitRow>> {
+    if is_excluded_unit_dir(slug) {
+        return Ok(None);
+    }
     let book_dir = workspace_root.join("books").join(book_id);
     if !book_dir.is_dir() {
         return Ok(None);
@@ -115,6 +124,41 @@ pub fn refresh_unit_in_db(
     };
     db.upsert_unit(&unit_row)?;
     Ok(Some(unit_row))
+}
+
+/// Scans a single book row and its units without modifying SQLite.
+pub(crate) fn scan_book_snapshot(
+    workspace_root: &Path,
+    book_id: &str,
+) -> (Option<BookRow>, Vec<UnitRow>) {
+    let book_dir = workspace_root.join("books").join(book_id);
+    if !book_dir.is_dir() {
+        return (None, Vec::new());
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let book_row = scan_single_book_row(book_id, &book_dir, &now);
+    let mut units = Vec::new();
+    let output_dir = book_dir.join("output");
+    if output_dir.is_dir() {
+        scan_book_units(book_id, &output_dir, &mut units);
+    }
+    (book_row, units)
+}
+
+/// Re-scans a single book row and replaces its indexed units in SQLite (used after cutover/rollback).
+pub fn refresh_book_in_db(
+    workspace_root: &Path,
+    book_id: &str,
+    db: &mut StudioDb,
+) -> Result<Option<BookRow>> {
+    let (book_row, units) = scan_book_snapshot(workspace_root, book_id);
+    if book_row.is_none() && !workspace_root.join("books").join(book_id).is_dir() {
+        return Ok(None);
+    }
+
+    db.replace_book_scan_results(book_id, book_row.as_ref(), &units)?;
+    Ok(book_row)
 }
 
 fn scan_single_book_row(book_id: &str, book_dir: &Path, now: &str) -> Option<BookRow> {
@@ -170,7 +214,7 @@ fn scan_book_units(book_id: &str, output_dir: &Path, units_out: &mut Vec<UnitRow
                 return None;
             }
             let slug = e.file_name().to_string_lossy().into_owned();
-            if slug.starts_with('.') || slug.starts_with('_') {
+            if slug.starts_with('.') || slug.starts_with('_') || is_excluded_unit_dir(&slug) {
                 return None;
             }
             Some((slug, path))

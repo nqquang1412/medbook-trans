@@ -4,9 +4,12 @@ import {
   TAURI_COMMANDS,
   TAURI_EVENTS,
   type BookProfileV1,
+  type BookMigrationSummary,
   type CalloutRule,
   type ConflictResolution,
+  type CutoverResult,
   type Deliverable,
+  type DeliverableParityResult,
   type DryRunEstimate,
   type ExternalApiBatchFailure,
   type ExternalApiConfig,
@@ -24,14 +27,19 @@ import {
   type GlossaryPublishResult,
   type GlossaryQueryFilter,
   type GlossaryTerm,
+  type GoldenAuditReport,
+  type GoldenSamplePreview,
   type InspectFillSample,
   type InspectPdfReport,
   type InspectStyleCluster,
   type InspectWatermark,
   type LanguageVariant,
+  type MigrationStageResult,
+  type MigrationStatus,
   type PageGeometry,
   type PdfClass,
   type PublisherPreset,
+  type RollbackResult,
   type StyleRole,
   type StyleRule,
   type Tier1Policy,
@@ -93,6 +101,130 @@ describe("MedBook Studio TS contracts", () => {
     expect(TAURI_COMMANDS.publishGlossary).toBe("publish_glossary");
     expect(TAURI_COMMANDS.estimateExternalApiJob).toBe("estimate_external_api_job");
     expect(TAURI_COMMANDS.runExternalApiJob).toBe("run_external_api_job");
+  });
+
+  it("exposes all 6 Phase 3 Tauri IPC command names (31 total)", () => {
+    expect(TAURI_COMMANDS.getMigrationOverview).toBe("get_migration_overview");
+    expect(TAURI_COMMANDS.stageLegacyMigration).toBe("stage_legacy_migration");
+    expect(TAURI_COMMANDS.buildMigratedBook).toBe("build_migrated_book");
+    expect(TAURI_COMMANDS.runGoldenParityAudit).toBe("run_golden_parity_audit");
+    expect(TAURI_COMMANDS.cutoverLegacyBook).toBe("cutover_legacy_book");
+    expect(TAURI_COMMANDS.rollbackLegacyBook).toBe("rollback_legacy_book");
+    expect(Object.keys(TAURI_COMMANDS)).toHaveLength(31);
+  });
+
+  it("type-checks all Phase 3 migration and golden audit contracts", () => {
+    const status: MigrationStatus = "audited_pass";
+    const delivParity: DeliverableParityResult = {
+      pass: true,
+      old_path: "books/mgh_10th/output/MGH_10th_VI.pdf",
+      new_path: "books/mgh_10th/output_migrated/MGH_10th_VI.pdf",
+      old_pages: 896,
+      new_pages: 896,
+      pages_ok: true,
+      noto_fonts: 0,
+      roundtrip_vi_ok: true,
+      cmyk_images: 0,
+      jpx_remaining: 0,
+      split_leaks: 0,
+      banned_leaks: 0,
+      broken_links: 0,
+      bookmarks_count: 46,
+      xml_ok: true,
+      errors: [],
+    };
+    const preview: GoldenSamplePreview = {
+      deliverable: "pdf_1to1",
+      slug: "ch02",
+      page_1based: 1,
+      old_png: "medbook-img://localhost/golden%2Fmgh_10th%2Fold_p1.png",
+      new_png: "medbook-img://localhost/golden%2Fmgh_10th%2Fnew_p1.png",
+      ssim_score: 0.999,
+    };
+    const auditReport: GoldenAuditReport = {
+      schema_version: "1.0",
+      book_id: "mgh_10th",
+      old_dir: "books/mgh_10th/output",
+      new_dir: "books/mgh_10th/output_migrated",
+      audited_at: "2026-12-21T14:30:00Z",
+      pass: true,
+      approval_hash: "a".repeat(64),
+      uid_parity: {
+        pass: true,
+        legacy_units_count: 100,
+        migrated_units_count: 100,
+        missing_uids: [],
+        extra_uids: [],
+        vi_text_diffs: 0,
+        legacy_vi_hash: "b".repeat(64),
+        migrated_vi_hash: "b".repeat(64),
+      },
+      qa_gate: {
+        pass: true,
+        errors_count: 0,
+        warnings_count: 0,
+        missing_vi: 0,
+      },
+      assets_parity: {
+        pass: true,
+        expected_vi_assets: 4,
+        present_vi_assets: 4,
+        missing_assets: [],
+        cmyk_assets: 0,
+        frozen_assets_verified: 0,
+      },
+      deliverables: {
+        pdf_1to1: delivParity,
+      },
+      sample_previews: [preview],
+    };
+    const summary: BookMigrationSummary = {
+      book_id: "mgh_10th",
+      migration_order: 1,
+      status,
+      is_migrated: false,
+      deliverables: ["pdf_1to1", "epub3", "epub3_lite"],
+      units_count: 46,
+      batches_count: 120,
+      staged_dir: "books/mgh_10th/output_migrated",
+      vi_hash_sha256: "b".repeat(64),
+      approval_hash: auditReport.approval_hash,
+      golden_report: auditReport,
+      cutover_at: null,
+      updated_at: "2026-12-21T14:30:00Z",
+    };
+    const stageResult: MigrationStageResult = {
+      schema_version: "1.0",
+      book_id: "mgh_10th",
+      units_migrated: 46,
+      batches_migrated: 120,
+      uid_parity_ok: true,
+      missing_uids: [],
+      extra_uids: [],
+      vi_text_diffs: 0,
+      vi_hash_sha256: "b".repeat(64),
+      legacy_vi_hash: "b".repeat(64),
+      frozen_assets: [],
+    };
+    const cutoverResult: CutoverResult = {
+      book_id: "mgh_10th",
+      status: "cutover_done",
+      approval_hash: auditReport.approval_hash,
+      cutover_at: "2026-12-21T14:35:00Z",
+      moved_paths: ["tools -> legacy_tools", "output -> output_legacy_archive"],
+    };
+    const rollbackResult: RollbackResult = {
+      book_id: "mgh_10th",
+      status: "rolled_back",
+      rolled_back_at: "2026-12-21T14:40:00Z",
+      restored_paths: ["legacy_tools -> tools", "output_legacy_archive -> output"],
+    };
+
+    expect(summary.migration_order).toBe(1);
+    expect(stageResult.uid_parity_ok).toBe(true);
+    expect(auditReport.sample_previews[0].ssim_score).toBe(0.999);
+    expect(cutoverResult.status).toBe("cutover_done");
+    expect(rollbackResult.status).toBe("rolled_back");
   });
 
   it("type-checks all Phase 2 data contract interfaces", () => {

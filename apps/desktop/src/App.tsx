@@ -2,12 +2,19 @@ import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
 import { DashboardScreen } from "./screens/DashboardScreen";
 import { GlossaryScreen } from "./screens/GlossaryScreen";
+import { MigrationScreen } from "./screens/MigrationScreen";
 import { PdfWizardScreen } from "./screens/PdfWizardScreen";
 import { Tier1EditorScreen } from "./screens/Tier1EditorScreen";
 import { WorkbenchScreen } from "./screens/WorkbenchScreen";
 import type { TauriApi } from "./types/contracts";
 
-export type StudioRoute = "dashboard" | "wizard" | "glossary" | "tier1" | "workbench";
+export type StudioRoute =
+  | "dashboard"
+  | "wizard"
+  | "glossary"
+  | "migration"
+  | "tier1"
+  | "workbench";
 
 export interface SelectedUnit {
   bookId: string;
@@ -35,6 +42,11 @@ const ROUTE_ITEMS: { id: StudioRoute; label: string; description: string }[] = [
     description: "Quản trị từ điển 3 tầng (Global / US-UK / Book), duyệt xung đột, thử QA Lớp 1 và xuất bản có sao lưu .bak.",
   },
   {
+    id: "migration",
+    label: "Di trú",
+    description: "Di trú 7 đầu sách gốc sang Book IR v1 không dịch lại, đối chiếu Golden Parity Audit và cắt chuyển an toàn có hoàn tác.",
+  },
+  {
     id: "tier1",
     label: "Tier-1 Editor",
     description: "Chỉnh sửa hình Việt hóa Tầng 1 chế độ kép (pdf_vector & raster_png) xuất 300 DPI sRGB.",
@@ -56,6 +68,10 @@ export function App({ api }: AppProps) {
 
   const handleOpenWizard = useCallback(() => {
     setRoute("wizard");
+  }, []);
+
+  const handleOpenMigration = useCallback(() => {
+    setRoute("migration");
   }, []);
 
   const handleProfileSaved = useCallback((bookId: string) => {
@@ -117,6 +133,7 @@ export function App({ api }: AppProps) {
             onOpenWorkbench={handleOpenWorkbench}
             onOpenTier1={handleOpenTier1}
             onOpenWizard={handleOpenWizard}
+            onOpenMigration={handleOpenMigration}
             initialSelectedBookId={preferredBookId}
           />
         ) : route === "wizard" ? (
@@ -128,6 +145,8 @@ export function App({ api }: AppProps) {
           />
         ) : route === "glossary" ? (
           <GlossaryScreen api={studioApi} onBack={handleBackToDashboard} />
+        ) : route === "migration" ? (
+          <MigrationScreen api={studioApi} onBack={handleBackToDashboard} />
         ) : route === "tier1" ? (
           selectedUnit ? (
             <Tier1EditorScreen

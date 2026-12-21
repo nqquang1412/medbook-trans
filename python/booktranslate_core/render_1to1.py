@@ -32,13 +32,16 @@ from booktranslate_core._render_common import (
     load_unit_ir,
     normalize_cell_spans,
     plain_text,
+    resolve_contained_raw_pdf,
     resolve_profile,
+    _check_no_unsafe_path_tokens,
     sanitize_pdf_images_srgb_no_jpx,
     style_fig_caption,
     style_table_title,
     wrap_pdf_special_symbols,
 )
 from booktranslate_core.models import write_json_utf8
+from booktranslate_core.presets import load_profile_hooks
 
 _FIG_CAP_NUM_RE = re.compile(r"^(?:HÌNH|Hình|Figure)\s+([A-Z]?\d+[–-]\d+[A-Za-z]?)", re.IGNORECASE)
 _TBL_NUM_RE = re.compile(r"^(?:BẢNG|Bảng|Table)\s+([A-Z]?\d+[–-]\d+[A-Za-z]?)", re.IGNORECASE)
@@ -182,18 +185,54 @@ def _resolve_raw_pdf(
     profile: dict[str, Any],
     raw_pdf: Path | None,
     workspace_root: Path | None,
+    manifest: dict[str, Any] | None = None,
+    hooks: Any | None = None,
 ) -> Path:
     if raw_pdf is not None:
+        _check_no_unsafe_path_tokens(str(raw_pdf), "raw_pdf")
         p = Path(raw_pdf)
         if p.is_file():
             return p
         raise FileNotFoundError(f"Specified raw_pdf not found: {p}")
 
-    candidates: list[Path] = [
+    book_id = str(profile.get("book_id") or "").strip()
+    book_roots: list[Path] = [unit_dir.parent.parent, unit_dir.parent]
+    if workspace_root is not None and book_id:
+        book_roots.append(Path(workspace_root) / "books" / book_id)
+    allowed_roots: list[Path] = list(book_roots)
+    if workspace_root is not None:
+        allowed_roots.append(Path(workspace_root))
+
+    if hooks is not None and callable(getattr(hooks, "resolve_raw_pdf", None)):
+        for bdir in book_roots:
+            hook_cand = hooks.resolve_raw_pdf(bdir, slug)
+            if hook_cand is not None:
+                hp = resolve_contained_raw_pdf(
+                    hook_cand,
+                    [bdir, *([Path(workspace_root)] if workspace_root is not None else [])],
+                    label="hook.resolve_raw_pdf",
+                )
+                if hp is not None:
+                    return hp
+
+    candidates: list[Path] = []
+    if isinstance(manifest, dict):
+        m_extra = manifest.get("raw_extra")
+        raw_rel = str((m_extra or {}).get("raw_pdf") or "").strip() if isinstance(m_extra, dict) else ""
+        if raw_rel:
+            mp = resolve_contained_raw_pdf(
+                raw_rel,
+                allowed_roots,
+                label="manifest.raw_extra.raw_pdf",
+            )
+            if mp is not None:
+                return mp
+
+    candidates.extend([
         unit_dir.parent.parent / "raw" / f"{slug}.pdf",
         unit_dir.parent / "raw" / f"{slug}.pdf",
         unit_dir / f"{slug}.pdf",
-    ]
+    ])
     src_val = str(profile.get("source_pdf") or "").strip()
     if src_val:
         src_p = Path(src_val)
@@ -314,17 +353,32 @@ def build_1to1_unit(
     ir = load_unit_ir(udir, workspace_root=workspace_root)
     slug = ir["slug"]
 
+    hooks = None
+    for bdir_cand in (udir.parent.parent, udir.parent):
+        loaded_hooks = load_profile_hooks(bdir_cand, resolved_profile)
+        if loaded_hooks is not None:
+            hooks = loaded_hooks
+            break
+
     src_pdf = _resolve_raw_pdf(
         udir,
         slug,
         resolved_profile,
         Path(raw_pdf) if raw_pdf is not None else None,
         workspace_root,
+        manifest=ir["manifest"],
+        hooks=hooks,
     )
 
-    theme = extract_theme_colors(resolved_profile)
+    theme = extract_theme_colors(
+        resolved_profile,
+        unit_theme_override=ir.get("unit_theme_override"),
+    )
     css = _build_overlay_css(theme)
     archive = pymupdf.Archive(str(WINDOWS_FONTS_DIR))
+    manifest_extra = ir["manifest"].get("raw_extra") if isinstance(ir["manifest"].get("raw_extra"), dict) else {}
+    pages_meta = manifest_extra.get("pages_meta") if isinstance(manifest_extra.get("pages_meta"), dict) else {}
+    blank_page_policy = str(resolved_profile.get("blank_page_policy") or "drop_in_reflow")
 
     units_by_uid = ir["units_by_uid"]
     absorbed_split_targets = ir["absorbed_split_targets"]
@@ -542,17 +596,28 @@ def build_1to1_unit(
                 uid = it["uid"]
 
                 if kind == "table_rows":
-                    tbl_html = _build_overlay_table_html(it["table_data"] or {}, eq_vi_map, udir)
+                    tbl_dict = it["table_data"] or {}
+                    tbl_html = _build_overlay_table_html(tbl_dict, eq_vi_map, udir)
                     if not tbl_html:
                         continue
+                    rot_deg = 0
+                    if bool(tbl_dict.get("rotated")):
+                        pmeta_rot = (pages_meta.get(str(p1)) or {}).get("rotation") if isinstance(pages_meta.get(str(p1)), dict) else None
+                        if isinstance(pmeta_rot, (int, float)) and int(pmeta_rot) % 360 in (90, 180, 270):
+                            rot_deg = int(pmeta_rot) % 360
+                        else:
+                            rot_deg = 90
                     page.draw_rect(r, color=None, fill=(1.0, 1.0, 1.0), overlay=True)
-                    sc, ov = _insert_htmlbox_safe(page, r, tbl_html, css, archive, scale_low=0.50)
+                    sc, ov = _insert_htmlbox_safe(
+                        page, r, tbl_html, css, archive, scale_low=0.50, rotate=rot_deg
+                    )
                     region_audits.append({
                         "page": p1,
                         "uid": uid,
                         "kind": kind,
                         "scale": sc,
                         "overflow": ov,
+                        "rotated": rot_deg,
                     })
                     continue
 
@@ -602,7 +667,58 @@ def build_1to1_unit(
                     "overflow": ov,
                 })
 
-        # Wire intra-unit clickable LINK_GOTO links (Hình X–Y, Bảng X–Y)
+        # Preserve blank pages in 1:1 whenever blank_page_policy != "drop_all".
+        # Delete blank pages BEFORE wiring intra-unit links and remap all anchors/bookmarks.
+        if blank_page_policy == "drop_all" and pages_meta:
+            deleted_p0: set[int] = {
+                int(p1_s) - 1
+                for p1_s, pm in pages_meta.items()
+                if isinstance(pm, dict)
+                and pm.get("is_blank")
+                and str(p1_s).isdigit()
+                and not items_by_page.get(int(p1_s))
+                and 1 <= int(p1_s) <= len(out_doc)
+            }
+            if deleted_p0:
+                old_to_new_p0: dict[int, int] = {}
+                new_idx = 0
+                for old_idx in range(len(out_doc)):
+                    if old_idx not in deleted_p0:
+                        old_to_new_p0[old_idx] = new_idx
+                        new_idx += 1
+                kept_old_sorted = sorted(old_to_new_p0.keys())
+                for idx_drop in sorted(deleted_p0, reverse=True):
+                    out_doc.delete_page(idx_drop)
+
+                def _remap_p0(old_p0: int) -> int | None:
+                    if old_p0 in old_to_new_p0:
+                        return old_to_new_p0[old_p0]
+                    for k_old in kept_old_sorted:
+                        if k_old > old_p0:
+                            return old_to_new_p0[k_old]
+                    return old_to_new_p0[kept_old_sorted[-1]] if kept_old_sorted else None
+
+                fig_anchors = {
+                    k: (old_to_new_p0[tp0], tpt)
+                    for k, (tp0, tpt) in fig_anchors.items()
+                    if tp0 in old_to_new_p0
+                }
+                tbl_anchors = {
+                    k: (old_to_new_p0[tp0], tpt)
+                    for k, (tp0, tpt) in tbl_anchors.items()
+                    if tp0 in old_to_new_p0
+                }
+                remapped_bookmarks: list[list[Any]] = []
+                for bm in bookmarks:
+                    lvl, title, p1_old = bm[0], bm[1], int(bm[2])
+                    new_p0 = _remap_p0(p1_old - 1)
+                    if new_p0 is not None:
+                        remapped_bookmarks.append([lvl, title, new_p0 + 1])
+                bookmarks = remapped_bookmarks
+
+        expected_pages_out = len(out_doc)
+
+        # Wire intra-unit clickable LINK_GOTO links (Hình X–Y, Bảng X–Y) on final page indices
         intra_links_added = 0
         for p0, page in enumerate(out_doc):
             txt = page.get_text("text")
@@ -637,7 +753,7 @@ def build_1to1_unit(
         cross_links = harvest_cross_links(out_doc, current_slug=slug, header_exclude_y=36.0)
 
         # Attach hierarchical Vietnamese bookmarks
-        clean_bms = clean_bookmarks(bookmarks, raw_pages)
+        clean_bms = clean_bookmarks(bookmarks, expected_pages_out)
         out_doc.set_toc(clean_bms)
 
         out_pdf = udir / f"{slug}_PDF_1to1.pdf"
@@ -651,7 +767,7 @@ def build_1to1_unit(
         out_doc.close()
 
     # Post-save strict medical PDF audit
-    pdf_audit = audit_pdf(out_pdf, expected_pages=raw_pages, require_vi_diacritics=True)
+    pdf_audit = audit_pdf(out_pdf, expected_pages=expected_pages_out, require_vi_diacritics=True)
     overflow_count = sum(1 for a in region_audits if a.get("overflow"))
     scales = [float(a["scale"]) for a in region_audits if "scale" in a] or [1.0]
 

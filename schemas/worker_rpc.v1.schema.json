@@ -46,7 +46,8 @@
             "merge_book",
             "generate_workflow",
             "verify_golden_diff",
-            "test_qa_sample"
+            "test_qa_sample",
+            "migrate_legacy_book"
           ]
         },
         "params": {

@@ -30,6 +30,13 @@ export const TAURI_COMMANDS = {
   publishGlossary: "publish_glossary",
   estimateExternalApiJob: "estimate_external_api_job",
   runExternalApiJob: "run_external_api_job",
+  // Phase 3: Legacy Book Migration, Golden Parity Audit, and Cutover/Rollback
+  getMigrationOverview: "get_migration_overview",
+  stageLegacyMigration: "stage_legacy_migration",
+  buildMigratedBook: "build_migrated_book",
+  runGoldenParityAudit: "run_golden_parity_audit",
+  cutoverLegacyBook: "cutover_legacy_book",
+  rollbackLegacyBook: "rollback_legacy_book",
 } as const;
 
 export type TauriCommandName = (typeof TAURI_COMMANDS)[keyof typeof TAURI_COMMANDS];
@@ -802,6 +809,143 @@ export interface ExternalApiRunResult {
   cancelled: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Legacy Book Migration & Golden Parity Audit (`golden_audit.v1`)
+// ---------------------------------------------------------------------------
+
+export type MigrationStatus =
+  | "not_started"
+  | "staged"
+  | "audited_pass"
+  | "audited_fail"
+  | "cutover_done"
+  | "rolled_back";
+
+export interface UidParityResult {
+  pass: boolean;
+  legacy_units_count: number;
+  migrated_units_count: number;
+  missing_uids: string[];
+  extra_uids: string[];
+  vi_text_diffs: number;
+  legacy_vi_hash: string;
+  migrated_vi_hash: string;
+}
+
+export interface QaGateResult {
+  pass: boolean;
+  errors_count: number;
+  warnings_count: number;
+  missing_vi: number;
+}
+
+export interface AssetsParityResult {
+  pass: boolean;
+  expected_vi_assets: number;
+  present_vi_assets: number;
+  missing_assets: string[];
+  cmyk_assets: number;
+  frozen_assets_verified: number;
+}
+
+export interface DeliverableParityResult {
+  pass: boolean;
+  old_path: string | null;
+  new_path: string | null;
+  old_pages: number | null;
+  new_pages: number | null;
+  pages_ok: boolean;
+  noto_fonts: number;
+  roundtrip_vi_ok: boolean;
+  cmyk_images: number;
+  jpx_remaining: number;
+  split_leaks: number;
+  banned_leaks: number;
+  broken_links: number;
+  bookmarks_count: number;
+  xml_ok: boolean;
+  errors: string[];
+}
+
+export interface GoldenSamplePreview {
+  deliverable: Deliverable;
+  slug: string;
+  page_1based: number;
+  old_png: string | null;
+  new_png: string | null;
+  ssim_score: number | null;
+}
+
+export interface GoldenAuditReport {
+  schema_version: "1.0";
+  book_id: string;
+  old_dir: string;
+  new_dir: string;
+  audited_at: string;
+  pass: boolean;
+  approval_hash: string;
+  uid_parity: UidParityResult;
+  qa_gate: QaGateResult;
+  assets_parity: AssetsParityResult;
+  deliverables: Partial<Record<Deliverable, DeliverableParityResult>>;
+  sample_previews: GoldenSamplePreview[];
+}
+
+export interface BookMigrationSummary {
+  book_id: string;
+  migration_order: number;
+  status: MigrationStatus;
+  is_migrated: boolean;
+  deliverables: Deliverable[];
+  units_count: number;
+  batches_count: number;
+  staged_dir: string | null;
+  vi_hash_sha256: string | null;
+  approval_hash: string | null;
+  golden_report: GoldenAuditReport | null;
+  cutover_at: string | null;
+  updated_at: string | null;
+}
+
+export interface FrozenAssetRecord {
+  slug: string;
+  filename: string;
+  asset_relpath: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface MigrationStageResult {
+  schema_version: "1.0";
+  book_id: string;
+  units_migrated: number;
+  batches_migrated: number;
+  uid_parity_ok: boolean;
+  missing_uids: string[];
+  extra_uids: string[];
+  vi_text_diffs: number;
+  vi_hash_sha256: string;
+  legacy_vi_hash: string;
+  frozen_assets: FrozenAssetRecord[];
+  staged_dir?: string;
+  [key: string]: unknown;
+}
+
+export interface CutoverResult {
+  book_id: string;
+  status: MigrationStatus;
+  approval_hash: string;
+  cutover_at: string;
+  moved_paths: string[];
+}
+
+export interface RollbackResult {
+  book_id: string;
+  status: MigrationStatus;
+  rolled_back_at: string;
+  restored_paths: string[];
+}
+
 export interface TauriApi {
   scanBooks(): Promise<ScanSummary>;
   listBooks(): Promise<BookRow[]>;
@@ -862,6 +1006,32 @@ export interface TauriApi {
     config: ExternalApiConfig,
     confirmationHash: string
   ): Promise<ExternalApiRunResult>;
+  // Phase 3: Legacy Book Migration, Golden Parity Audit, and Cutover/Rollback
+  getMigrationOverview(): Promise<BookMigrationSummary[]>;
+  stageLegacyMigration(
+    bookId: string,
+    unitSlugs?: string[] | null
+  ): Promise<MigrationStageResult>;
+  buildMigratedBook(
+    bookId: string,
+    unitSlugs?: string[] | null,
+    variants?: Deliverable[] | null,
+    mergeFull?: boolean | null
+  ): Promise<Record<string, unknown>>;
+  runGoldenParityAudit(
+    bookId: string,
+    samplePages?: number | null,
+    unitSlugs?: string[] | null
+  ): Promise<GoldenAuditReport>;
+  cutoverLegacyBook(
+    bookId: string,
+    approvalHash: string,
+    confirmCutover: boolean
+  ): Promise<CutoverResult>;
+  rollbackLegacyBook(
+    bookId: string,
+    confirmRollback: boolean
+  ): Promise<RollbackResult>;
   onWorkspaceEvent(handler: (event: WorkspaceEvent) => void): Promise<() => void>;
   onJobProgress(handler: (event: JobProgressEvent) => void): Promise<() => void>;
 }

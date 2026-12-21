@@ -6,9 +6,12 @@ import {
   type AntigravityJobSpec,
   type AntigravityLaunchPack,
   type BatchIR,
+  type BookMigrationSummary,
   type BookProfileV1,
   type BookRow,
   type ConflictResolution,
+  type CutoverResult,
+  type Deliverable,
   type DryRunEstimate,
   type ExternalApiConfig,
   type ExternalApiJobSpec,
@@ -19,10 +22,13 @@ import {
   type GlossaryPublishResult,
   type GlossaryQueryFilter,
   type GlossaryTerm,
+  type GoldenAuditReport,
   type InspectPdfReport,
   type JobProgressEvent,
   type LanguageVariant,
+  type MigrationStageResult,
   type QaReport,
+  type RollbackResult,
   type ScanSummary,
   type TauriApi,
   type Tier1FigureSpec,
@@ -233,6 +239,68 @@ export function createTauriApi(): TauriApi {
         spec,
         config,
         confirmation_hash: confirmationHash,
+      });
+    },
+
+    getMigrationOverview(): Promise<BookMigrationSummary[]> {
+      return invoke<BookMigrationSummary[]>(TAURI_COMMANDS.getMigrationOverview);
+    },
+
+    stageLegacyMigration(
+      bookId: string,
+      unitSlugs?: string[] | null
+    ): Promise<MigrationStageResult> {
+      return invoke<MigrationStageResult>(TAURI_COMMANDS.stageLegacyMigration, {
+        book_id: bookId,
+        unit_slugs: unitSlugs ?? null,
+      });
+    },
+
+    buildMigratedBook(
+      bookId: string,
+      unitSlugs?: string[] | null,
+      variants?: Deliverable[] | null,
+      mergeFull?: boolean | null
+    ): Promise<Record<string, unknown>> {
+      return invoke<Record<string, unknown>>(TAURI_COMMANDS.buildMigratedBook, {
+        book_id: bookId,
+        unit_slugs: unitSlugs ?? null,
+        variants: variants ?? null,
+        merge_full: mergeFull ?? null,
+      });
+    },
+
+    runGoldenParityAudit(
+      bookId: string,
+      samplePages?: number | null,
+      unitSlugs?: string[] | null
+    ): Promise<GoldenAuditReport> {
+      return invoke<GoldenAuditReport>(TAURI_COMMANDS.runGoldenParityAudit, {
+        book_id: bookId,
+        sample_pages: samplePages ?? null,
+        unit_slugs: unitSlugs ?? null,
+      });
+    },
+
+    cutoverLegacyBook(
+      bookId: string,
+      approvalHash: string,
+      confirmCutover: boolean
+    ): Promise<CutoverResult> {
+      return invoke<CutoverResult>(TAURI_COMMANDS.cutoverLegacyBook, {
+        book_id: bookId,
+        approval_hash: approvalHash,
+        confirm_cutover: confirmCutover,
+      });
+    },
+
+    rollbackLegacyBook(
+      bookId: string,
+      confirmRollback: boolean
+    ): Promise<RollbackResult> {
+      return invoke<RollbackResult>(TAURI_COMMANDS.rollbackLegacyBook, {
+        book_id: bookId,
+        confirm_rollback: confirmRollback,
       });
     },
 

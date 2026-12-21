@@ -159,6 +159,12 @@ function createMockApiHarness(): MockApiHarness {
     publishGlossary: vi.fn(),
     estimateExternalApiJob: vi.fn(),
     runExternalApiJob: vi.fn(),
+    getMigrationOverview: vi.fn().mockResolvedValue([]),
+    stageLegacyMigration: vi.fn(),
+    buildMigratedBook: vi.fn(),
+    runGoldenParityAudit: vi.fn(),
+    cutoverLegacyBook: vi.fn(),
+    rollbackLegacyBook: vi.fn(),
     onWorkspaceEvent: vi.fn().mockImplementation(async (handler) => {
       workspaceHandler = handler;
       return unlistenWorkspace;
@@ -749,5 +755,35 @@ describe("DashboardScreen", () => {
       screen.getByRole("button", { name: "Glossary" }).getAttribute("aria-current")
     ).toBe("page");
     expect(await screen.findByLabelText("Tìm thuật ngữ Glossary")).toBeTruthy();
+  });
+
+  it("renders '[Di trú 7 Sách]' button and navigates to Migration route inside App", async () => {
+    const { api } = createMockApiHarness();
+    const onOpenMigration = vi.fn();
+
+    const { unmount } = render(
+      <DashboardScreen
+        api={api}
+        onOpenWorkbench={vi.fn()}
+        onOpenTier1={vi.fn()}
+        onOpenMigration={onOpenMigration}
+      />
+    );
+
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Di trú 7 Sách/i }));
+    expect(onOpenMigration).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Verify full App navigation wiring to Migration route
+    render(<App api={api} />);
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Di trú 7 Sách/i }));
+    expect(
+      screen.getByRole("button", { name: /Di trú/i }).getAttribute("aria-current")
+    ).toBe("page");
+    expect(
+      await screen.findByRole("complementary", { name: /Danh sách 7 sách di trú/i })
+    ).toBeTruthy();
   });
 });

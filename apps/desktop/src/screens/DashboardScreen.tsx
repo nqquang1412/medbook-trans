@@ -15,6 +15,7 @@ export interface DashboardScreenProps {
   onOpenWorkbench: (bookId: string, slug: string) => void;
   onOpenTier1: (bookId: string, slug: string) => void;
   onOpenWizard?: () => void;
+  onOpenMigration?: () => void;
   initialSelectedBookId?: string | null;
 }
 
@@ -99,6 +100,7 @@ export function DashboardScreen({
   onOpenWorkbench,
   onOpenTier1,
   onOpenWizard,
+  onOpenMigration,
   initialSelectedBookId,
 }: DashboardScreenProps) {
   const [books, setBooks] = useState<BookRow[]>([]);
@@ -588,6 +590,13 @@ export function DashboardScreen({
               onClick={() => onOpenWizard?.()}
             >
               + Thêm PDF mới
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => onOpenMigration?.()}
+            >
+              Di trú 7 Sách
             </button>
             <button
               type="button"
