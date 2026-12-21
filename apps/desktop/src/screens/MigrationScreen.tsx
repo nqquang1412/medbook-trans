@@ -83,8 +83,12 @@ function isTerminalJobEvent(event: JobProgressEvent): boolean {
 
 function isMigrationJobEvent(
   event: JobProgressEvent,
-  activeJobId: string | null
+  activeJobId: string | null,
+  ignoredJobIds: ReadonlySet<string>
 ): boolean {
+  if (ignoredJobIds.has(event.job_id)) {
+    return false;
+  }
   if (activeJobId !== null) {
     return event.job_id === activeJobId;
   }
@@ -110,6 +114,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
   const overviewSeqRef = useRef<number>(0);
   const actionSeqRef = useRef<number>(0);
   const activeJobIdRef = useRef<string | null>(null);
+  const ignoredJobIdsRef = useRef<Set<string>>(new Set());
   const busyActionRef = useRef<MigrationBusyAction>(null);
 
   const [books, setBooks] = useState<BookMigrationSummary[]>([]);
@@ -124,6 +129,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
   const [stageResult, setStageResult] = useState<MigrationStageResult | null>(null);
   const [buildSummary, setBuildSummary] = useState<Record<string, unknown> | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
   const [cutoverDialogOpen, setCutoverDialogOpen] = useState<boolean>(false);
@@ -145,14 +151,14 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
   }, [busyAction]);
 
   const loadOverview = useCallback(
-    async (preferredBookId?: string | null, silent = false) => {
+    async (preferredBookId?: string | null, silent = false): Promise<boolean> => {
       const seq = ++overviewSeqRef.current;
       if (!silent) {
         setLoadingOverview(true);
       }
       try {
         const rows = await api.getMigrationOverview();
-        if (!mountedRef.current || overviewSeqRef.current !== seq) return;
+        if (!mountedRef.current || overviewSeqRef.current !== seq) return true;
         const sorted = sortByMigrationOrder(rows);
         setBooks(sorted);
 
@@ -163,11 +169,22 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
             : sorted[0]?.book_id ?? null;
         selectedBookIdRef.current = nextId;
         setSelectedBookId(nextId);
+        setRefreshWarning(null);
+        return true;
       } catch (err) {
-        if (!mountedRef.current || overviewSeqRef.current !== seq) return;
-        setActionError(
-          extractErrorMessage(err, "Không thể tải danh sách 7 sách di trú.")
+        if (!mountedRef.current || overviewSeqRef.current !== seq) return false;
+        const detail = extractErrorMessage(
+          err,
+          "Không thể tải danh sách 7 sách di trú."
         );
+        if (silent) {
+          setRefreshWarning(
+            `Thao tác đã hoàn tất nhưng không thể làm mới danh sách di trú: ${detail}`
+          );
+        } else {
+          setActionError(detail);
+        }
+        return false;
       } finally {
         if (!silent && mountedRef.current && overviewSeqRef.current === seq) {
           setLoadingOverview(false);
@@ -175,6 +192,24 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       }
     },
     [api]
+  );
+
+  const refreshOverviewAfterMutation = useCallback(
+    async (bookId: string): Promise<void> => {
+      try {
+        await loadOverview(bookId, true);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const detail = extractErrorMessage(
+          err,
+          "Lỗi không xác định khi nạp lại danh sách."
+        );
+        setRefreshWarning(
+          `Thao tác đã hoàn tất nhưng không thể làm mới danh sách di trú: ${detail}`
+        );
+      }
+    },
+    [loadOverview]
   );
 
   useEffect(() => {
@@ -189,7 +224,15 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     api
       .onJobProgress((event) => {
         if (!active || !mountedRef.current) return;
-        if (!isMigrationJobEvent(event, activeJobIdRef.current)) return;
+        if (
+          !isMigrationJobEvent(
+            event,
+            activeJobIdRef.current,
+            ignoredJobIdsRef.current
+          )
+        ) {
+          return;
+        }
 
         const clampedPct = Math.min(
           100,
@@ -229,6 +272,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
 
     return () => {
       active = false;
+      ignoredJobIdsRef.current.clear();
       if (unlisten) {
         unlisten();
       }
@@ -266,6 +310,9 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     if (bookId === selectedBookId) return;
     // Monotonic sequence guard invalidates any in-flight action for the previous book
     actionSeqRef.current += 1;
+    if (activeJobIdRef.current !== null) {
+      ignoredJobIdsRef.current.add(activeJobIdRef.current);
+    }
     activeJobIdRef.current = null;
     selectedBookIdRef.current = bookId;
     setSelectedBookId(bookId);
@@ -277,6 +324,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     setStageResult(null);
     setBuildSummary(null);
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
     setCutoverDialogOpen(false);
     setCutoverError(null);
@@ -330,11 +378,28 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     setBusyAction("stage");
     busyActionRef.current = "stage";
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
     setBuildSummary(null);
 
     try {
-      const result = await api.stageLegacyMigration(bookId, slugs);
+      let result: MigrationStageResult;
+      try {
+        result = await api.stageLegacyMigration(bookId, slugs);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          actionSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
+        setActionError(
+          extractErrorMessage(err, `Chuyển đổi ${bookId} sang Book IR v1 thất bại.`)
+        );
+        return;
+      }
+
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
@@ -346,18 +411,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       setActionMessage(
         `Đã chuyển đổi ${bookId} sang Book IR v1: ${result.units_migrated} chương, ${result.batches_migrated} lô (khác biệt VI: ${result.vi_text_diffs}).`
       );
-      await loadOverview(bookId, true);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        actionSeqRef.current !== seq ||
-        selectedBookIdRef.current !== bookId
-      ) {
-        return;
-      }
-      setActionError(
-        extractErrorMessage(err, `Chuyển đổi ${bookId} sang Book IR v1 thất bại.`)
-      );
+      await refreshOverviewAfterMutation(bookId);
     } finally {
       if (
         mountedRef.current &&
@@ -383,15 +437,32 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     setBusyAction("build");
     busyActionRef.current = "build";
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
 
     try {
-      const result = await api.buildMigratedBook(
-        bookId,
-        slugs,
-        selectedBook.deliverables,
-        slugs === null
-      );
+      let result: Record<string, unknown>;
+      try {
+        result = await api.buildMigratedBook(
+          bookId,
+          slugs,
+          selectedBook.deliverables,
+          slugs === null
+        );
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          actionSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
+        setActionError(
+          extractErrorMessage(err, `Dựng thử ấn phẩm chuẩn cho ${bookId} thất bại.`)
+        );
+        return;
+      }
+
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
@@ -404,18 +475,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       setActionMessage(
         `Dựng thử ấn phẩm chuẩn cho ${bookId} hoàn tất (trạng thái: ${statusLabel}).`
       );
-      await loadOverview(bookId, true);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        actionSeqRef.current !== seq ||
-        selectedBookIdRef.current !== bookId
-      ) {
-        return;
-      }
-      setActionError(
-        extractErrorMessage(err, `Dựng thử ấn phẩm chuẩn cho ${bookId} thất bại.`)
-      );
+      await refreshOverviewAfterMutation(bookId);
     } finally {
       if (
         mountedRef.current &&
@@ -441,10 +501,27 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     setBusyAction("audit");
     busyActionRef.current = "audit";
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
 
     try {
-      const report = await api.runGoldenParityAudit(bookId, null, slugs);
+      let report: Awaited<ReturnType<TauriApi["runGoldenParityAudit"]>>;
+      try {
+        report = await api.runGoldenParityAudit(bookId, null, slugs);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          actionSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
+        setActionError(
+          extractErrorMessage(err, `Chạy Golden Parity Audit cho ${bookId} thất bại.`)
+        );
+        return;
+      }
+
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
@@ -469,18 +546,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
           ? `Golden Parity Audit ĐẠT (PASS) cho ${bookId}. Sẵn sàng cắt chuyển.`
           : `Golden Parity Audit CHƯA ĐẠT (FAIL) cho ${bookId}. Nút Cắt chuyển tiếp tục bị khóa.`
       );
-      await loadOverview(bookId, true);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        actionSeqRef.current !== seq ||
-        selectedBookIdRef.current !== bookId
-      ) {
-        return;
-      }
-      setActionError(
-        extractErrorMessage(err, `Chạy Golden Parity Audit cho ${bookId} thất bại.`)
-      );
+      await refreshOverviewAfterMutation(bookId);
     } finally {
       if (
         mountedRef.current &&
@@ -508,10 +574,27 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     busyActionRef.current = "cutover";
     setCutoverError(null);
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
 
     try {
-      const res = await api.cutoverLegacyBook(bookId, approvalHash, true);
+      let res: Awaited<ReturnType<TauriApi["cutoverLegacyBook"]>>;
+      try {
+        res = await api.cutoverLegacyBook(bookId, approvalHash, true);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          actionSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
+        setCutoverError(
+          extractErrorMessage(err, `Không thể cắt chuyển ${bookId} sang Profile Engine.`)
+        );
+        return;
+      }
+
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
@@ -519,23 +602,25 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       ) {
         return;
       }
+      setBooks((prev) =>
+        prev.map((row) =>
+          row.book_id === bookId
+            ? {
+                ...row,
+                status: res.status,
+                is_migrated: true,
+                approval_hash: res.approval_hash,
+                cutover_at: res.cutover_at,
+              }
+            : row
+        )
+      );
       setCutoverDialogOpen(false);
       setCutoverError(null);
       setActionMessage(
         `Đã cắt chuyển ${bookId} sang Profile Engine lúc ${res.cutover_at}.`
       );
-      await loadOverview(bookId, true);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        actionSeqRef.current !== seq ||
-        selectedBookIdRef.current !== bookId
-      ) {
-        return;
-      }
-      setCutoverError(
-        extractErrorMessage(err, `Không thể cắt chuyển ${bookId} sang Profile Engine.`)
-      );
+      await refreshOverviewAfterMutation(bookId);
     } finally {
       if (
         mountedRef.current &&
@@ -556,10 +641,25 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     setBusyAction("rollback");
     busyActionRef.current = "rollback";
     setActionError(null);
+    setRefreshWarning(null);
     setActionMessage(null);
 
     try {
-      const res = await api.rollbackLegacyBook(bookId, true);
+      let res: Awaited<ReturnType<TauriApi["rollbackLegacyBook"]>>;
+      try {
+        res = await api.rollbackLegacyBook(bookId, true);
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          actionSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
+        setActionError(extractErrorMessage(err, `Hoàn tác ${bookId} thất bại.`));
+        return;
+      }
+
       if (
         !mountedRef.current ||
         actionSeqRef.current !== seq ||
@@ -567,19 +667,22 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       ) {
         return;
       }
+      setBooks((prev) =>
+        prev.map((row) =>
+          row.book_id === bookId
+            ? {
+                ...row,
+                status: res.status,
+                is_migrated: false,
+                cutover_at: null,
+              }
+            : row
+        )
+      );
       setActionMessage(
         `Đã hoàn tác ${bookId} về cấu trúc gốc lúc ${res.rolled_back_at}.`
       );
-      await loadOverview(bookId, true);
-    } catch (err) {
-      if (
-        !mountedRef.current ||
-        actionSeqRef.current !== seq ||
-        selectedBookIdRef.current !== bookId
-      ) {
-        return;
-      }
-      setActionError(extractErrorMessage(err, `Hoàn tác ${bookId} thất bại.`));
+      await refreshOverviewAfterMutation(bookId);
     } finally {
       if (
         mountedRef.current &&
@@ -754,6 +857,19 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
               type="button"
               className="btn-link"
               onClick={() => setActionError(null)}
+            >
+              Ẩn
+            </button>
+          </div>
+        )}
+
+        {refreshWarning && (
+          <div className="studio-alert studio-alert--warning" role="status">
+            <span>{refreshWarning}</span>
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => setRefreshWarning(null)}
             >
               Ẩn
             </button>

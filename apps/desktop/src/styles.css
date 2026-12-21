@@ -403,6 +403,12 @@ button:disabled {
   color: var(--success);
 }
 
+.studio-alert--warning {
+  background-color: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+}
+
 /* -------------------------------------------------------------------------
    Screen 1: Multi-Book Dashboard Layout
    ------------------------------------------------------------------------- */

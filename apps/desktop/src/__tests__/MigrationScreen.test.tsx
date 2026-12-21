@@ -638,4 +638,187 @@ describe("MigrationScreen & GoldenDiffViewer", () => {
     unmount();
     expect(harness.unlistenJob).toHaveBeenCalledTimes(1);
   });
+
+  it("shows non-fatal refresh warning without false failure alert when post-stage or post-cutover overview refresh fails", async () => {
+    const { api } = createMockApiHarness();
+    render(<MigrationScreen api={api} onBack={vi.fn()} />);
+    await screen.findByRole("heading", { name: /mgh_10th/i });
+
+    // 1. Stage succeeds, then post-stage overview refresh rejects
+    vi.mocked(api.getMigrationOverview).mockRejectedValueOnce(
+      "SQLite database is locked"
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Chuyển đổi sang Book IR v1/i })
+    );
+
+    expect(
+      await screen.findByText(/Đã chuyển đổi mgh_10th sang Book IR v1/i)
+    ).toBeTruthy();
+    expect(
+      await screen.findByText(
+        /Thao tác đã hoàn tất nhưng không thể làm mới danh sách di trú: SQLite database is locked/i
+      )
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 2. Switch to #2 oxford_5th, confirm cutover succeeds, then post-cutover refresh rejects
+    const sidebar = screen.getByRole("complementary", {
+      name: /Danh sách 7 sách di trú/i,
+    });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /#2\s*oxford_5th/i }));
+    await screen.findByRole("heading", { name: /oxford_5th/i });
+
+    vi.mocked(api.getMigrationOverview).mockRejectedValueOnce(
+      "SQLite refresh error after cutover"
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Phê duyệt & Cắt chuyển/i })
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Xác nhận cắt chuyển/i })
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(
+      await screen.findByText(/Đã cắt chuyển oxford_5th sang Profile Engine/i)
+    ).toBeTruthy();
+    expect(
+      await screen.findByText(
+        /Thao tác đã hoàn tất nhưng không thể làm mới danh sách di trú: SQLite refresh error after cutover/i
+      )
+    ).toBeTruthy();
+    // UI still reflects cutover_done locally (Rollback visible, Cutover disabled)
+    expect(
+      await screen.findByRole("button", { name: /Hoàn tác \(Rollback\)/i })
+    ).toBeTruthy();
+    expect(
+      (
+        screen.getByRole("button", {
+          name: /Phê duyệt & Cắt chuyển/i,
+        }) as HTMLButtonElement
+      ).disabled
+    ).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores abandoned book job-progress events after switching books and starting a new action", async () => {
+    const harness = createMockApiHarness();
+    const { api } = harness;
+    const mghStage = createDeferred<Record<string, unknown>>();
+    const oxfordStage = createDeferred<Record<string, unknown>>();
+
+    vi.mocked(api.stageLegacyMigration)
+      .mockReturnValueOnce(mghStage.promise as ReturnType<TauriApi["stageLegacyMigration"]>)
+      .mockReturnValueOnce(
+        oxfordStage.promise as ReturnType<TauriApi["stageLegacyMigration"]>
+      );
+
+    render(<MigrationScreen api={api} onBack={vi.fn()} />);
+    await screen.findByRole("heading", { name: /mgh_10th/i });
+    await waitFor(() => {
+      expect(api.onJobProgress).toHaveBeenCalledTimes(1);
+    });
+
+    // Start Book A (#1 mgh_10th) and emit its active job progress
+    fireEvent.click(
+      screen.getByRole("button", { name: /Chuyển đổi sang Book IR v1/i })
+    );
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-a-mgh",
+        pct: 35,
+        stage: "migrate_legacy_book",
+        message: "Đang chuyển đổi mgh_10th",
+      });
+    });
+    expect((await screen.findByRole("progressbar")).getAttribute("aria-valuenow")).toBe(
+      "35"
+    );
+
+    // Switch to Book B (#2 oxford_5th) and start a new action before Book B emits any event
+    const sidebar = screen.getByRole("complementary", {
+      name: /Danh sách 7 sách di trú/i,
+    });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /#2\s*oxford_5th/i }));
+    await screen.findByRole("heading", { name: /oxford_5th/i });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Chuyển đổi sang Book IR v1/i })
+    );
+
+    // Stale event from abandoned job-a-mgh MUST NOT hijack Book B's progress bar
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-a-mgh",
+        pct: 80,
+        stage: "migrate_legacy_book",
+        message: "STALE MGH PROGRESS",
+      });
+    });
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/STALE MGH PROGRESS/)).toBeNull();
+
+    // Book B's own job binds cleanly
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-b-oxford",
+        pct: 22,
+        stage: "migrate_legacy_book",
+        message: "Đang chuyển đổi oxford_5th",
+      });
+    });
+    expect((await screen.findByRole("progressbar")).getAttribute("aria-valuenow")).toBe(
+      "22"
+    );
+
+    // Stale terminal event from job-a-mgh MUST NOT clear Book B's progress bar
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-a-mgh",
+        pct: 100,
+        stage: "completed",
+        message: "mgh_10th completed",
+      });
+    });
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("22");
+
+    // Clicking Hủy targets Book B (job-b-oxford), never abandoned Book A (job-a-mgh)
+    fireEvent.click(screen.getByRole("button", { name: /^Hủy$/i }));
+    await waitFor(() => {
+      expect(api.cancelJob).toHaveBeenCalledWith("job-b-oxford");
+    });
+    expect(api.cancelJob).not.toHaveBeenCalledWith("job-a-mgh");
+
+    await act(async () => {
+      mghStage.resolve({
+        schema_version: "1.0",
+        book_id: "mgh_10th",
+        units_migrated: 46,
+        batches_migrated: 240,
+        uid_parity_ok: true,
+        missing_uids: [],
+        extra_uids: [],
+        vi_text_diffs: 0,
+        vi_hash_sha256: VI_HASH,
+        legacy_vi_hash: VI_HASH,
+        frozen_assets: [],
+      });
+      oxfordStage.resolve({
+        schema_version: "1.0",
+        book_id: "oxford_5th",
+        units_migrated: 52,
+        batches_migrated: 410,
+        uid_parity_ok: true,
+        missing_uids: [],
+        extra_uids: [],
+        vi_text_diffs: 0,
+        vi_hash_sha256: VI_HASH,
+        legacy_vi_hash: VI_HASH,
+        frozen_assets: [],
+      });
+    });
+  });
 });
