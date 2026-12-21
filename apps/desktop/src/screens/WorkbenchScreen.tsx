@@ -88,6 +88,81 @@ function extractBuiltPdfPath(
   return null;
 }
 
+function getDeliverableRecord(
+  buildResult: Record<string, unknown> | undefined | null,
+  variantKey: "pdf_1to1" | "pdf_reflow_a4"
+): Record<string, unknown> | null {
+  if (!buildResult || typeof buildResult !== "object") return null;
+  const deliverables = buildResult.deliverables;
+  if (!deliverables || typeof deliverables !== "object") return null;
+  const entry = (deliverables as Record<string, unknown>)[variantKey];
+  if (!entry || typeof entry !== "object") return null;
+  return entry as Record<string, unknown>;
+}
+
+function formatAuditMetric(label: string, value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return `${label}: ${value}`;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const items = value
+      .map((item) => (typeof item === "string" ? item.trim() : String(item)))
+      .filter((s) => s.length > 0);
+    if (items.length > 0) {
+      return `${label}: ${items.join(", ")}`;
+    }
+    return `${label}: ${value.length}`;
+  }
+  return null;
+}
+
+function extractBuildFailureMessage(
+  buildResult: Record<string, unknown> | undefined | null,
+  variantKey: "pdf_1to1" | "pdf_reflow_a4",
+  variantLabel: string
+): string {
+  if (
+    buildResult &&
+    typeof buildResult.error === "string" &&
+    buildResult.error.trim().length > 0
+  ) {
+    return buildResult.error.trim();
+  }
+
+  const deliverable = getDeliverableRecord(buildResult, variantKey);
+  if (deliverable) {
+    const issues: string[] = [];
+    if (typeof deliverable.error === "string" && deliverable.error.trim().length > 0) {
+      issues.push(deliverable.error.trim());
+    }
+
+    const metricChecks: Array<[string, unknown]> = [
+      ["overflow", deliverable.overflow],
+      ["noto_fonts", deliverable.noto_fonts],
+      ["cmyk_images", deliverable.cmyk_images],
+      ["banned_leaks", deliverable.banned_leaks],
+      ["split_leaks", deliverable.split_leaks],
+      ["broken_links", deliverable.broken_links],
+    ];
+    for (const [label, val] of metricChecks) {
+      const formatted = formatAuditMetric(label, val);
+      if (formatted) {
+        issues.push(formatted);
+      }
+    }
+
+    if (deliverable.roundtrip_vi_ok === false) {
+      issues.push("roundtrip_vi_ok: false");
+    }
+
+    if (issues.length > 0) {
+      return `Kiểm định hậu dựng ${variantLabel} chưa đạt (${issues.join("; ")}).`;
+    }
+  }
+
+  return `Dựng lại ${variantLabel} thất bại.`;
+}
+
 export function WorkbenchScreen({
   api,
   bookId,
@@ -195,6 +270,7 @@ export function WorkbenchScreen({
     setLoading(true);
     setSavingQa(false);
     setRebuilding(false);
+    setActiveJob(null);
     setDirty(false);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -495,6 +571,7 @@ export function WorkbenchScreen({
     } finally {
       if (mountedRef.current && actionSeqRef.current === seq) {
         setSavingQa(false);
+        setActiveJob(null);
       }
     }
   };
@@ -534,23 +611,50 @@ export function WorkbenchScreen({
       const buildResult = await api.buildUnit(bookId, slug, [buildVariantKey]);
       if (!mountedRef.current || actionSeqRef.current !== seq) return;
 
+      const variantLabel = variantAtStart === "reflow" ? "Reflow A4" : "PDF 1:1";
+      const deliverableRec = getDeliverableRecord(buildResult, buildVariantKey);
       const buildFailed =
-        buildResult &&
+        buildResult != null &&
         typeof buildResult === "object" &&
-        String(buildResult.status ?? "").toUpperCase() === "FAIL";
+        (String(buildResult.status ?? "").toUpperCase() === "FAIL" ||
+          buildResult.pass === false ||
+          deliverableRec?.pass === false);
+
+      const explicitBuiltPdfPath = extractBuiltPdfPath(buildResult, buildVariantKey);
 
       if (buildFailed) {
-        const failDetail =
-          typeof buildResult.error === "string" && buildResult.error.trim().length > 0
-            ? buildResult.error.trim()
-            : `Dựng lại ${variantAtStart === "reflow" ? "Reflow A4" : "PDF 1:1"} thất bại.`;
+        const failDetail = extractBuildFailureMessage(
+          buildResult,
+          buildVariantKey,
+          variantLabel
+        );
+
+        // If core mode wrote a rebuilt PDF before failing post-build audit, refresh preview so reviewer can inspect it
+        if (explicitBuiltPdfPath) {
+          const failedPathChanged = explicitBuiltPdfPath !== activePdfAtStart;
+          if (failedPathChanged) {
+            setWorkspace((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...(variantAtStart === "reflow"
+                      ? { vi_pdf_reflow: explicitBuiltPdfPath }
+                      : { vi_pdf_1to1: explicitBuiltPdfPath }),
+                  }
+                : prev
+            );
+          } else if (variantRef.current === variantAtStart) {
+            await requestTranslatedPreview(explicitBuiltPdfPath, currentPageRef.current);
+            if (!mountedRef.current || actionSeqRef.current !== seq) return;
+          }
+        }
+
         setErrorMessage(failDetail);
         setStatusMessage(null);
         return;
       }
 
-      let builtPdfPath =
-        extractBuiltPdfPath(buildResult, buildVariantKey) ?? activePdfAtStart;
+      let builtPdfPath = explicitBuiltPdfPath ?? activePdfAtStart;
 
       // Fallback: if this was the first build (path was previously null) and buildUnit didn't return a path
       if (!builtPdfPath) {
@@ -599,7 +703,7 @@ export function WorkbenchScreen({
         ? `QA1 ${report.status} (${report.errors_count} lỗi, ${report.warnings_count} cảnh báo)`
         : "hoàn tất";
       setStatusMessage(
-        `Đã lưu & dựng lại ${variantAtStart === "reflow" ? "Reflow A4" : "PDF 1:1"} (${qaSuffix}).`
+        `Đã lưu & dựng lại ${variantLabel} (${qaSuffix}).`
       );
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== seq) return;
@@ -610,6 +714,7 @@ export function WorkbenchScreen({
     } finally {
       if (mountedRef.current && actionSeqRef.current === seq) {
         setRebuilding(false);
+        setActiveJob(null);
       }
     }
   };

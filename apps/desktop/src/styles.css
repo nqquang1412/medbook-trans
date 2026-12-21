@@ -2295,20 +2295,18 @@ button:disabled {
   overflow: auto;
   background-color: #dce4e9;
   padding: 12px;
-  display: flex;
-  justify-content: center;
-  align-items: flex-start;
+  display: block;
 }
 
 .wb-pdf-stage {
   position: relative;
+  display: block;
   width: 100%;
-  display: flex;
-  justify-content: center;
 }
 
 .workbench-pdf-img {
   display: block;
+  margin: 0 auto;
   height: auto;
   max-width: none;
   background-color: #ffffff;
@@ -2331,7 +2329,7 @@ button:disabled {
 
 .wb-pdf-empty,
 .wb-pdf-error {
-  margin: auto;
+  margin: 32px auto;
   max-width: 320px;
   padding: 18px;
   border-radius: var(--radius-md);

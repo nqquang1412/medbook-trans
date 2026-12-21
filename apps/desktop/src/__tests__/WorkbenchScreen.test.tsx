@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import { WorkbenchScreen } from "../screens/WorkbenchScreen";
 import { sanitizeEquationHtml } from "../components/UnitEditorPanel";
 import { App } from "../App";
 import type {
   BatchIR,
   BookRow,
+  JobProgressEvent,
   QaReport,
   TauriApi,
   UnitRow,
@@ -590,5 +591,245 @@ describe("WorkbenchScreen", () => {
       ["", "Liều dùng"],
       ["", ""],
     ]);
+  });
+
+  it("clears stuck job progress bar when buildUnit rejects mid-job, returns FAIL, or when switching chapters", async () => {
+    const workspace = createWorkspacePayload();
+    const api = createMockApi(workspace);
+
+    let emitJobProgress: ((ev: JobProgressEvent) => void) | null = null;
+    vi.mocked(api.onJobProgress).mockImplementation(async (handler) => {
+      emitJobProgress = handler;
+      return vi.fn();
+    });
+
+    const buildControl: {
+      reject?: (err: Error) => void;
+      resolve?: (val: Record<string, unknown>) => void;
+    } = {};
+
+    vi.mocked(api.buildUnit)
+      .mockImplementationOnce(
+        () =>
+          new Promise<Record<string, unknown>>((_resolve, reject) => {
+            buildControl.reject = reject;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<Record<string, unknown>>((resolve) => {
+            buildControl.resolve = resolve;
+          })
+      );
+
+    const { rerender } = render(
+      <WorkbenchScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+        onOpenTier1={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByAltText("Translated PDF page")).toBeTruthy();
+    await waitFor(() => {
+      expect(emitJobProgress).not.toBeNull();
+    });
+
+    // 1. Trigger rebuild, emit mid-job 25% progress, then reject buildUnit without terminal event
+    fireEvent.click(screen.getByRole("button", { name: /Lưu & Build lại/i }));
+    await waitFor(() => {
+      expect(api.buildUnit).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      emitJobProgress?.({
+        job_id: "job-crash-1",
+        pct: 25,
+        stage: "build_unit",
+        message: "Đang dựng trang 1/4...",
+      });
+    });
+
+    const progressbar = await screen.findByRole("progressbar");
+    expect(progressbar.getAttribute("aria-valuenow")).toBe("25");
+
+    await act(async () => {
+      buildControl.reject?.(new Error("Python worker terminated mid-build"));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Python worker terminated mid-build"
+    );
+
+    // 2. Trigger rebuild again, emit 40% progress, then return legacy FAIL without terminal event
+    fireEvent.click(screen.getByRole("button", { name: /Lưu & Build lại/i }));
+    await waitFor(() => {
+      expect(api.buildUnit).toHaveBeenCalledTimes(2);
+    });
+
+    act(() => {
+      emitJobProgress?.({
+        job_id: "job-fail-2",
+        pct: 40,
+        stage: "build_unit",
+        message: "Đang chạy script legacy...",
+      });
+    });
+    expect(await screen.findByRole("progressbar")).toBeTruthy();
+
+    await act(async () => {
+      buildControl.resolve?.({
+        mode: "legacy_bridge",
+        status: "FAIL",
+        error: "Script legacy trả mã lỗi 1",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Script legacy trả mã lỗi 1");
+
+    // 3. Switching chapters clears any active job bar immediately
+    act(() => {
+      emitJobProgress?.({
+        job_id: "job-switch-3",
+        pct: 55,
+        stage: "run_qa_layer1",
+        message: "Đang kiểm định chương cũ...",
+      });
+    });
+    expect(await screen.findByRole("progressbar")).toBeTruthy();
+
+    rerender(
+      <WorkbenchScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch02"
+        onBack={vi.fn()}
+        onOpenTier1={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
+  });
+
+  it("surfaces core-mode post-build audit diagnostics on FAIL AND still refreshes translated PDF preview when pdf_path exists", async () => {
+    const coreWorkspace = createWorkspacePayload({
+      is_migrated: true,
+      book_id: "hadzic_3rd",
+      slug: "ch01",
+    });
+    const api = createMockApi(coreWorkspace);
+
+    let viRenderRev = 0;
+    vi.mocked(api.renderPagePreview).mockImplementation(async (pdfPath: string, page: number) => {
+      if (pdfPath === coreWorkspace.vi_pdf_1to1) {
+        viRenderRev += 1;
+        return `medbook-img://localhost/cache%2Fcore_vi_p${page}_rev${viRenderRev}.png`;
+      }
+      return `medbook-img://localhost/cache%2Fcore_orig_p${page}.png`;
+    });
+
+    vi.mocked(api.buildUnit).mockResolvedValueOnce({
+      mode: "core",
+      status: "FAIL",
+      pass: false,
+      deliverables: {
+        pdf_1to1: {
+          pdf_path: coreWorkspace.vi_pdf_1to1,
+          overflow: 2,
+          noto_fonts: ["NotoSans"],
+          cmyk_images: 1,
+          split_leaks: 1,
+          roundtrip_vi_ok: false,
+          pass: false,
+        },
+      },
+    });
+
+    render(
+      <WorkbenchScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+        onOpenTier1={vi.fn()}
+      />
+    );
+
+    const viImg = await screen.findByAltText("Translated PDF page");
+    expect(viImg.getAttribute("src")).toBe(
+      "medbook-img://localhost/cache%2Fcore_vi_p1_rev1.png"
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Lưu & Build lại/i }));
+
+    // Freshly rendered PDF page MUST be loaded so reviewer can inspect the audit failure visually
+    await waitFor(() => {
+      expect(screen.getByAltText("Translated PDF page").getAttribute("src")).toBe(
+        "medbook-img://localhost/cache%2Fcore_vi_p1_rev2.png"
+      );
+    });
+
+    // Detailed core-mode audit diagnostics MUST appear in the error alert
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("overflow: 2");
+    expect(alert.textContent).toContain("noto_fonts: NotoSans");
+    expect(alert.textContent).toContain("cmyk_images: 1");
+    expect(alert.textContent).toContain("split_leaks: 1");
+    expect(alert.textContent).toContain("roundtrip_vi_ok: false");
+  });
+
+  it("uses block-scroll layout (never flex justify-content: center) on PDF viewport/stage so 125%–150% zoomed pages never clip the left edge", async () => {
+    const workspace = createWorkspacePayload();
+    const api = createMockApi(workspace);
+
+    render(
+      <WorkbenchScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+        onOpenTier1={vi.fn()}
+      />
+    );
+
+    const origImg = await screen.findByAltText("Original PDF page");
+    const viImg = await screen.findByAltText("Translated PDF page");
+
+    fireEvent.change(screen.getByLabelText(/Thu phóng trang PDF/i), {
+      target: { value: "1.5" },
+    });
+    expect(origImg.style.width).toBe("150%");
+    expect(viImg.style.width).toBe("150%");
+
+    // Guard against CSS regression back to flex justify-content: center clipping zoomed pages
+    const fsModule = (await import(/* @vite-ignore */ `${"node:"}fs`)) as {
+      existsSync: (path: string) => boolean;
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const pathModule = (await import(/* @vite-ignore */ `${"node:"}path`)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cssPath = fsModule.existsSync(pathModule.resolve("src/styles.css"))
+      ? pathModule.resolve("src/styles.css")
+      : pathModule.resolve("apps/desktop/src/styles.css");
+    const cssText = fsModule.readFileSync(cssPath, "utf8");
+    const viewportRule = /\.wb-pdf-viewport\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+    const stageRule = /\.wb-pdf-stage\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+    const imgRule = /\.workbench-pdf-img\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? "";
+
+    expect(viewportRule).toMatch(/display:\s*block/);
+    expect(viewportRule).not.toMatch(/justify-content:\s*center/);
+    expect(stageRule).toMatch(/display:\s*block/);
+    expect(stageRule).not.toMatch(/justify-content:\s*center/);
+    expect(imgRule).toMatch(/margin:\s*0\s+auto/);
   });
 });
