@@ -8,6 +8,7 @@ target/
 # Node / Frontend / Tauri build outputs
 node_modules/
 dist/
+**/src-tauri/gen/schemas/
 
 # Python environments & caches
 .venv/

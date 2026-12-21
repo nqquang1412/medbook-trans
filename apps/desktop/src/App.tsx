@@ -1,0 +1,102 @@
+import { useMemo, useState } from "react";
+import { createTauriApi } from "./lib/tauriApi";
+import type { TauriApi } from "./types/contracts";
+
+export type StudioRoute = "dashboard" | "tier1" | "workbench";
+
+export interface SelectedUnit {
+  bookId: string;
+  slug: string;
+}
+
+export interface AppProps {
+  api?: TauriApi;
+}
+
+const ROUTE_ITEMS: { id: StudioRoute; label: string; description: string }[] = [
+  {
+    id: "dashboard",
+    label: "Dashboard",
+    description: "Quản lý đa đầu sách, trạng thái chương, trình theo dõi thư mục và cầu nối Antigravity.",
+  },
+  {
+    id: "tier1",
+    label: "Tier-1 Editor",
+    description: "Chỉnh sửa hình Việt hóa Tầng 1 chế độ kép (pdf_vector & raster_png) xuất 300 DPI sRGB.",
+  },
+  {
+    id: "workbench",
+    label: "QA Workbench",
+    description: "Bàn làm việc 3 khung đối chiếu PDF gốc – bản dịch, kiểm định Lớp 1 và dựng lại trực tiếp.",
+  },
+];
+
+export function App({ api }: AppProps) {
+  const studioApi = useMemo(() => api ?? createTauriApi(), [api]);
+  const [route, setRoute] = useState<StudioRoute>("dashboard");
+  const [selectedUnit, setSelectedUnit] = useState<SelectedUnit | null>(null);
+
+  const activeRouteMeta = ROUTE_ITEMS.find((item) => item.id === route) ?? ROUTE_ITEMS[0];
+
+  return (
+    <div className="studio-shell" data-api-ready={Boolean(studioApi)}>
+      <header className="studio-header">
+        <div className="studio-brand">
+          <span className="studio-brand-mark" aria-hidden="true">
+            +
+          </span>
+          <div>
+            <h1 className="studio-title">MedBook Studio</h1>
+            <p className="studio-subtitle">Hệ thống xuất bản sách Y khoa song ngữ (Tauri v2)</p>
+          </div>
+        </div>
+
+        <nav className="studio-nav" aria-label="Điều hướng chính">
+          {ROUTE_ITEMS.map((item) => {
+            const isActive = route === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`studio-nav-btn${isActive ? " is-active" : ""}`}
+                aria-current={isActive ? "page" : undefined}
+                onClick={() => setRoute(item.id)}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      <main className="studio-main">
+        <section className="studio-placeholder-card">
+          <div className="studio-placeholder-header">
+            <h2>{activeRouteMeta.label}</h2>
+            {selectedUnit && (
+              <span className="studio-chip">
+                {selectedUnit.bookId} / {selectedUnit.slug}
+              </span>
+            )}
+          </div>
+          <p className="studio-placeholder-desc">{activeRouteMeta.description}</p>
+          <div className="studio-placeholder-meta">
+            <span>Giao thức xem trước: <code>medbook-img://localhost/...</code></span>
+            <span>Cầu nối IPC: 12 lệnh Tauri v2 đã sẵn sàng</span>
+            {selectedUnit && (
+              <button
+                type="button"
+                className="studio-secondary-btn"
+                onClick={() => setSelectedUnit(null)}
+              >
+                Bỏ chọn chương
+              </button>
+            )}
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+export default App;

@@ -2,4 +2,5 @@
 resolver = "2"
 members = [
     "crates/medbook-core",
+    "apps/desktop/src-tauri",
 ]
