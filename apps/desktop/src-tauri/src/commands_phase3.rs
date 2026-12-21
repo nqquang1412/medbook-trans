@@ -121,16 +121,33 @@ fn resolve_golden_preview_url(
     Some(build_medbook_img_url(&canon_target))
 }
 
+/// Checks whether a `merge_book` RPC response passed (`audit_pass` -> `pass` -> `status == "PASS"`),
+/// failing closed (`false`) if none of those fields is present.
+pub(crate) fn merge_result_passed(val: &Value) -> bool {
+    if let Some(ap) = val.get("audit_pass").and_then(Value::as_bool) {
+        return ap;
+    }
+    if let Some(p) = val.get("pass").and_then(Value::as_bool) {
+        return p;
+    }
+    if let Some(s) = val.get("status").and_then(Value::as_str) {
+        return s.eq_ignore_ascii_case("PASS");
+    }
+    false
+}
+
 /// Rewrites every non-null `sample_previews[].old_png` / `new_png` to a `medbook-img://` URL
-/// strictly after verifying the resolved file lies inside `preview_cache_dir`.
-/// Any out-of-cache, traversal, UNC, missing, or tampered path is replaced with `null`.
+/// strictly after verifying the resolved file lies inside `preview_cache_dir/golden/<book_id>`.
+/// Any out-of-cache, cross-book, traversal, UNC, missing, or tampered path is replaced with `null`.
 pub(crate) fn rewrite_golden_sample_previews(
     report: &mut Value,
     preview_cache_dir: &Path,
     workspace_root: &Path,
+    book_id: &str,
 ) {
-    let canon_cache = fs::canonicalize(preview_cache_dir)
+    let canon_book_golden = golden_preview_dir(preview_cache_dir, book_id)
         .ok()
+        .and_then(|dir| fs::canonicalize(dir).ok())
         .map(|p| strip_verbatim_prefix(&p));
 
     let Some(previews) = report
@@ -148,8 +165,8 @@ pub(crate) fn rewrite_golden_sample_previews(
             let Some(raw) = obj.get(key).and_then(Value::as_str) else {
                 continue;
             };
-            let rewritten = canon_cache.as_deref().and_then(|cc| {
-                resolve_golden_preview_url(raw, cc, preview_cache_dir, workspace_root)
+            let rewritten = canon_book_golden.as_deref().and_then(|book_dir| {
+                resolve_golden_preview_url(raw, book_dir, preview_cache_dir, workspace_root)
             });
             obj.insert(
                 key.to_string(),
@@ -297,7 +314,12 @@ pub(crate) fn get_migration_overview_from_state(
 
     for summary in &mut summaries {
         if let Some(ref mut report) = summary.golden_report {
-            rewrite_golden_sample_previews(report, &state.preview_cache_dir, &state.workspace_root);
+            rewrite_golden_sample_previews(
+                report,
+                &state.preview_cache_dir,
+                &state.workspace_root,
+                &summary.book_id,
+            );
         }
     }
     Ok(summaries)
@@ -502,11 +524,7 @@ pub async fn build_migrated_book(
             Value::Object(merge_params),
         )
         .await?;
-        if let Some(p) = m_res.get("pass").and_then(Value::as_bool) {
-            all_pass = all_pass && p;
-        } else if let Some(s) = m_res.get("status").and_then(Value::as_str) {
-            all_pass = all_pass && s.eq_ignore_ascii_case("PASS");
-        }
+        all_pass = all_pass && merge_result_passed(&m_res);
         Some(m_res)
     } else {
         None
@@ -600,7 +618,12 @@ pub async fn run_golden_parity_audit(
     )
     .await?;
 
-    rewrite_golden_sample_previews(&mut report, &state.preview_cache_dir, &state.workspace_root);
+    rewrite_golden_sample_previews(
+        &mut report,
+        &state.preview_cache_dir,
+        &state.workspace_root,
+        &book_id,
+    );
     record_golden_audit_in_state(&state, &book_id, &report)?;
     Ok(report)
 }
@@ -810,17 +833,23 @@ mod tests {
 
         let flat_old = golden_dir.join("old_p1.png");
         let nested_new = golden_dir.join("pdf_1to1_ch01").join("new_p1.png");
+        let cross_book_png = golden_preview_dir(&cache, "oxford_5th")
+            .unwrap()
+            .join("old_p1.png");
         let outside_png = tmp.path().join("outside").join("leak.png");
         let asset_only_png = ws.join("books/mgh_10th/output/ch01/assets/asset_only.png");
         fs::create_dir_all(nested_new.parent().unwrap()).unwrap();
+        fs::create_dir_all(cross_book_png.parent().unwrap()).unwrap();
         fs::create_dir_all(outside_png.parent().unwrap()).unwrap();
         fs::create_dir_all(asset_only_png.parent().unwrap()).unwrap();
         fs::write(&flat_old, b"\x89PNG\r\n\x1a\nOLD").unwrap();
         fs::write(&nested_new, b"\x89PNG\r\n\x1a\nNEW").unwrap();
+        fs::write(&cross_book_png, b"\x89PNG\r\n\x1a\nOXFORD").unwrap();
         fs::write(&outside_png, b"\x89PNG\r\n\x1a\nSECRET").unwrap();
         fs::write(&asset_only_png, b"\x89PNG\r\n\x1a\nASSET").unwrap();
 
         let tampered_asset_url = build_medbook_img_url(&asset_only_png);
+        let tampered_cross_book_url = build_medbook_img_url(&cross_book_png);
         let mut report = json!({
             "sample_previews": [
                 {
@@ -846,11 +875,19 @@ mod tests {
                     "old_png": r"\\host\share\evil.png",
                     "new_png": tampered_asset_url,
                     "ssim_score": null
+                },
+                {
+                    "deliverable": "pdf_1to1",
+                    "slug": "ch04",
+                    "page_1based": 4,
+                    "old_png": cross_book_png.to_string_lossy(),
+                    "new_png": tampered_cross_book_url,
+                    "ssim_score": null
                 }
             ]
         });
 
-        rewrite_golden_sample_previews(&mut report, &cache, &ws);
+        rewrite_golden_sample_previews(&mut report, &cache, &ws, "mgh_10th");
 
         let previews = report["sample_previews"].as_array().unwrap();
         let old_url = previews[0]["old_png"]
@@ -881,14 +918,16 @@ mod tests {
             );
         }
 
-        // Out-of-cache, assets-only, UNC, and tampered URLs must all be nulled out.
+        // Out-of-cache, assets-only, UNC, tampered, and cross-book URLs must all be nulled out.
         assert!(previews[1]["old_png"].is_null());
         assert!(previews[1]["new_png"].is_null());
         assert!(previews[2]["old_png"].is_null());
         assert!(previews[2]["new_png"].is_null());
+        assert!(previews[3]["old_png"].is_null());
+        assert!(previews[3]["new_png"].is_null());
 
         // Second pass (simulating SQLite overview reload) preserves valid in-cache URLs.
-        rewrite_golden_sample_previews(&mut report, &cache, &ws);
+        rewrite_golden_sample_previews(&mut report, &cache, &ws, "mgh_10th");
         assert_eq!(
             report["sample_previews"][0]["old_png"].as_str(),
             Some(old_url.as_str())
@@ -968,7 +1007,7 @@ mod tests {
 
         // 2. Audit persistence stores safe medbook-img URL without modifying disk report
         let mut rewritten_report = raw_report.clone();
-        rewrite_golden_sample_previews(&mut rewritten_report, &cache, &ws);
+        rewrite_golden_sample_previews(&mut rewritten_report, &cache, &ws, "mgh_10th");
         record_golden_audit_in_state(&state, "mgh_10th", &rewritten_report).unwrap();
         let overview_audited = get_migration_overview_from_state(&state).unwrap();
         let mgh_audited = overview_audited
@@ -1086,5 +1125,15 @@ mod tests {
 
         let slugs = discover_staged_unit_slugs(&staged, "miller_10th").unwrap();
         assert_eq!(slugs, vec!["ch01".to_string(), "ch02".to_string()]);
+    }
+
+    #[test]
+    fn merge_result_passed_checks_audit_pass_and_fails_closed() {
+        assert!(!merge_result_passed(&json!({ "audit_pass": false })));
+        assert!(merge_result_passed(&json!({ "audit_pass": true })));
+        assert!(!merge_result_passed(&json!({ "audit_pass": false, "pass": true })));
+        assert!(!merge_result_passed(&json!({ "pass": false })));
+        assert!(merge_result_passed(&json!({ "status": "PASS" })));
+        assert!(!merge_result_passed(&json!({})));
     }
 }
