@@ -11,6 +11,7 @@ REQUIRED_SCHEMAS = [
     "tier1_spec.v1.schema.json",
     "qa_report.v1.schema.json",
     "worker_rpc.v1.schema.json",
+    "golden_audit.v1.schema.json",
 ]
 
 
@@ -807,3 +808,131 @@ def test_book_profile_style_rules_and_ignore_patterns():
             "params": {"en_text": "Monitor patient.", "vi_text": "Theo dõi bệnh nhân."},
         }
     )
+
+
+def test_golden_audit_v1_schema_valid_and_rejects_bad_hash():
+    v = _load_validator("golden_audit.v1.schema.json")
+    valid_hash = "a" * 64
+    legacy_hash = "b" * 64
+    migrated_hash = "b" * 64
+    valid_report = {
+        "schema_version": "1.0",
+        "book_id": "mgh_10th",
+        "old_dir": "D:/BookTranslate/books/mgh_10th/output",
+        "new_dir": "D:/BookTranslate/books/mgh_10th/output_migrated",
+        "audited_at": "2026-12-21T14:30:00Z",
+        "pass": True,
+        "approval_hash": valid_hash,
+        "uid_parity": {
+            "pass": True,
+            "legacy_units_count": 420,
+            "migrated_units_count": 420,
+            "missing_uids": [],
+            "extra_uids": [],
+            "vi_text_diffs": 0,
+            "legacy_vi_hash": legacy_hash,
+            "migrated_vi_hash": migrated_hash,
+        },
+        "qa_gate": {
+            "pass": True,
+            "errors_count": 0,
+            "warnings_count": 0,
+            "missing_vi": 0,
+        },
+        "assets_parity": {
+            "pass": True,
+            "expected_vi_assets": 12,
+            "present_vi_assets": 12,
+            "missing_assets": [],
+            "cmyk_assets": 0,
+            "frozen_assets_verified": 0,
+        },
+        "deliverables": {
+            "pdf_1to1": {
+                "pass": True,
+                "old_path": "D:/BookTranslate/books/mgh_10th/output/MGH_10th_VI.pdf",
+                "new_path": "D:/BookTranslate/books/mgh_10th/output_migrated/MGH_10th_VI.pdf",
+                "old_pages": 896,
+                "new_pages": 896,
+                "pages_ok": True,
+                "noto_fonts": 0,
+                "roundtrip_vi_ok": True,
+                "cmyk_images": 0,
+                "jpx_remaining": 0,
+                "split_leaks": 0,
+                "banned_leaks": 0,
+                "broken_links": 0,
+                "bookmarks_count": 46,
+                "xml_ok": True,
+                "errors": [],
+            },
+            "epub3": {
+                "pass": True,
+                "old_path": "D:/BookTranslate/books/mgh_10th/output/MGH_10th_VI.epub",
+                "new_path": "D:/BookTranslate/books/mgh_10th/output_migrated/MGH_10th_VI.epub",
+                "old_pages": None,
+                "new_pages": None,
+                "pages_ok": True,
+                "noto_fonts": 0,
+                "roundtrip_vi_ok": True,
+                "cmyk_images": 0,
+                "jpx_remaining": 0,
+                "split_leaks": 0,
+                "banned_leaks": 0,
+                "broken_links": 0,
+                "bookmarks_count": 46,
+                "xml_ok": True,
+                "errors": [],
+            },
+        },
+        "sample_previews": [
+            {
+                "deliverable": "pdf_1to1",
+                "slug": "ch02",
+                "page_1based": 1,
+                "old_png": "preview_cache/golden/mgh_10th/old_p1.png",
+                "new_png": "preview_cache/golden/mgh_10th/new_p1.png",
+                "ssim_score": 0.9985,
+            }
+        ],
+    }
+    v.validate(valid_report)
+
+    # Verify worker_rpc.v1.schema.json includes "migrate_legacy_book" in Request.method.examples
+    rpc_schema = json.loads(
+        (SCHEMAS_DIR / "worker_rpc.v1.schema.json").read_text(encoding="utf-8")
+    )
+    examples = rpc_schema["$defs"]["Request"]["properties"]["method"]["examples"]
+    assert "migrate_legacy_book" in examples, (
+        "Missing 'migrate_legacy_book' in worker_rpc Request.method.examples"
+    )
+    assert "verify_golden_diff" in examples
+    v_rpc = jsonschema.Draft202012Validator(rpc_schema)
+    v_rpc.validate(
+        {
+            "type": "request",
+            "id": "req-migrate-01",
+            "method": "migrate_legacy_book",
+            "params": {"book_id": "mgh_10th"},
+        }
+    )
+
+    # Invalid approval_hash
+    bad_hash = copy.deepcopy(valid_report)
+    bad_hash["approval_hash"] = "not-a-sha256"
+    with pytest.raises(jsonschema.ValidationError):
+        v.validate(bad_hash)
+
+    # Unknown deliverable key
+    bad_deliv = copy.deepcopy(valid_report)
+    bad_deliv["deliverables"]["v2a_miller2col"] = copy.deepcopy(
+        valid_report["deliverables"]["pdf_1to1"]
+    )
+    with pytest.raises(jsonschema.ValidationError):
+        v.validate(bad_deliv)
+
+    # Missing uid_parity
+    missing_uid_parity = copy.deepcopy(valid_report)
+    del missing_uid_parity["uid_parity"]
+    with pytest.raises(jsonschema.ValidationError):
+        v.validate(missing_uid_parity)

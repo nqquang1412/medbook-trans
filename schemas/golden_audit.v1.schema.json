@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/golden_audit.v1.schema.json",
+  "title": "MedBook Studio Golden Parity Audit Report v1",
+  "description": "Structured parity audit report comparing legacy book output against migrated Book IR v1 / Core Engine output, gated by SHA-256 approval_hash.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "book_id",
+    "old_dir",
+    "new_dir",
+    "audited_at",
+    "pass",
+    "approval_hash",
+    "uid_parity",
+    "qa_gate",
+    "assets_parity",
+    "deliverables",
+    "sample_previews"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Schema contract version."
+    },
+    "book_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "description": "Stable lowercase book identifier matching books/<book_id>/."
+    },
+    "old_dir": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Legacy output directory audited as the Golden baseline."
+    },
+    "new_dir": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Migrated staging output directory audited against the Golden baseline."
+    },
+    "audited_at": {
+      "type": "string",
+      "minLength": 1,
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when the Golden parity audit completed."
+    },
+    "pass": {
+      "type": "boolean",
+      "description": "True only when uid_parity, qa_gate, assets_parity, and all audited deliverables pass."
+    },
+    "approval_hash": {
+      "$ref": "#/$defs/Sha256Hex",
+      "description": "Deterministic SHA-256 digest binding cutover approval to the audited report state."
+    },
+    "uid_parity": {
+      "$ref": "#/$defs/UidParity"
+    },
+    "qa_gate": {
+      "$ref": "#/$defs/QaGate"
+    },
+    "assets_parity": {
+      "$ref": "#/$defs/AssetsParity"
+    },
+    "deliverables": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Parity results keyed strictly by the 4 canonical publishing deliverables.",
+      "properties": {
+        "pdf_1to1": { "$ref": "#/$defs/DeliverableParityResult" },
+        "pdf_reflow_a4": { "$ref": "#/$defs/DeliverableParityResult" },
+        "epub3": { "$ref": "#/$defs/DeliverableParityResult" },
+        "epub3_lite": { "$ref": "#/$defs/DeliverableParityResult" }
+      }
+    },
+    "sample_previews": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/GoldenSamplePreview" },
+      "description": "Side-by-side 72-DPI preview image pairs and SSIM similarity scores."
+    }
+  },
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase 64-character hexadecimal SHA-256 digest."
+    },
+    "CanonicalDeliverable": {
+      "type": "string",
+      "enum": [
+        "pdf_1to1",
+        "pdf_reflow_a4",
+        "epub3",
+        "epub3_lite"
+      ]
+    },
+    "UidParity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pass",
+        "legacy_units_count",
+        "migrated_units_count",
+        "missing_uids",
+        "extra_uids",
+        "vi_text_diffs",
+        "legacy_vi_hash",
+        "migrated_vi_hash"
+      ],
+      "properties": {
+        "pass": { "type": "boolean" },
+        "legacy_units_count": { "type": "integer", "minimum": 0 },
+        "migrated_units_count": { "type": "integer", "minimum": 0 },
+        "missing_uids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "extra_uids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "vi_text_diffs": { "type": "integer", "minimum": 0 },
+        "legacy_vi_hash": { "$ref": "#/$defs/Sha256Hex" },
+        "migrated_vi_hash": { "$ref": "#/$defs/Sha256Hex" }
+      }
+    },
+    "QaGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pass",
+        "errors_count",
+        "warnings_count",
+        "missing_vi"
+      ],
+      "properties": {
+        "pass": { "type": "boolean" },
+        "errors_count": { "type": "integer", "minimum": 0 },
+        "warnings_count": { "type": "integer", "minimum": 0 },
+        "missing_vi": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "AssetsParity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pass",
+        "expected_vi_assets",
+        "present_vi_assets",
+        "missing_assets",
+        "cmyk_assets",
+        "frozen_assets_verified"
+      ],
+      "properties": {
+        "pass": { "type": "boolean" },
+        "expected_vi_assets": { "type": "integer", "minimum": 0 },
+        "present_vi_assets": { "type": "integer", "minimum": 0 },
+        "missing_assets": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "cmyk_assets": { "type": "integer", "minimum": 0 },
+        "frozen_assets_verified": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "DeliverableParityResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pass",
+        "old_path",
+        "new_path",
+        "old_pages",
+        "new_pages",
+        "pages_ok",
+        "noto_fonts",
+        "roundtrip_vi_ok",
+        "cmyk_images",
+        "jpx_remaining",
+        "split_leaks",
+        "banned_leaks",
+        "broken_links",
+        "bookmarks_count",
+        "xml_ok",
+        "errors"
+      ],
+      "properties": {
+        "pass": { "type": "boolean" },
+        "old_path": { "type": ["string", "null"] },
+        "new_path": { "type": ["string", "null"] },
+        "old_pages": { "type": ["integer", "null"], "minimum": 0 },
+        "new_pages": { "type": ["integer", "null"], "minimum": 0 },
+        "pages_ok": { "type": "boolean" },
+        "noto_fonts": { "type": "integer", "minimum": 0 },
+        "roundtrip_vi_ok": { "type": "boolean" },
+        "cmyk_images": { "type": "integer", "minimum": 0 },
+        "jpx_remaining": { "type": "integer", "minimum": 0 },
+        "split_leaks": { "type": "integer", "minimum": 0 },
+        "banned_leaks": { "type": "integer", "minimum": 0 },
+        "broken_links": { "type": "integer", "minimum": 0 },
+        "bookmarks_count": { "type": "integer", "minimum": 0 },
+        "xml_ok": { "type": "boolean" },
+        "errors": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "GoldenSamplePreview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "deliverable",
+        "slug",
+        "page_1based",
+        "old_png",
+        "new_png",
+        "ssim_score"
+      ],
+      "properties": {
+        "deliverable": { "$ref": "#/$defs/CanonicalDeliverable" },
+        "slug": { "type": "string", "minLength": 1 },
+        "page_1based": { "type": "integer", "minimum": 1 },
+        "old_png": { "type": ["string", "null"] },
+        "new_png": { "type": ["string", "null"] },
+        "ssim_score": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    }
+  }
+}
