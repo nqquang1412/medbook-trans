@@ -444,3 +444,125 @@ def test_verify_golden_diff_unit_scope_fails_when_unit_missing_deliverable_in_bo
     assert report["deliverables"]["pdf_1to1"]["pass"] is False
     assert any("ch02" in err and "both" in err for err in report["deliverables"]["pdf_1to1"]["errors"])
     assert report["pass"] is False
+
+
+def test_unit_and_fullbook_filename_matching_for_real_legacy_conventions(tmp_path: Path):
+    # Miller unit reflow V1_1Col
+    miller_dir = tmp_path / "miller"
+    (miller_dir / "ch85").mkdir(parents=True)
+    ch85_v1 = miller_dir / "ch85" / "ch85_V1_1Col.pdf"
+    _make_vi_pdf(ch85_v1, ["Chương 85 cho bệnh nhân."])
+    assert golden_audit._find_unit_file(miller_dir, "ch85", "pdf_reflow_a4") == ch85_v1
+
+    # Miller fullbook 1:1 87Chapters_2B
+    miller_fb = miller_dir / "Miller10e_VI_FullBook_87Chapters_2B.pdf"
+    _make_vi_pdf(miller_fb, ["Bệnh nhân gây mê Miller."])
+    assert golden_audit._find_fullbook_file(miller_dir, "miller_10th", "pdf_1to1") == miller_fb
+    assert golden_audit._find_fullbook_file(miller_dir, "miller_10th", "pdf_reflow_a4") is None
+
+    # Morgan/Barash/Jaffe *_FullBook.pdf reflow fallback excludes _1to1/_V2B/_2B/_PilotSample
+    for name, fname in (
+        ("morgan_7th", "Morgan7e_VI_FullBook.pdf"),
+        ("barash_9th", "Barash9e_VI_FullBook.pdf"),
+        ("jaffe_6th", "Anesthesiologist's Manual of Surgical Procedures_VI_FullBook.pdf"),
+    ):
+        d = tmp_path / name
+        d.mkdir(parents=True)
+        # Write decoy files that sort earlier alphabetically
+        _make_vi_pdf(d / "AAA_PilotSample_FullBook.pdf", ["Bệnh nhân."])
+        _make_vi_pdf(d / "AAB_VI_FullBook_1to1.pdf", ["Bệnh nhân."])
+        _make_vi_pdf(d / "AAC_VI_FullBook_V2B.pdf", ["Bệnh nhân."])
+        _make_vi_pdf(d / "AAD_VI_FullBook_2B.pdf", ["Bệnh nhân."])
+        expected = d / fname
+        _make_vi_pdf(expected, ["Bệnh nhân gây mê."])
+        assert golden_audit._find_fullbook_file(d, name, "pdf_reflow_a4") == expected
+
+    # Jaffe epub3_lite prefers *_FullBook_Lite.epub over *_PilotSample_Lite.epub
+    jd = tmp_path / "jaffe_lite"
+    jd.mkdir(parents=True)
+    pilot_lite = jd / "AAA_VI_PilotSample_Lite.epub"
+    full_lite = jd / "Jaffe6e_VI_FullBook_Lite.epub"
+    _make_vi_epub(pilot_lite, "Bệnh nhân thử nghiệm.")
+    _make_vi_epub(full_lite, "Bệnh nhân đầy đủ.")
+    assert golden_audit._find_fullbook_file(jd, "jaffe_6th", "epub3_lite") == full_lite
+
+
+def test_unit_scope_epub3_lite_baseline_fallback_and_failure_when_absent(tmp_path: Path):
+    vi_txt = "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân."
+
+    # Case 1: old_dir has fullbook *_FullBook_Lite.epub, no per-unit *_Reader_Lite.epub
+    old1, new1, prof1 = _build_matching_pair(tmp_path / "case_fb_lite", vi_text=vi_txt)
+    prof1["deliverables"] = ["pdf_1to1", "epub3", "epub3_lite"]
+    _make_vi_epub(old1 / "Demo_VI_FullBook_Lite.epub", vi_txt)
+    _make_vi_epub(new1 / "ch01" / "ch01_Reader_Lite.epub", vi_txt)
+    rep1 = golden_audit.verify_golden_diff("golden_demo", old1, new1, profile=prof1, unit_slugs=["ch01"])
+    _get_validator("golden_audit.v1.schema.json").validate(rep1)
+    assert rep1["pass"] is True
+    assert rep1["deliverables"]["epub3_lite"]["pass"] is True
+    assert Path(rep1["deliverables"]["epub3_lite"]["old_path"]).name == "Demo_VI_FullBook_Lite.epub"
+
+    # Case 2: old_dir has only per-unit ch01_Reader.epub (no *_Lite.epub anywhere)
+    old2, new2, prof2 = _build_matching_pair(tmp_path / "case_unit_epub", vi_text=vi_txt)
+    prof2["deliverables"] = ["pdf_1to1", "epub3", "epub3_lite"]
+    _make_vi_epub(new2 / "ch01" / "ch01_Reader_Lite.epub", vi_txt)
+    rep2 = golden_audit.verify_golden_diff("golden_demo", old2, new2, profile=prof2, unit_slugs=["ch01"])
+    assert rep2["pass"] is True
+    assert rep2["deliverables"]["epub3_lite"]["pass"] is True
+    assert Path(rep2["deliverables"]["epub3_lite"]["old_path"]).name == "ch01_Reader.epub"
+
+    # Case 3: new_u missing -> still fails
+    old3, new3, prof3 = _build_matching_pair(tmp_path / "case_new_missing", vi_text=vi_txt)
+    prof3["deliverables"] = ["pdf_1to1", "epub3", "epub3_lite"]
+    _make_vi_epub(old3 / "Demo_VI_FullBook_Lite.epub", vi_txt)
+    rep3 = golden_audit.verify_golden_diff("golden_demo", old3, new3, profile=prof3, unit_slugs=["ch01"])
+    assert rep3["pass"] is False
+    assert rep3["deliverables"]["epub3_lite"]["pass"] is False
+
+    # Case 4: neither legacy fullbook lite nor legacy unit epub3 exists -> still fails
+    old4, new4, prof4 = _build_matching_pair(tmp_path / "case_no_legacy_base", vi_text=vi_txt)
+    prof4["deliverables"] = ["pdf_1to1", "epub3_lite"]
+    (old4 / "ch01" / "ch01_Reader.epub").unlink()
+    _make_vi_epub(new4 / "ch01" / "ch01_Reader_Lite.epub", vi_txt)
+    rep4 = golden_audit.verify_golden_diff("golden_demo", old4, new4, profile=prof4, unit_slugs=["ch01"])
+    assert rep4["pass"] is False
+    assert rep4["deliverables"]["epub3_lite"]["pass"] is False
+
+
+def test_fullbook_scope_allows_missing_legacy_fullbook_only_for_non_1to1_when_unit_baselines_exist(tmp_path: Path):
+    vi_txt = "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân."
+    old_dir = tmp_path / "old"
+    new_dir = tmp_path / "new"
+    _write_unit_batches(old_dir / "ch85", book_id="miller_10th", slug="ch85", vi_text=vi_txt, schema_mode="legacy")
+    _write_unit_batches(new_dir / "ch85", book_id="miller_10th", slug="ch85", vi_text=vi_txt, schema_mode="ir")
+
+    # Legacy Miller has unit baselines + fullbook 1:1 2B only (no merged reflow/epub fullbook)
+    _make_vi_pdf(old_dir / "ch85" / "ch85_V1_1Col.pdf", [vi_txt])
+    _make_vi_epub(old_dir / "ch85" / "ch85_V1_Reader.epub", vi_txt)
+    fb_1to1_old = old_dir / "Miller10e_VI_FullBook_87Chapters_2B.pdf"
+    _make_vi_pdf(fb_1to1_old, [vi_txt])
+
+    _make_vi_pdf(new_dir / "miller_10th_VI_FullBook_1to1.pdf", [vi_txt])
+    _make_vi_pdf(new_dir / "miller_10th_VI_FullBook_Reflow.pdf", [vi_txt])
+    _make_vi_epub(new_dir / "miller_10th_VI_FullBook.epub", vi_txt)
+
+    rep_ok = golden_audit.verify_golden_diff("miller_10th", old_dir, new_dir)
+    _get_validator("golden_audit.v1.schema.json").validate(rep_ok)
+    assert rep_ok["pass"] is True
+    assert rep_ok["deliverables"]["pdf_1to1"]["pass"] is True
+    assert rep_ok["deliverables"]["pdf_reflow_a4"]["pass"] is True
+    assert rep_ok["deliverables"]["pdf_reflow_a4"]["old_pages"] is None
+    assert rep_ok["deliverables"]["epub3"]["pass"] is True
+
+    # Removing legacy fullbook 1:1 must still FAIL (exact 1:1 page parity required)
+    fb_1to1_old.unlink()
+    rep_no_1to1 = golden_audit.verify_golden_diff("miller_10th", old_dir, new_dir)
+    assert rep_no_1to1["pass"] is False
+    assert rep_no_1to1["deliverables"]["pdf_1to1"]["pass"] is False
+
+    # Removing legacy unit reflow baseline must also FAIL pdf_reflow_a4
+    (old_dir / "ch85" / "ch85_V1_1Col.pdf").unlink()
+    _make_vi_pdf(fb_1to1_old, [vi_txt])
+    rep_no_unit_base = golden_audit.verify_golden_diff("miller_10th", old_dir, new_dir)
+    assert rep_no_unit_base["pass"] is False
+    assert rep_no_unit_base["deliverables"]["pdf_reflow_a4"]["pass"] is False
+

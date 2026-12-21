@@ -64,7 +64,7 @@ _EXCLUDED_UNIT_DIRS: frozenset[str] = frozenset(
 
 _UNIT_CANDIDATE_NAMES: dict[str, tuple[str, ...]] = {
     "pdf_1to1": ("{slug}_PDF_1to1.pdf", "{slug}_V2B_Overlay2Col.pdf"),
-    "pdf_reflow_a4": ("{slug}_PDF_Book.pdf",),
+    "pdf_reflow_a4": ("{slug}_PDF_Book.pdf", "{slug}_V1_1Col.pdf"),
     "epub3": ("{slug}_Reader.epub", "{slug}_V1_Reader.epub"),
     "epub3_lite": ("{slug}_Reader_Lite.epub",),
 }
@@ -279,7 +279,7 @@ def _find_fullbook_file(base_dir: Path, book_id: str, variant: str) -> Path | No
 
     # Fallback glob for legacy full-book naming variations
     if variant == "pdf_1to1":
-        for pat in ("*_FullBook_1to1.pdf", "*_1to1.pdf"):
+        for pat in ("*_FullBook_1to1.pdf", "*_1to1.pdf", "*_FullBook_*_2B.pdf", "*_V2B.pdf", "*_2B.pdf"):
             matches = sorted(p for p in base_dir.glob(pat) if p.is_file())
             if matches:
                 return matches[0]
@@ -288,6 +288,15 @@ def _find_fullbook_file(base_dir: Path, book_id: str, variant: str) -> Path | No
             matches = sorted(p for p in base_dir.glob(pat) if p.is_file())
             if matches:
                 return matches[0]
+        matches = sorted(
+            p
+            for p in base_dir.glob("*_FullBook.pdf")
+            if p.is_file()
+            and not p.stem.lower().endswith(("_1to1", "_v2b", "_2b"))
+            and "_pilotsample" not in p.stem.lower()
+        )
+        if matches:
+            return matches[0]
     elif variant == "epub3":
         matches = sorted(
             p
@@ -297,9 +306,10 @@ def _find_fullbook_file(base_dir: Path, book_id: str, variant: str) -> Path | No
         if matches:
             return matches[0]
     elif variant == "epub3_lite":
-        matches = sorted(p for p in base_dir.glob("*_Lite.epub") if p.is_file())
-        if matches:
-            return matches[0]
+        for pat in ("*_FullBook_Lite.epub", "*_Lite.epub"):
+            matches = sorted(p for p in base_dir.glob(pat) if p.is_file())
+            if matches:
+                return matches[0]
     return None
 
 
@@ -637,18 +647,30 @@ def _audit_deliverables(
         is_pdf = variant in ("pdf_1to1", "pdf_reflow_a4")
         enforce_pages = variant == "pdf_1to1"
 
-        pairs: list[tuple[str, Path | None, Path | None]] = []
+        pairs: list[tuple[str, Path | None, Path | None, bool]] = []
         if not use_unit_scope:
             old_fb = _find_fullbook_file(old_dir, book_id, variant)
             new_fb = _find_fullbook_file(new_dir, book_id, variant)
             if old_fb is not None or new_fb is not None:
-                pairs.append(("fullbook", old_fb, new_fb))
+                allow_missing = (
+                    old_fb is None
+                    and new_fb is not None
+                    and variant in ("pdf_reflow_a4", "epub3")
+                    and any(_find_unit_file(old_dir, sl, variant) is not None for sl in slugs)
+                )
+                pairs.append(("fullbook", old_fb, new_fb, allow_missing))
 
         if not pairs:
             for slug in slugs:
                 old_u = _find_unit_file(old_dir, slug, variant)
                 new_u = _find_unit_file(new_dir, slug, variant)
-                pairs.append((slug, old_u, new_u))
+                if use_unit_scope and variant == "epub3_lite" and old_u is None and new_u is not None:
+                    fallback_old = _find_fullbook_file(old_dir, book_id, "epub3_lite")
+                    if fallback_old is None:
+                        fallback_old = _find_unit_file(old_dir, slug, "epub3")
+                    if fallback_old is not None:
+                        old_u = fallback_old
+                pairs.append((slug, old_u, new_u, False))
 
         if not pairs:
             deliverables[variant] = _empty_deliverable_result(
@@ -660,6 +682,7 @@ def _audit_deliverables(
             continue
 
         old_pages_sum = 0
+        has_old_pdf = False
         new_pages_sum = 0
         pages_ok_all = True
         noto_total = 0
@@ -676,7 +699,7 @@ def _audit_deliverables(
         first_old: str | None = None
         first_new: str | None = None
 
-        for idx, (slug_label, old_p, new_p) in enumerate(pairs):
+        for idx, (slug_label, old_p, new_p, allow_missing_old) in enumerate(pairs):
             if idx == 0:
                 first_old = str(old_p) if old_p is not None else None
                 first_new = str(new_p) if new_p is not None else None
@@ -691,7 +714,7 @@ def _audit_deliverables(
                 else:
                     xml_ok_all = False
                 continue
-            if old_p is None:
+            if old_p is None and not allow_missing_old:
                 errors_all.append(f"{lbl}: missing baseline file in old_dir")
                 pass_all = False
                 if is_pdf:
@@ -712,6 +735,7 @@ def _audit_deliverables(
                     with pymupdf.open(old_p) as old_doc:
                         old_pages = len(old_doc)
                     old_pages_sum += old_pages
+                    has_old_pdf = True
                 pdf_audit = audit_pdf(
                     new_p,
                     expected_pages=old_pages if enforce_pages else None,
@@ -731,7 +755,7 @@ def _audit_deliverables(
                 bookmarks_total += bms
                 item_errors = _collect_pdf_errors(lbl, pdf_audit, old_pages, enforce_pages)
                 errors_all.extend(item_errors)
-                if not pdf_audit["pass"] or bms <= 0 or old_p is None:
+                if not pdf_audit["pass"] or bms <= 0 or (old_p is None and not allow_missing_old):
                     pass_all = False
                 if old_p is not None and old_pages is not None and min(old_pages, new_pages) > 0:
                     pdf_preview_pairs.append(
@@ -753,14 +777,14 @@ def _audit_deliverables(
                 if ep_audit["banned_leaks"] > 0 and not any("người bệnh" in e.lower() for e in ep_errors):
                     ep_errors.append(f"{lbl}: {ep_audit['banned_leaks']} banned phrase leak(s) ('người bệnh')")
                 errors_all.extend(ep_errors)
-                if not ep_audit["pass"] or old_p is None:
+                if not ep_audit["pass"] or (old_p is None and not allow_missing_old):
                     pass_all = False
 
         deliverables[variant] = {
             "pass": pass_all,
             "old_path": first_old,
             "new_path": first_new,
-            "old_pages": old_pages_sum if is_pdf else None,
+            "old_pages": old_pages_sum if (is_pdf and has_old_pdf) else None,
             "new_pages": new_pages_sum if is_pdf else None,
             "pages_ok": pages_ok_all if is_pdf else True,
             "noto_fonts": noto_total,

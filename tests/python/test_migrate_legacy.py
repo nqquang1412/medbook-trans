@@ -1082,3 +1082,71 @@ def test_missing_barash_frozen_asset_raises_file_not_found(tmp_path: Path) -> No
             unit_slugs=["app03"],
             profile=_make_profile("barash_9th"),
         )
+
+
+def test_migrate_emits_profile_hook_only_for_hook_books_and_sets_profile_hooks_path(tmp_path: Path) -> None:
+    books = _build_synthetic_books(tmp_path / "src")
+    hook_books = {"barash_9th", "jaffe_6th", "miller_10th", "hadzic_3rd", "oxford_5th"}
+
+    for bid in LEGACY_MIGRATION_ORDER:
+        out_dir = tmp_path / "staged" / bid
+        migrate_legacy_book(books[bid], out_dir)
+        staged_profile = json.loads((out_dir / "book_profile.staged.json").read_text(encoding="utf-8"))
+        validate_profile(staged_profile)
+        hook_file = out_dir / "profile_hooks.py"
+        if bid in hook_books:
+            assert hook_file.is_file(), f"Expected profile_hooks.py for {bid}"
+            assert staged_profile.get("profile_hooks_path") == "profile_hooks.py"
+        else:
+            assert not hook_file.exists(), f"Did not expect profile_hooks.py for {bid}"
+            assert not staged_profile.get("profile_hooks_path")
+
+    # Verify injected_profile override remains intact and does not force profile_hooks_path
+    override_out = tmp_path / "staged_override"
+    custom_prof = _make_profile("miller_10th")
+    custom_prof["title_vi"] = "Ghi đè tùy chỉnh"
+    migrate_legacy_book(books["miller_10th"], override_out, profile=custom_prof)
+    saved = json.loads((override_out / "book_profile.staged.json").read_text(encoding="utf-8"))
+    assert saved["title_vi"] == "Ghi đè tùy chỉnh"
+    assert not saved.get("profile_hooks_path")
+
+
+def test_migrate_flattens_non_frozen_rgba_vi_png_preserving_dpi_and_barash_frozen_bytes(tmp_path: Path) -> None:
+    from PIL import Image
+
+    books = _build_synthetic_books(tmp_path / "src")
+    jf = books["jaffe_6th"]
+    jf_assets = jf / "output" / "ch01_2" / "assets"
+    jf_assets.mkdir(parents=True, exist_ok=True)
+    rgba_png = jf_assets / "fig_p004_1_vi.png"
+    rgb_png = jf_assets / "fig_rgb_vi.png"
+    Image.new("RGBA", (20, 12), color=(255, 0, 0, 128)).save(rgba_png, format="PNG", dpi=(300, 300))
+    Image.new("RGB", (20, 12), color=(10, 20, 30)).save(rgb_png, format="PNG", dpi=(300, 300))
+    rgb_sha_before = _sha256_file(rgb_png)
+
+    jf_out = tmp_path / "out_jaffe"
+    migrate_legacy_book(jf, jf_out, unit_slugs=["ch01_2"])
+
+    migrated_rgba = jf_out / "ch01_2" / "assets" / "fig_p004_1_vi.png"
+    migrated_rgb = jf_out / "ch01_2" / "assets" / "fig_rgb_vi.png"
+    with Image.open(migrated_rgba) as im:
+        assert im.mode == "RGB"
+        r, g, b = im.getpixel((0, 0))
+        assert r == 255 and 120 <= g <= 135 and 120 <= b <= 135
+        dpi = im.info.get("dpi")
+        assert dpi is not None and abs(float(dpi[0]) - 300.0) <= 2.0
+    # Source RGBA PNG in output/ must remain untouched
+    with Image.open(rgba_png) as src_im:
+        assert src_im.mode == "RGBA"
+    # Non-frozen RGB PNG stays byte-identical
+    assert _sha256_file(migrated_rgb) == rgb_sha_before
+
+    # Barash frozen assets stay byte-identical even if verified directly
+    br = books["barash_9th"]
+    br_out = tmp_path / "out_barash"
+    migrate_legacy_book(br, br_out, unit_slugs=["app05"])
+    for fname in BARASH_FROZEN_ASSETS["app05"]:
+        assert _sha256_file(br_out / "app05" / "assets" / fname) == _sha256_file(
+            br / "output" / "app05" / "assets" / fname
+        )
+

@@ -1453,6 +1453,27 @@ def _convert_sidecars(
     return validate_book_ir(sidecars_ir), sidecars_present
 
 
+def _flatten_to_rgb_png(src_file: Path, dst_file: Path) -> bool:
+    """Flattens a non-RGB PNG onto a white 3-channel sRGB canvas preserving DPI metadata."""
+    from PIL import Image
+
+    with Image.open(src_file) as im:
+        if im.mode == "RGB":
+            return False
+        dpi = im.info.get("dpi")
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+            canvas.paste(rgba, mask=rgba.getchannel("A"))
+        else:
+            canvas = im.convert("RGB")
+        save_kwargs: dict[str, Any] = {"format": "PNG"}
+        if dpi is not None:
+            save_kwargs["dpi"] = dpi
+        canvas.save(dst_file, **save_kwargs)
+    return True
+
+
 def _copy_assets_and_verify_frozen(
     src_unit_dir: Path,
     out_unit_dir: Path,
@@ -1461,6 +1482,11 @@ def _copy_assets_and_verify_frozen(
 ) -> list[dict[str, Any]]:
     src_assets = src_unit_dir / "assets"
     dst_assets = out_unit_dir / "assets"
+    frozen_names: frozenset[str] = (
+        frozenset(BARASH_FROZEN_ASSETS[slug])
+        if book_id == "barash_9th" and slug in BARASH_FROZEN_ASSETS
+        else frozenset()
+    )
     if src_assets.is_dir():
         for src_file in sorted(src_assets.rglob("*")):
             if not src_file.is_file():
@@ -1468,6 +1494,10 @@ def _copy_assets_and_verify_frozen(
             rel = src_file.relative_to(src_assets)
             dst_file = dst_assets / rel
             dst_file.parent.mkdir(parents=True, exist_ok=True)
+            is_frozen = rel.parent == Path(".") and rel.name in frozen_names
+            if not is_frozen and src_file.name.lower().endswith("_vi.png"):
+                if _flatten_to_rgb_png(src_file, dst_file):
+                    continue
             shutil.copy2(src_file, dst_file)
 
     frozen_records: list[dict[str, Any]] = []
@@ -1589,7 +1619,7 @@ def convert_legacy_unit(
 
 
 def _resolve_staged_profile(
-    book_dir: Path,
+    out_migrated: Path,
     book_id: str,
     manifest: dict[str, Any],
     injected_profile: dict[str, Any] | None,
@@ -1628,8 +1658,8 @@ def _resolve_staged_profile(
         }
         return validate_profile(minimal)
 
-    _ = generate_minimal_profile_hook  # Hook generation is invoked by legacy_profiles when needed.
-    built = build_legacy_book_profile(book_id, book_dir=book_dir)
+    generate_minimal_profile_hook(book_id, out_migrated)
+    built = build_legacy_book_profile(book_id, book_dir=out_migrated)
     return validate_profile(built)
 
 
@@ -1727,7 +1757,7 @@ def migrate_legacy_book(
     manifest = convert_legacy_book_manifest(bdir, book_id)
     write_json_utf8(out_migrated / "book_manifest.json", manifest)
 
-    staged_profile = _resolve_staged_profile(bdir, book_id, manifest, profile)
+    staged_profile = _resolve_staged_profile(out_migrated, book_id, manifest, profile)
     write_json_utf8(out_migrated / "book_profile.staged.json", staged_profile)
 
     if book_id == "barash_9th":
