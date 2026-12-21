@@ -432,23 +432,71 @@ def order_page_items_by_bands(
     right_lines: list[dict[str, Any]] = []
 
     fw_pats = full_width_patterns or []
-    for ln in prose_lines:
+
+    # On page 1 (flattened-raster / style-ruled mode), promote display title/author lines
+    # into full_lines even when a wrapped final line is short (does not span mid_x),
+    # provided no competing line exists in the opposite column at the same vertical band.
+    opener_display_ids: set[int] = set()
+    if style_rules is not None and page_1based == 1:
+        ordered_display = sorted(
+            [
+                (idx, ln)
+                for idx, ln in enumerate(prose_lines)
+                if ln["size"] >= body_size + 4.5
+            ],
+            key=lambda pair: (pair[1]["rect"].y0, pair[1]["rect"].x0),
+        )
+        promoted_rects: list[tuple[pymupdf.Rect, float]] = []
+        for idx, ln in ordered_display:
+            r = ln["rect"]
+            spans_center = (r.x0 < mid_x - 20.0) and (r.x1 > mid_x + 20.0)
+            on_left = (r.x0 + r.x1) * 0.5 <= mid_x
+            has_opposite_prose = any(
+                other is not ln
+                and (
+                    (other["rect"].x0 > mid_x - 8.0) if on_left else (other["rect"].x1 < mid_x + 8.0)
+                )
+                and other["rect"].y0 <= r.y1 + 4.0
+                and other["rect"].y1 >= r.y0 - 4.0
+                for other in prose_lines
+            )
+            has_opposite_fixed = any(
+                (
+                    (item["rect"].x0 > mid_x - 8.0) if on_left else (item["rect"].x1 < mid_x + 8.0)
+                )
+                and item["rect"].y0 <= r.y1 + 4.0
+                and item["rect"].y1 >= r.y0 - 4.0
+                for item in fixed_items
+            )
+            follows_promoted = any(
+                abs(ln["size"] - prev_sz) <= 1.5
+                and -4.0 <= (r.y0 - prev_r.y1) <= max(18.0, prev_r.height * 0.9)
+                and abs(r.x0 - prev_r.x0) <= 28.0
+                for prev_r, prev_sz in promoted_rects
+            )
+            if spans_center or (not has_opposite_prose and not has_opposite_fixed) or follows_promoted:
+                opener_display_ids.add(idx)
+                promoted_rects.append((r, float(ln["size"])))
+
+    for idx, ln in enumerate(prose_lines):
         r = ln["rect"]
         spans_center = (r.x0 < mid_x - 20.0) and (r.x1 > mid_x + 20.0)
-        is_opener_display = (
-            style_rules is not None
-            and page_1based == 1
-            and spans_center
-            and ln["size"] >= body_size + 4.5
-        )
+        is_opener_display = idx in opener_display_ids
         is_section_band_heading = bool(
             fw_pats
+            and r.x0 < mid_x
             and any(pat.match(ln["plain"]) for pat in fw_pats)
             and not any(
                 other is not ln
                 and other["rect"].x0 > mid_x - 8.0
                 and abs(other["rect"].y0 - r.y0) <= 14.0
                 for other in prose_lines
+            )
+            and not any(
+                item["rect"].x0 > mid_x - 8.0
+                and item["rect"].y0 <= r.y1 + 4.0
+                and item["rect"].y1 >= r.y0 - 4.0
+                for item in fixed_items
             )
         )
         if (spans_center and r.width > page_width * 0.48) or is_opener_display or is_section_band_heading:

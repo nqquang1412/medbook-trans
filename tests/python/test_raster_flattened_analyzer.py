@@ -618,3 +618,420 @@ def test_flattened_below_caption_figure_and_blank_page_handling(tmp_path: Path) 
         assert im.mode == "RGB"
         assert im.width >= 200
 
+
+def _flat_profile(pdf_path: Path, book_id: str, *, columns: int = 2, pw: float = 612.0, ph: float = 765.0, **extra: Any) -> dict[str, Any]:
+    prof: dict[str, Any] = {
+        "schema_version": "1.0",
+        "book_id": book_id,
+        "title_en": book_id,
+        "title_vi": book_id,
+        "source_pdf": str(pdf_path),
+        "pdf_class": "flattened_raster_synthetic_fonts",
+        "publisher_preset": "elsevier",
+        "language_variant": "us",
+        "geometry": {
+            "page_size_pt": [pw, ph],
+            "columns": columns,
+            "recto_verso_offset_pt": 0.0,
+            "page_number_offset": 0,
+        },
+        "deliverables": ["pdf_reflow_a4", "epub3"],
+        "tier1_policy": {
+            "vector_fill_false": False,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+        "font_classifier": {
+            "mode": "style_attributes",
+            "style_rules": [
+                {"role": "chapter_title", "min_size": 30.0, "max_size": 34.0, "first_page_only": True},
+                {"role": "chapter_authors", "min_size": 17.5, "max_size": 21.0, "first_page_only": True},
+                {"role": "section_h1", "min_size": 10.3, "max_size": 11.2, "non_black_color": True, "all_caps": True},
+                {"role": "paragraph", "min_size": 9.7, "max_size": 10.4},
+            ],
+        },
+    }
+    prof.update(extra)
+    validate_profile(prof)
+    return prof
+
+
+def test_right_column_references_preserves_left_column_body_prose(tmp_path: Path) -> None:
+    """Review Finding 1: right-column REFERENCES must not swallow left-column prose below its y0."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    Image.new("RGB", (pw, ph), color=(255, 255, 255)).save(bg, format="JPEG", quality=92)
+    pdf_path = tmp_path / "right_refs.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        # Left column body prose extending well below right-column REFERENCES y=260
+        p.insert_text((54, 120), "Left column upper discussion of airway", fontsize=10.1, fontname="helv")
+        p.insert_text((54, 134), "assessment prior to induction.", fontsize=10.1, fontname="helv")
+        p.insert_text((54, 320), "Left column lower body prose MUST remain", fontsize=10.1, fontname="helv")
+        p.insert_text((54, 334), "translatable prose and not become a ref.", fontsize=10.1, fontname="helv")
+        # Right column prose above y=260, then REFERENCES at y=260, then reference items below
+        p.insert_text((322, 120), "Right column final summary paragraph.", fontsize=10.1, fontname="helv")
+        p.insert_text((322, 260), "REFERENCES", fontsize=10.6, fontname="helv", color=(0.54, 0.66, 0.15))
+        p.insert_text((322, 282), "1. Miller RD. Anesthesia. Elsevier; 2023.", fontsize=8.5, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "right_col_refs")
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch01", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+    validate_book_ir(batch)
+
+    prose_joined = " ".join(u.get("en") or "" for u in batch["units"] if u["kind"] == "paragraph")
+    assert "Left column lower body prose MUST remain" in prose_joined
+    assert "Right column final summary paragraph." in prose_joined
+    assert len(manifest["references_en"]) == 1
+    assert "Miller RD" in manifest["references_en"][0]["text_en"]
+    assert all("Left column lower body prose" not in r["text_en"] for r in manifest["references_en"])
+
+
+def test_left_table_banner_does_not_absorb_right_column_prose_or_banner(tmp_path: Path) -> None:
+    """Review Finding 2: left-column Table banner must not swallow right-column prose or separate banner."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Left-column Table 4.1 banner + body (x=54..294)
+    d.rectangle((54, 100, 294, 120), fill=(0x23, 0x54, 0x27))
+    d.rectangle((54, 120, 294, 210), fill=(0xEB, 0xF0, 0xEA))
+    # Separate right-column dark green box banner (x=320..558) at next row (y=124..144) + tinted body
+    d.rectangle((320, 124, 558, 144), fill=(0x23, 0x54, 0x27))
+    d.rectangle((320, 144, 558, 210), fill=(0xED, 0xF1, 0xFA))
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "left_tbl_vs_right.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        # Left column table banner with full title (close to mid_x so naive Pattern B would reach across!)
+        p.insert_text((58, 114), "Table 4.1 Summary of Volatile Agents and MAC", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((60, 138), "Drug", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((180, 138), "MAC", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((60, 164), "Isoflurane", fontsize=8.8, fontname="helv")
+        p.insert_text((180, 164), "1.15%", fontsize=8.8, fontname="helv")
+        p.insert_text((60, 190), "Sevoflurane", fontsize=8.8, fontname="helv")
+        p.insert_text((180, 190), "2.0%", fontsize=8.8, fontname="helv")
+        # Right column body prose at same y=114 right across the gutter (x=318)
+        p.insert_text((318, 114), "Right column prose beside table title.", fontsize=9.5, fontname="helv")
+        # Right column separate white-on-dark banner (must not merge into left Table 4.1 via Pattern A)
+        p.insert_text((324, 138), "Box 4.1 Separate Right Box", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((324, 164), "Right box clinical pearl content.", fontsize=8.5, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "left_tbl_vs_right")
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+    validate_book_ir(batch)
+
+    units = batch["units"]
+    tbl_titles = [u for u in units if u["kind"] == "table_title"]
+    assert len(tbl_titles) == 1
+    assert "Right column prose" not in tbl_titles[0]["en"]
+    assert "Box 4.1" not in tbl_titles[0]["en"]
+    assert any("Right column prose beside table title." in (u.get("en") or "") for u in units if u["kind"] == "paragraph")
+    assert len(manifest["callout_containers"]) == 1
+    assert "Box 4.1 Separate Right Box" in (manifest["callout_containers"][0]["title_en"] or "")
+
+
+def test_midpage_fullwidth_table_title_stays_adjacent_to_table_rows(tmp_path: Path) -> None:
+    """Review Finding 3: mid-page full-width table_title must not detach from table_rows across columns."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Narrow Table 4.2 green pill (left side only, x=54..102) + full-width table body (x=54..558) mid-page
+    d.rectangle((54, 248, 102, 266), fill=(0x24, 0x52, 0x2B))
+    d.rectangle((54, 270, 558, 370), fill=(0xEB, 0xF0, 0xEA))
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "midpage_tbl.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((54, 110), "Left column intro above mid-page table.", fontsize=10.1, fontname="helv")
+        p.insert_text((322, 110), "Right column intro above mid-page table.", fontsize=10.1, fontname="helv")
+        # Short title ending well left of mid_x (x1 < 240) above a full-width table body
+        p.insert_text((58, 261), "Table 4.2", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((108, 261), "Short Table Title", fontsize=9.0, fontname="helv")
+        p.insert_text((62, 290), "Col A", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((260, 290), "Col B", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((440, 290), "Col C", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((62, 320), "Val 1", fontsize=8.8, fontname="helv")
+        p.insert_text((260, 320), "Val 2", fontsize=8.8, fontname="helv")
+        p.insert_text((440, 320), "Val 3", fontsize=8.8, fontname="helv")
+        p.insert_text((54, 410), "Left column prose below table.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "midpage_tbl")
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    units = batch["units"]
+    title_idx = next(i for i, u in enumerate(units) if u["kind"] == "table_title")
+    rows_idx = next(i for i, u in enumerate(units) if u["kind"] == "table_rows")
+    assert rows_idx == title_idx + 1, (
+        f"Expected table_rows immediately after table_title, got {[u['kind'] for u in units]}"
+    )
+
+
+def test_white_on_dark_diagram_label_not_callout_and_escaped_title_fallback(tmp_path: Path) -> None:
+    """Review Finding 4: white text inside dark diagram stays vector_label; title-only box escapes HTML."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Left column diagram containing a dark blue shape with white interior label (NO callout body)
+    d.rectangle((66, 76, 286, 210), fill=(0xEC, 0xD2, 0xC1), outline=(0x33, 0x33, 0x33), width=2)
+    d.rectangle((96, 118, 254, 152), fill=(0x1F, 0x44, 0x8A))
+    # Right column explicit title-only Box 4.1 with special HTML chars (<, &) and dark banner only
+    d.rectangle((320, 320, 558, 344), fill=(0x1F, 0x44, 0x8A))
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "diag_white_lbl.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((130, 140), "Aortic Arch", fontsize=8.5, fontname="helv", color=(1, 1, 1))
+        p.insert_text((60, 232), "Fig. 4.1 Diagram with dark vessel label.", fontsize=8.5, fontname="helv")
+        p.insert_text((324, 336), "Box 4.1 <Alpha & Beta>", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((54, 290), "Left column discussion of aortic flow.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "diag_white_lbl")
+    out_dir = tmp_path / "out"
+    res = analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+    validate_book_ir(batch)
+
+    # White diagram label must NOT become a callout_box; it must stay a vector_label inside Fig. 4.1
+    assert res["assets_count"] == 1
+    assert all("Aortic Arch" not in (c.get("title_en") or "") for c in manifest["callout_containers"])
+    vlabels = [u for u in batch["units"] if u["kind"] == "vector_label"]
+    assert any("Aortic Arch" in (u.get("en") or "") for u in vlabels)
+
+    # Explicit title-only Box 4.1 fallback must be properly HTML-escaped
+    box_units = [u for u in batch["units"] if u["kind"] == "callout_box"]
+    assert len(box_units) == 1
+    assert "&lt;Alpha &amp; Beta&gt;" in (box_units[0]["en"] or "")
+
+
+def test_single_column_prose_page_does_not_clip_opposite_column_figure(tmp_path: Path) -> None:
+    """Review Finding 5: body prose on left column only must not clip wide figure in right column."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Wide right-column artwork spanning x=320..560
+    d.rectangle((320, 74, 560, 216), fill=(0xD8, 0xE6, 0xF5), outline=(0x20, 0x44, 0x89), width=2)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "one_side_prose_fig.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        # Body prose ONLY in the left column (x=54..285)
+        for row_i in range(8):
+            p.insert_text((54, 100 + row_i * 14), "Left column body prose only on this page.", fontsize=10.1, fontname="helv")
+        # Short caption in right column (ends around x=420, much narrower than the 320..560 artwork)
+        p.insert_text((322, 236), "Fig. 4.2 Short title.", fontsize=8.5, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "one_side_prose_fig")
+    out_dir = tmp_path / "out"
+    res = analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+
+    assert res["assets_count"] == 1
+    bbox = manifest["raw_extra"]["figures"][0]["bbox_pt"]
+    assert bbox[0] <= 325.0 and bbox[2] >= 555.0, f"Right-column figure was clipped: {bbox}"
+
+
+def test_stacked_same_column_figures_bind_exact_figure_refs_without_stealing(tmp_path: Path) -> None:
+    """Review Finding 6: stacked figures bind via caption_rect and unmatched caption never steals."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Top figure artwork (y=66..190) and middle figure artwork (y=260..380) in right column; NO artwork for bottom Fig 4.5
+    d.rectangle((324, 68, 550, 188), fill=(0xEC, 0xD2, 0xC1), outline=(0x30, 0x30, 0x30), width=2)
+    d.rectangle((324, 262, 550, 380), fill=(0xD8, 0xE6, 0xF5), outline=(0x20, 0x44, 0x89), width=2)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "stacked_figs.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((54, 120), "Left column body prose discussing compliance.", fontsize=10.1, fontname="helv")
+        p.insert_text((322, 206), "Fig. 4.3 Top stacked figure caption.", fontsize=8.5, fontname="helv")
+        p.insert_text((322, 398), "Fig. 4.4 Middle stacked figure caption.", fontsize=8.5, fontname="helv")
+        # Third caption far below with blank white space above it (no artwork extracted)
+        p.insert_text((322, 620), "Fig. 4.5 Orphan caption with no artwork.", fontsize=8.5, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "stacked_figs")
+    out_dir = tmp_path / "out"
+    res = analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    assert res["assets_count"] == 2
+    caps = {
+        u["en"].split()[1]: u
+        for u in batch["units"]
+        if u["kind"] == "figure_caption"
+    }
+    assert set(caps.keys()) == {"4.3", "4.4", "4.5"}
+    ref_43 = caps["4.3"].get("figure_ref")
+    ref_44 = caps["4.4"].get("figure_ref")
+    assert ref_43 is not None and ref_44 is not None
+    assert ref_43["fig_id"] != ref_44["fig_id"]
+    assert ref_43["bbox_pt"][3] < caps["4.3"]["bbox_pt"][1]
+    assert ref_44["bbox_pt"][1] > caps["4.3"]["bbox_pt"][3]
+    assert ref_44["bbox_pt"][3] < caps["4.4"]["bbox_pt"][1]
+    assert caps["4.5"].get("figure_ref") is None
+
+
+def test_two_line_short_tail_chapter_title_merges_without_becoming_authors(tmp_path: Path) -> None:
+    """Review Finding 7: short wrapped 2nd line of page-1 chapter_title must stay chapter_title."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    Image.new("RGB", (pw, ph), color=(255, 255, 255)).save(bg, format="JPEG", quality=92)
+    pdf_path = tmp_path / "two_line_title.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        # Line 1 spans center; Line 2 is short (ends well before mid_x=306)
+        p.insert_text((110, 88), "CLINICAL CARDIAC AND", fontsize=31.9, fontname="helv")
+        p.insert_text((110, 124), "PHYSIOLOGY", fontsize=31.9, fontname="helv")
+        p.insert_text((110, 158), "Jane Doe, MD", fontsize=19.1, fontname="helv")
+        p.insert_text((54, 220), "Left column introductory paragraph text.", fontsize=10.1, fontname="helv")
+        p.insert_text((322, 220), "Right column introductory paragraph text.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "two_line_title")
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch05", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+    validate_book_ir(batch)
+
+    assert manifest["title_en"] == "CLINICAL CARDIAC AND PHYSIOLOGY"
+    titles = [u for u in batch["units"] if u["kind"] == "chapter_title"]
+    authors = [u for u in batch["units"] if u["kind"] == "chapter_authors"]
+    assert len(titles) == 1
+    assert titles[0]["en"] == "CLINICAL CARDIAC AND PHYSIOLOGY"
+    assert len(authors) == 1
+    assert authors[0]["en"] == "Jane Doe, MD"
+
+
+def test_shaded_table_header_row_preserves_wrapped_body_cells(tmp_path: Path) -> None:
+    """Review Finding 8: shaded table header row must not lock body_fill_rgb or shatter wrapped rows."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Dark green banner (y=66..86)
+    d.rectangle((54, 66, 558, 86), fill=(0x23, 0x54, 0x27))
+    # Darker shaded header row (y=86..112, #b0c8b2) -> distinct from lighter body tint (#ebf0ea)
+    d.rectangle((54, 86, 558, 112), fill=(0xB0, 0xC8, 0xB2))
+    # Light-tinted body rows (y=112..210, #ebf0ea) with ONE dark divider rule between body row 1 & 2 at y=160
+    d.rectangle((54, 112, 558, 210), fill=(0xEB, 0xF0, 0xEA))
+    d.line([(54, 160), (558, 160)], fill=(0x72, 0x90, 0x76), width=1)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "shaded_hdr_table.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((60, 80), "Table 4.6 Shaded Header Table", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        # Black header row text on shaded #b0c8b2
+        p.insert_text((62, 102), "Agent", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 102), "Clinical Notes", fontsize=8.8, fontname="helv")
+        # Body row 1 with 2 wrapped lines in col 1 (tight intra-cell vertical spacing ~1.0pt)
+        p.insert_text((62, 128), "Propofol", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 128), "Rapid induction agent that", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 139), "decreases systemic vascular", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 150), "resistance reliably.", fontsize=8.8, fontname="helv")
+        # Body row 2 below divider rule at y=160 with 2 wrapped lines
+        p.insert_text((62, 176), "Etomidate", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 176), "Preserves hemodynamic", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 187), "stability during induction.", fontsize=8.8, fontname="helv")
+        p.insert_text((54, 240), "Body prose continuing cleanly below table.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "shaded_hdr_table", columns=1)
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    tbl_units = [u for u in batch["units"] if u["kind"] == "table_rows"]
+    assert len(tbl_units) == 1
+    rows = tbl_units[0]["table"]["rows_en"]
+    assert len(rows) == 3, f"Expected 3 logical rows (header + 2 wrapped body rows), got {rows}"
+    assert rows[0] == ["Agent", "Clinical Notes"]
+    assert rows[1] == ["Propofol", "Rapid induction agent that decreases systemic vascular resistance reliably."]
+    assert rows[2] == ["Etomidate", "Preserves hemodynamic stability during induction."]
+
+
+def test_ignore_text_patterns_fullmatch_exceeds_80_chars_while_prose_protected(tmp_path: Path) -> None:
+    """Review Finding 9: explicit >80-char fullmatch pattern strips boilerplate without hurting >80-char prose."""
+    long_disclaimer = (
+        "Downloaded for personal educational review only; unauthorized redistribution or commercial copying is strictly prohibited."
+    )
+    long_prose = (
+        "This clinical paragraph discusses unauthorized redistribution of blood volume during severe distributive shock in ICU patients."
+    )
+    assert len(long_disclaimer) > 80 and len(long_prose) > 80
+
+    pdf_path = tmp_path / "long_ignore.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=760, height=765)
+        p.insert_text((40, 140), long_disclaimer, fontsize=9.0, fontname="helv")
+        p.insert_text((40, 180), long_prose, fontsize=10.0, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(
+        pdf_path,
+        "long_ignore_test",
+        columns=1,
+        pw=760.0,
+        pdf_class="vector_born_digital",
+        tier1_policy={
+            "vector_fill_false": True,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+        ignore_text_patterns=[
+            r"Downloaded for personal educational review only;.*",
+            r"unauthorized redistribution",
+        ],
+    )
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch01", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    joined = " ".join(u.get("en") or "" for u in batch["units"])
+    assert "Downloaded for personal educational review only" not in joined
+    assert "This clinical paragraph discusses unauthorized redistribution of blood volume" in joined
+
+

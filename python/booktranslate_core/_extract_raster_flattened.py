@@ -40,6 +40,9 @@ from booktranslate_core._text_utils import (
 TABLE_BANNER_RE = re.compile(
     r"^(?:Table|TABLE)\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?(?:\s*[:.\u2013\u2014-](?:\s|$)|\s+[A-Z]|\s*$)"
 )
+TABLE_LABEL_ONLY_RE = re.compile(
+    r"^(?:Table|TABLE)\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?\s*[:.\u2013\u2014-]?\s*$"
+)
 BOX_BANNER_RE = re.compile(
     r"^(?:Box|BOX)\s+(?:[A-Z][.-]?)?\d+(?:[.-]\d+)?(?:\s*[:.\u2013\u2014-](?:\s|$)|\s+[A-Z]|\s*$)"
 )
@@ -189,6 +192,7 @@ def _row_tinted_stats(
     """Inspects one horizontal raster row across ``[x0_pt, x1_pt]``.
 
     Returns ``(tinted_fraction, avg_tinted_rgb, is_horizontal_rule)``.
+    ``is_horizontal_rule`` only flags darker divider rules (never lighter body tints).
     """
     py = max(0, min(ih - 1, int(round(y_pt * sy))))
     px0 = max(0, min(iw - 1, int(round((x0_pt + 3.0) * sx))))
@@ -204,14 +208,22 @@ def _row_tinted_stats(
     dark_all_cnt = 0
     rule_diff_cnt = 0
     sr = sg = sb = 0
+    ref_lum = _luminance(*ref_rgb) if ref_rgb is not None else 245.0
+    dark_rule_lum_cap = min(195.0, ref_lum - 14.0)
 
     for i in range(steps + 1):
         px = px0 + int((px1 - px0) * i / max(1, steps))
         off = (row_off + px) * 3
         r, g, b = buf[off], buf[off + 1], buf[off + 2]
-        if _luminance(r, g, b) < 200.0:
+        lum = _luminance(r, g, b)
+        if lum < dark_rule_lum_cap:
             dark_all_cnt += 1
-        if _is_tinted_px(r, g, b) and ref_rgb is not None and rgb_distance((r, g, b), ref_rgb) >= 24.0:
+        if (
+            _is_tinted_px(r, g, b)
+            and ref_rgb is not None
+            and rgb_distance((r, g, b), ref_rgb) >= 24.0
+            and lum <= ref_lum - 14.0
+        ):
             rule_diff_cnt += 1
         if _is_dark_neutral_ink(r, g, b):
             continue
@@ -238,6 +250,87 @@ def _row_tinted_stats(
         else None
     )
     return frac, avg_rgb, is_rule
+
+
+def _row_is_uniform_tint_band(
+    buf: bytes,
+    iw: int,
+    ih: int,
+    sx: float,
+    sy: float,
+    y_pt: float,
+    x0_pt: float,
+    x1_pt: float,
+) -> tuple[bool, tuple[int, int, int] | None]:
+    """Returns ``(True, avg_rgb)`` when row ``y_pt`` is a uniform flat non-white tint band.
+
+    Used to allow smooth transition from a shaded table header row into lighter tinted body rows
+    without accepting anti-aliased gray footnote text on a white background.
+    """
+    py = max(0, min(ih - 1, int(round(y_pt * sy))))
+    px0 = max(0, min(iw - 1, int(round((x0_pt + 3.0) * sx))))
+    px1 = max(0, min(iw - 1, int(round((x1_pt - 3.0) * sx))))
+    if px1 <= px0 + 4:
+        return False, None
+
+    steps = min(48, px1 - px0)
+    row_off = py * iw
+    samples: list[tuple[int, int, int]] = []
+    non_text = 0
+    for i in range(steps + 1):
+        px = px0 + int((px1 - px0) * i / max(1, steps))
+        off = (row_off + px) * 3
+        r, g, b = buf[off], buf[off + 1], buf[off + 2]
+        if _is_dark_neutral_ink(r, g, b):
+            continue
+        non_text += 1
+        if _is_tinted_px(r, g, b):
+            samples.append((r, g, b))
+
+    if non_text <= 0 or (len(samples) / float(non_text)) < 0.65:
+        return False, None
+    avg_rgb = (
+        int(round(sum(p[0] for p in samples) / len(samples))),
+        int(round(sum(p[1] for p in samples) / len(samples))),
+        int(round(sum(p[2] for p in samples) / len(samples))),
+    )
+    # Reject neutral gray anti-aliased text bands unless clearly bright pastel or chromatic
+    if _luminance(*avg_rgb) < 210.0 and (max(avg_rgb) - min(avg_rgb)) < 12:
+        return False, None
+    consistent = sum(1 for p in samples if rgb_distance(p, avg_rgb) <= 24.0)
+    if (consistent / float(len(samples))) < 0.72:
+        return False, None
+    return True, avg_rgb
+
+
+def _has_continuous_dark_banner(
+    buf: bytes,
+    iw: int,
+    ih: int,
+    sx: float,
+    sy: float,
+    y_pt: float,
+    x0_pt: float,
+    x1_pt: float,
+    banner_rgb: tuple[int, int, int] | None,
+) -> bool:
+    """Checks whether dark banner fill bridges the horizontal span ``[x0_pt, x1_pt]``."""
+    if x1_pt <= x0_pt + 2.0:
+        return True
+    cy = max(1, min(ih - 2, int(round(y_pt * sy))))
+    px0 = max(0, min(iw - 1, int(round(x0_pt * sx))))
+    px1 = max(0, min(iw - 1, int(round(x1_pt * sx))))
+    if px1 <= px0:
+        return True
+    steps = min(24, max(4, px1 - px0))
+    hits = 0
+    for i in range(steps + 1):
+        px = px0 + int((px1 - px0) * i / max(1, steps))
+        r, g, b = _px_rgb(buf, iw, ih, px, cy)
+        if _is_tinted_px(r, g, b) and _luminance(r, g, b) < 175.0:
+            if banner_rgb is None or rgb_distance((r, g, b), banner_rgb) <= 65.0:
+                hits += 1
+    return (hits / float(steps + 1)) >= 0.70
 
 
 def _scan_horizontal_fill(
@@ -358,6 +451,8 @@ def _detect_banners(
     sx: float,
     sy: float,
     page_1based: int,
+    columns: int,
+    mid_x: float,
     footer_y: float,
     callout_rules: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -395,6 +490,7 @@ def _detect_banners(
         is_tbl_match = bool(TABLE_BANNER_RE.match(plain))
         is_box_match = bool(BOX_BANNER_RE.match(plain))
         rule_match = _match_callout_rule(plain, callout_rules) if not is_tbl_match else None
+        is_explicit_callout = bool(is_box_match or rule_match is not None)
 
         kind: str | None = None
         if is_tbl_match:
@@ -404,7 +500,7 @@ def _detect_banners(
                 body_rgb, _ = _has_tinted_body_below(buf, iw, ih, sx, sy, r.y1, r.x0, r.x1, footer_y)
                 if body_rgb is not None:
                     kind = "table"
-        elif is_box_match or rule_match is not None:
+        elif is_explicit_callout:
             if is_white_fg or on_dark or on_tint:
                 kind = "callout"
         elif is_white_fg and on_dark and not FIG_CAPTION_RE.match(plain):
@@ -417,6 +513,7 @@ def _detect_banners(
         group_indices = [i]
         banner_rect = pymupdf.Rect(r)
         banner_rgb = bg_rgb
+        starter_left_col = columns == 2 and r.x1 <= mid_x + 4.0
 
         # Merge adjacent banner lines belonging to the same Table or Callout header
         if kind == "callout":
@@ -434,6 +531,15 @@ def _detect_banners(
                         continue
                     if banner_rgb is not None and o_bg is not None and rgb_distance(banner_rgb, o_bg) > 65.0:
                         continue
+                    if (
+                        columns == 2
+                        and banner_rect.x1 <= mid_x + 4.0
+                        and o_r.x0 >= mid_x - 4.0
+                        and not _has_continuous_dark_banner(
+                            buf, iw, ih, sx, sy, (banner_rect.y0 + banner_rect.y1) * 0.5, banner_rect.x1, o_r.x0, banner_rgb
+                        )
+                    ):
+                        continue
                     same_row = abs(o_r.y0 - banner_rect.y0) <= 5.0 and o_r.x0 >= banner_rect.x0 - 8.0 and o_r.x0 <= banner_rect.x1 + 36.0
                     next_row = (
                         -2.0 <= (o_r.y0 - banner_rect.y1) <= 14.0
@@ -447,7 +553,8 @@ def _detect_banners(
                         changed = True
         else:
             # Table banner: absorb either full-width white-on-dark banner continuations OR
-            # right-adjacent black title lines next to a dark Table X.Y pill (e.g. Miller's Basics)
+            # right-adjacent black title lines next to a short Table X.Y pill (e.g. Miller's Basics)
+            is_pill_starter = bool(TABLE_LABEL_ONLY_RE.match(plain)) or r.width <= 72.0
             title_anchor_x0: float | None = None
             title_y1 = banner_rect.y1
             changed = True
@@ -464,8 +571,23 @@ def _detect_banners(
                     o_white = is_near_white_hex(str(other.get("color_hex", "#000000")))
                     o_on_dark = o_bg is not None and _luminance(*o_bg) < 170.0 and o_dark_r >= 0.22
 
-                    # Pattern A: white-on-dark continuation line in full-width colored banner
-                    if o_white and o_on_dark and -2.0 <= (o_r.y0 - banner_rect.y1) <= 14.0 and o_r.x0 >= banner_rect.x0 - 12.0:
+                    # Pattern A: white-on-dark continuation line in colored banner (horizontally bounded)
+                    if (
+                        o_white
+                        and o_on_dark
+                        and -2.0 <= (o_r.y0 - banner_rect.y1) <= 14.0
+                        and o_r.x0 >= banner_rect.x0 - 12.0
+                        and o_r.x0 <= banner_rect.x1 + 48.0
+                    ):
+                        if (
+                            columns == 2
+                            and banner_rect.x1 <= mid_x + 4.0
+                            and o_r.x0 >= mid_x - 4.0
+                            and not _has_continuous_dark_banner(
+                                buf, iw, ih, sx, sy, (banner_rect.y0 + banner_rect.y1) * 0.5, banner_rect.x1, o_r.x0, banner_rgb
+                            )
+                        ):
+                            continue
                         if banner_rgb is None or o_bg is None or rgb_distance(banner_rgb, o_bg) <= 65.0:
                             consumed.add(j)
                             group_indices.append(j)
@@ -474,12 +596,15 @@ def _detect_banners(
                             changed = True
                             continue
 
-                    # Pattern B: black/colored title line immediately to the right of Table X.Y pill
+                    # Pattern B: black/colored title line immediately to the right of a short Table X.Y pill
+                    # Never jump across the 2-column gutter from a left-column starter into right-column prose!
                     if (
-                        abs(other["size"] - ln["size"]) <= 1.2
+                        is_pill_starter
+                        and abs(other["size"] - ln["size"]) <= 1.2
                         and o_tint_r < 0.35
                         and o_r.x0 >= r.x1 - 2.0
                         and o_r.x0 <= r.x1 + 32.0
+                        and not (starter_left_col and o_r.x0 >= mid_x - 4.0)
                         and (r.y0 - 10.0) <= o_r.y0 <= (r.y1 + 4.0)
                     ):
                         consumed.add(j)
@@ -493,7 +618,8 @@ def _detect_banners(
 
                     # Pattern B continuation: wrapped second line of right-adjacent title
                     if (
-                        title_anchor_x0 is not None
+                        is_pill_starter
+                        and title_anchor_x0 is not None
                         and abs(other["size"] - ln["size"]) <= 1.2
                         and o_tint_r < 0.35
                         and abs(o_r.x0 - title_anchor_x0) <= 6.0
@@ -517,6 +643,7 @@ def _detect_banners(
 
         banners.append({
             "kind": kind,
+            "is_explicit_callout": is_explicit_callout,
             "starter_idx": i,
             "line_indices": set(ordered_indices),
             "lines": banner_lines,
@@ -649,12 +776,14 @@ def _expand_banner_region(
             ):
                 stop_y = min(stop_y, lr.y0 - 2.0)
 
-    # Scan downwards row-by-row in the 72 DPI RGB buffer
+    # Scan downwards row-by-row in the 72 DPI RGB buffer, tracking all interior tint samples
+    # so a shaded header row never locks body_fill_rgb away from lighter body rows.
     seen_tint = False
     last_tinted_y = float(b_rect.y1)
     white_run = 0
     scan_start = int(round(b_rect.y1)) + 1
     scan_end = int(round(stop_y))
+    tinted_row_rgbs: list[tuple[int, tuple[int, int, int]]] = []
 
     for y in range(scan_start, scan_end + 1):
         frac, avg_rgb, is_rule = _row_tinted_stats(
@@ -667,18 +796,59 @@ def _expand_banner_region(
                     body_fill_rgb = avg_rgb
                 last_tinted_y = float(y)
                 white_run = 0
+                tinted_row_rgbs.append((y, avg_rgb))
             else:
                 white_run += 1
                 if white_run > 22:
                     break
         else:
-            if frac >= 0.45 or (is_rule and white_run <= 3):
+            if frac >= 0.45:
+                last_tinted_y = float(y)
+                white_run = 0
+                if avg_rgb is not None:
+                    tinted_row_rgbs.append((y, avg_rgb))
+            elif is_rule and white_run <= 3:
                 last_tinted_y = float(y)
                 white_run = 0
             else:
-                white_run += 1
-                if white_run > 16:
-                    break
+                # Allow transitioning from a shaded header row into a uniform lighter tinted body band
+                is_band, band_rgb = _row_is_uniform_tint_band(
+                    buf, iw, ih, sx, sy, float(y), band_x0, band_x1
+                )
+                if is_band and band_rgb is not None:
+                    body_fill_rgb = band_rgb
+                    last_tinted_y = float(y)
+                    white_run = 0
+                    tinted_row_rgbs.append((y, band_rgb))
+                else:
+                    white_run += 1
+                    if white_run > 16:
+                        break
+
+    # Update body_fill_rgb to the dominant interior tint across the table/box body rows
+    if tinted_row_rgbs:
+        span_h = max(1.0, last_tinted_y - float(b_rect.y1))
+        lower_cut = float(b_rect.y1) + span_h * 0.25
+        body_samples = [rgb for ry, rgb in tinted_row_rgbs if ry >= lower_cut] or [
+            rgb for _, rgb in tinted_row_rgbs
+        ]
+        q_counts: Counter[tuple[int, int, int]] = Counter(
+            ((r // 8) * 8, (g // 8) * 8, (b // 8) * 8) for r, g, b in body_samples
+        )
+        dom_q = q_counts.most_common(1)[0][0]
+        dom_members = [
+            rgb
+            for rgb in body_samples
+            if abs((rgb[0] // 8) * 8 - dom_q[0]) <= 8
+            and abs((rgb[1] // 8) * 8 - dom_q[1]) <= 8
+            and abs((rgb[2] // 8) * 8 - dom_q[2]) <= 8
+        ]
+        if dom_members:
+            body_fill_rgb = (
+                int(round(sum(p[0] for p in dom_members) / len(dom_members))),
+                int(round(sum(p[1] for p in dom_members) / len(dom_members))),
+                int(round(sum(p[2] for p in dom_members) / len(dom_members))),
+            )
 
     if seen_tint and last_tinted_y > b_rect.y1 + 6.0:
         box_y1 = min(stop_y, last_tinted_y + 2.0)
@@ -837,11 +1007,15 @@ def _reconstruct_flattened_table(
             1 for ln in band if is_non_black_color(str(ln.get("color_hex", "#000000")))
         )
         is_colored_header = non_black_cnt > 0 and non_black_cnt >= (len(band) * 0.5)
+        _, band_bg_rgb, _ = _row_tinted_stats(
+            buf, iw, ih, sx, sy, (band_y0 + band_y1) * 0.5, float(body_rect.x0), float(body_rect.x1)
+        )
         band_metas.append({
             "col_map": col_map,
             "y0": band_y0,
             "y1": band_y1,
             "is_colored_header": is_colored_header,
+            "bg_rgb": band_bg_rgb,
         })
 
     # Estimate baseline intra-cell wrap gap from small consecutive gaps (< 2.4pt)
@@ -878,6 +1052,11 @@ def _reconstruct_flattened_table(
         v_gap = meta["y0"] - prev_meta["y1"]
 
         style_transition = prev_meta["is_colored_header"] != meta["is_colored_header"]
+        bg_transition = (
+            prev_meta["bg_rgb"] is not None
+            and meta["bg_rgb"] is not None
+            and rgb_distance(prev_meta["bg_rgb"], meta["bg_rgb"]) >= 24.0
+        )
         gap_break = v_gap >= max(2.6, intra_gap_ref + 2.0)
         wide_gap_break = v_gap >= 3.8
         rule_break = v_gap >= 1.8 and has_divider_rule(prev_meta["y1"], meta["y0"])
@@ -886,6 +1065,7 @@ def _reconstruct_flattened_table(
 
         starts_new_row = (
             style_transition
+            or bg_transition
             or rule_break
             or wide_gap_break
             or (gap_break and (col0_present or multi_col_present or k == 1))
@@ -941,10 +1121,20 @@ def _reconstruct_flattened_table(
         or "(cont" in first_row_lower
     )
 
+    # Align title_rect horizontally with body_rect so table_title and table_rows
+    # always share the same column / full-width band in order_page_items_by_bands.
+    aligned_title_rect = pymupdf.Rect(
+        float(body_rect.x0),
+        float(banner["banner_rect"].y0),
+        float(body_rect.x1),
+        float(banner["banner_rect"].y1),
+    )
+
     return {
         "rect": body_rect,
         "title_en": banner["title_html"],
-        "title_rect": banner["banner_rect"],
+        "title_rect": aligned_title_rect,
+        "raw_title_rect": banner["banner_rect"],
         "table": {
             "rows_en": rows_en,
             "rows_vi": None,
@@ -1074,11 +1264,14 @@ def _extract_flattened_figures(
     """Detects raster figures adjacent to ``Fig. X.Y`` captions and exports 300-DPI sRGB PNGs."""
     pw, ph = float(page.rect.width), float(page.rect.height)
 
-    # Estimate horizontal content margins from body-sized lines so outer page thumb-tabs are excluded
+    # Estimate horizontal content margins from body-sized lines so outer page thumb-tabs are excluded,
+    # while never collapsing to a single column when prose only occupies one side of the page.
     body_x0s = [float(ln["rect"].x0) for ln in content_lines if abs(ln["size"] - body_size) <= 1.2 and ln["rect"].x0 > 18.0]
     body_x1s = [float(ln["rect"].x1) for ln in content_lines if abs(ln["size"] - body_size) <= 1.2 and ln["rect"].x1 < pw - 18.0]
-    content_left = min(body_x0s) if body_x0s else 36.0
-    content_right = max(body_x1s) if body_x1s else (pw - 36.0)
+    raw_left = min(body_x0s) if body_x0s else 36.0
+    raw_right = max(body_x1s) if body_x1s else (pw - 36.0)
+    content_left = raw_left if raw_left < pw * 0.25 else 36.0
+    content_right = raw_right if raw_right > pw * 0.75 else (pw - 36.0)
 
     # 1. Identify caption blocks (not inside existing tables/callouts)
     caption_blocks: list[dict[str, Any]] = []
@@ -1256,6 +1449,7 @@ def _extract_flattened_figures(
             "asset_relpath": f"assets/{filename}",
             "asset_path": out_png,
             "rect": crop_rect,
+            "caption_rect": cap_rect,
             "page_1based": page_1based,
             "width_px": w_px,
             "height_px": h_px,
@@ -1299,6 +1493,8 @@ def extract_flattened_page_elements(
         sx=sx,
         sy=sy,
         page_1based=page_1based,
+        columns=columns,
+        mid_x=mid_x,
         footer_y=footer_y,
         callout_rules=callout_rules,
     )
@@ -1339,7 +1535,7 @@ def extract_flattened_page_elements(
             if tbl is not None:
                 tables.append(tbl)
                 reserved_rects.append(tbl["rect"])
-                reserved_rects.append(tbl["title_rect"])
+                reserved_rects.append(tbl.get("raw_title_rect") or tbl["title_rect"])
         else:
             banner_ids = banner["line_indices"]
             interior_body = [
@@ -1348,6 +1544,10 @@ def extract_flattened_page_elements(
                 if idx not in banner_ids and rect_overlap_ratio(ln["rect"], full_rect) >= 0.55
             ]
             ordered_body = _order_callout_body_lines(interior_body, full_rect, columns, mid_x)
+            # Generic white-on-dark labels (e.g., white text inside a dark diagram) must NOT
+            # create bogus body-less callout boxes unless a tinted callout body & interior lines exist.
+            if not banner.get("is_explicit_callout") and (not ordered_body or body_fill_rgb is None):
+                continue
             if not ordered_body and not banner["title_plain"]:
                 continue
             matched_rule = _match_callout_rule(
@@ -1367,6 +1567,7 @@ def extract_flattened_page_elements(
                     r"^Box\s+\d+(?:[.-]\d+)?\b"
                 ],
                 "title_en": banner["title_plain"],
+                "title_html": banner["title_html"],
                 "body_lines": ordered_body,
             })
             reserved_rects.append(full_rect)

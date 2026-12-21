@@ -6,6 +6,7 @@ Supports both ``vector_born_digital`` and ``flattened_raster_synthetic_fonts`` P
 from __future__ import annotations
 
 from collections import Counter
+import html
 from pathlib import Path
 import re
 import statistics
@@ -71,7 +72,7 @@ def _should_ignore_line(
     if not ignore_patterns:
         return False
     plain = ln["plain"].strip()
-    if not plain or len(plain) > 80:
+    if not plain:
         return False
 
     r = ln["rect"]
@@ -93,6 +94,8 @@ def _should_ignore_line(
             if len(plain) <= 3 and not near_margin and not is_wm_token:
                 continue
             return True
+        if len(plain) > 80:
+            continue
         m = pat.search(plain)
         if m is not None and (near_margin or is_wm_token):
             if len(m.group(0)) >= 4 or (len(plain) <= 6 and near_margin):
@@ -207,8 +210,10 @@ def _build_fixed_items(
             body_cb_lines = cb["body_lines"]
             if body_cb_lines:
                 cb_html = merge_html_lines([ln["html"] for ln in body_cb_lines])
+            elif cb.get("title_html"):
+                cb_html = str(cb["title_html"])
             elif title_en:
-                cb_html = str(title_en)
+                cb_html = html.escape(str(title_en), quote=False)
             else:
                 continue
         else:
@@ -485,22 +490,66 @@ def analyze_unit(
                 full_width_patterns=keep_en_patterns if is_flattened else None,
             )
 
-            for item in ordered_items:
-                if item["kind"] == "figure_caption" and raster_figs and "figure_ref" not in item:
+            if is_flattened and raster_figs:
+                # Pass 1: Bind captions directly to figures carrying matching caption_rect
+                claimed_fig_ids: set[str] = set()
+                for item in ordered_items:
+                    if item["kind"] != "figure_caption" or "figure_ref" in item:
+                        continue
                     cap_r = item["rect"]
-                    if is_flattened:
-                        nearest = min(raster_figs, key=lambda fg: _fig_caption_distance(fg, cap_r))
-                    else:
+                    best_fg: dict[str, Any] | None = None
+                    best_score = 0.0
+                    for fg in raster_figs:
+                        fg_cap = fg.get("caption_rect")
+                        if fg_cap is None or fg["fig_id"] in claimed_fig_ids:
+                            continue
+                        ov = max(
+                            rect_overlap_ratio(cap_r, fg_cap),
+                            rect_overlap_ratio(fg_cap, cap_r),
+                        )
+                        if ov >= 0.35 and ov > best_score:
+                            best_score = ov
+                            best_fg = fg
+                    if best_fg is not None:
+                        claimed_fig_ids.add(best_fg["fig_id"])
+                        item["figure_ref"] = {
+                            "fig_id": best_fg["fig_id"],
+                            "asset_relpath": best_fg["asset_relpath"],
+                            "page_1based": page_1based,
+                            "bbox_pt": rect_to_list(best_fg["rect"]),
+                        }
+
+                # Pass 2: Distance fallback (capped at <=120pt) only across unclaimed figures
+                for item in ordered_items:
+                    if item["kind"] != "figure_caption" or "figure_ref" in item:
+                        continue
+                    unclaimed = [fg for fg in raster_figs if fg["fig_id"] not in claimed_fig_ids]
+                    if not unclaimed:
+                        break
+                    cap_r = item["rect"]
+                    nearest = min(unclaimed, key=lambda fg: _fig_caption_distance(fg, cap_r))
+                    if _fig_caption_distance(nearest, cap_r) <= 120.0:
+                        claimed_fig_ids.add(nearest["fig_id"])
+                        item["figure_ref"] = {
+                            "fig_id": nearest["fig_id"],
+                            "asset_relpath": nearest["asset_relpath"],
+                            "page_1based": page_1based,
+                            "bbox_pt": rect_to_list(nearest["rect"]),
+                        }
+            else:
+                for item in ordered_items:
+                    if item["kind"] == "figure_caption" and raster_figs and "figure_ref" not in item:
+                        cap_r = item["rect"]
                         nearest = min(
                             raster_figs,
                             key=lambda fg: abs(fg["rect"].y1 - cap_r.y0) + abs(fg["rect"].x0 - cap_r.x0) * 0.25,
                         )
-                    item["figure_ref"] = {
-                        "fig_id": nearest["fig_id"],
-                        "asset_relpath": nearest["asset_relpath"],
-                        "page_1based": page_1based,
-                        "bbox_pt": rect_to_list(nearest["rect"]),
-                    }
+                        item["figure_ref"] = {
+                            "fig_id": nearest["fig_id"],
+                            "asset_relpath": nearest["asset_relpath"],
+                            "page_1based": page_1based,
+                            "bbox_pt": rect_to_list(nearest["rect"]),
+                        }
 
             for item in ordered_items:
                 plain = strip_tags(item["en"]) if item.get("en") else ""
