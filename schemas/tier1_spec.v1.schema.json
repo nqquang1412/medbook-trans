@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/tier1_spec.v1.schema.json",
+  "title": "MedBook Studio Tier-1 Figure Localization Spec v1",
+  "description": "Discriminated union specifying Tier-1 figure localization for either born-digital PDF vector sources (pdf_vector, fill=null allowed, html_vi allowed) or standalone raster PNG assets (raster_png, fill=null forbidden).",
+  "oneOf": [
+    { "$ref": "#/$defs/PdfVectorTier1Spec" },
+    { "$ref": "#/$defs/RasterPngTier1Spec" }
+  ],
+  "$defs": {
+    "BBox4": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "Bounding box [x0, y0, x1, y1] in the active coord_mode coordinate system."
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "LabelDir": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["ltr", "rtl", "ttb", "btt", "horizontal", "vertical"]
+        },
+        {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        { "type": "null" }
+      ],
+      "description": "Text writing direction as semantic token or PyMuPDF unit vector [dx, dy]."
+    },
+    "LabelAlign": {
+      "type": "string",
+      "enum": ["left", "center", "right", "justify"]
+    },
+    "PdfVectorFill": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/HexColor" },
+        { "type": "string", "pattern": "^shape_flat:#[0-9a-fA-F]{6}$" },
+        {
+          "type": "string",
+          "enum": [
+            "shape_vgrad",
+            "shape_vgrad_dark",
+            "auto_vgrad",
+            "auto_vgrad_dark"
+          ]
+        }
+      ],
+      "description": "Vector redaction fill strategy: null invokes non-destructive fill=False (PDF_REDACT_LINE_ART_NONE)."
+    },
+    "RasterPngFill": {
+      "oneOf": [
+        { "$ref": "#/$defs/HexColor" },
+        {
+          "type": "string",
+          "enum": ["auto", "sample", "auto_vgrad", "none"]
+        }
+      ],
+      "description": "Raster redaction fill strategy. null is strictly forbidden on raster_png sources."
+    },
+    "PdfVectorSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "pdf_path", "page_1based", "crop_rect_pt"],
+      "properties": {
+        "type": { "const": "pdf_vector" },
+        "pdf_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative or absolute path to the source vector PDF."
+        },
+        "page_1based": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based page number in pdf_path."
+        },
+        "crop_rect_pt": {
+          "$ref": "#/$defs/BBox4",
+          "description": "Crop rectangle [x0, y0, x1, y1] in PDF points."
+        }
+      }
+    },
+    "RasterPngSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "asset_relpath"],
+      "properties": {
+        "type": { "const": "raster_png" },
+        "asset_relpath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative or absolute path to the base raster PNG image."
+        }
+      }
+    },
+    "PdfVectorLabel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "bbox", "text_vi", "fill"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "bbox": { "$ref": "#/$defs/BBox4" },
+        "redact_bbox": {
+          "oneOf": [
+            { "$ref": "#/$defs/BBox4" },
+            { "type": "null" }
+          ]
+        },
+        "redact_bboxes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BBox4" }
+        },
+        "text_vi": { "type": "string" },
+        "html_vi": {
+          "type": ["string", "null"],
+          "description": "Optional rich HTML snippet rendered via insert_htmlbox (pdf_vector mode only)."
+        },
+        "fill": { "$ref": "#/$defs/PdfVectorFill" },
+        "size_vi": { "type": "number", "exclusiveMinimum": 0 },
+        "pad": { "type": "number", "minimum": 0 },
+        "angle": { "type": "number", "minimum": -360, "maximum": 360 },
+        "dir": { "$ref": "#/$defs/LabelDir" },
+        "align": { "$ref": "#/$defs/LabelAlign" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "color": { "$ref": "#/$defs/HexColor" },
+        "family": { "type": "string", "minLength": 1 },
+        "max_width": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+      }
+    },
+    "RasterPngLabel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "bbox", "text_vi", "fill"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "bbox": { "$ref": "#/$defs/BBox4" },
+        "redact_bbox": {
+          "oneOf": [
+            { "$ref": "#/$defs/BBox4" },
+            { "type": "null" }
+          ]
+        },
+        "redact_bboxes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BBox4" }
+        },
+        "text_vi": { "type": "string" },
+        "fill": { "$ref": "#/$defs/RasterPngFill" },
+        "size_vi": { "type": "number", "exclusiveMinimum": 0 },
+        "pad": { "type": "number", "minimum": 0 },
+        "angle": { "type": "number", "minimum": -360, "maximum": 360 },
+        "dir": { "$ref": "#/$defs/LabelDir" },
+        "align": { "$ref": "#/$defs/LabelAlign" },
+        "bold": { "type": "boolean" },
+        "italic": { "type": "boolean" },
+        "color": { "$ref": "#/$defs/HexColor" },
+        "family": { "type": "string", "minLength": 1 },
+        "max_width": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+      }
+    },
+    "PdfVectorTier1Spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "fig_id", "source", "coord_mode", "target_dpi", "labels"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "fig_id": { "type": "string", "minLength": 1 },
+        "source": { "$ref": "#/$defs/PdfVectorSource" },
+        "coord_mode": { "const": "pdf_pt" },
+        "target_dpi": { "type": "integer", "minimum": 72, "maximum": 1200 },
+        "labels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PdfVectorLabel" }
+        },
+        "out_relpath": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string" },
+        "raw_extra": { "type": "object" }
+      }
+    },
+    "RasterPngTier1Spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "fig_id", "source", "coord_mode", "target_dpi", "labels"],
+      "properties": {
+        "schema_version": { "const": "1.0" },
+        "fig_id": { "type": "string", "minLength": 1 },
+        "source": { "$ref": "#/$defs/RasterPngSource" },
+        "coord_mode": {
+          "type": "string",
+          "enum": ["px", "norm"]
+        },
+        "target_dpi": { "type": "integer", "minimum": 72, "maximum": 1200 },
+        "labels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RasterPngLabel" }
+        },
+        "out_relpath": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string" },
+        "raw_extra": { "type": "object" }
+      }
+    }
+  }
+}

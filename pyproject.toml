@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "booktranslate-core"
+version = "0.1.0"
+description = "MedBook Studio unified medical textbook translation and publishing engine"
+requires-python = ">=3.12"
+dependencies = [
+    "pymupdf>=1.28",
+    "pillow>=12.0",
+    "jsonschema>=4.23",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

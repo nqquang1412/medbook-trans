@@ -1,0 +1,26 @@
+# MedBook Studio runtime state & local caches
+.data/
+.superpowers/
+
+# Rust / Cargo
+target/
+
+# Node / Frontend / Tauri build outputs
+node_modules/
+dist/
+**/src-tauri/gen/schemas/
+
+# Python environments & caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Never commit multi-GB books, built deliverables, or SQLite DBs
+*.pdf
+*.epub
+*.db
+*.db-wal
+*.db-shm

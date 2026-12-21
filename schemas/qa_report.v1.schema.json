@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/qa_report.v1.schema.json",
+  "title": "MedBook Studio QA Report v1",
+  "description": "Structured Layer-1 medical translation QA and deliverable quality-gate audit report.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "status",
+    "errors_count",
+    "warnings_count",
+    "missing_vi",
+    "findings",
+    "stats"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Schema contract version."
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target identifier (batch filename, unit slug, deliverable path, or book_id)."
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["batch", "unit", "book", "deliverable"],
+      "description": "Granularity of the QA run."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["PASS", "FAIL"],
+      "description": "Overall gate outcome. PASS requires zero errors and passing medical quality invariants."
+    },
+    "errors_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total number of error-severity findings."
+    },
+    "warnings_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total number of warning-severity findings."
+    },
+    "missing_vi": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of untranslated or missing Vietnamese units/cells."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/QaFinding"
+      },
+      "description": "Structured list of QA diagnostics."
+    },
+    "stats": {
+      "$ref": "#/$defs/QaStats"
+    },
+    "gates": {
+      "$ref": "#/$defs/QualityGates",
+      "description": "Canonical medical publishing quality-gate counters and booleans."
+    },
+    "checked_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Optional UTC ISO-8601 timestamp when QA was executed."
+    }
+  },
+  "$defs": {
+    "QaFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uid", "severity", "code", "message", "field_path"],
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Unit UID associated with the finding (or scope token such as 'UID_COVERAGE')."
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning", "info"]
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Machine-readable diagnostic code (e.g., BANNED_TERM, CRITICAL_UNIT_SWAP, DECIMAL_DOT, SPLIT_MISMATCH, NOTO_FONT)."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable explanation of the violation."
+        },
+        "field_path": {
+          "type": ["string", "null"],
+          "description": "JSON field path to the offending value (e.g., 'units[0].vi'), or null for file-level findings."
+        }
+      }
+    },
+    "QaStats": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "units": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "splits_verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "en_words": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vi_words": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vi_to_en_ratio": {
+          "type": "number",
+          "minimum": 0
+        },
+        "pages": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "QualityGates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["qa_errors", "qa_warnings", "missing_vi"],
+      "description": "Exact medical publishing invariants enforced before release.",
+      "properties": {
+        "qa_errors": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Layer-1 QA error count (release target: 0)."
+        },
+        "qa_warnings": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Layer-1 QA warning count (release target: 0)."
+        },
+        "missing_vi": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Untranslated unit count (release target: 0)."
+        },
+        "noto_fonts": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Embedded Noto fallback font count in rendered PDFs/figures (release target: 0)."
+        },
+        "roundtrip_vi_ok": {
+          "type": "boolean",
+          "description": "True when Vietnamese CMap text extraction round-trips cleanly (release target: true)."
+        },
+        "cmyk_images": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Count of DeviceCMYK raster assets remaining (release target: 0)."
+        },
+        "jpx_remaining": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Count of untranscoded /JPXDecode images remaining (release target: 0)."
+        },
+        "epub_xml_ok": {
+          "type": "boolean",
+          "description": "True when EPUB 3 XHTML/OPF/NCX passes strict XML validation (release target: true)."
+        }
+      }
+    }
+  }
+}

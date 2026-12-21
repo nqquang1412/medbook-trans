@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://medbook-studio.local/schemas/worker_rpc.v1.schema.json",
+  "title": "MedBook Studio Python Worker NDJSON-RPC 2.0 Envelope v1",
+  "description": "Discriminated NDJSON-RPC 2.0 message envelopes exchanged between Rust medbook-core and the Python booktranslate_core worker over UTF-8 stdio.",
+  "oneOf": [
+    { "$ref": "#/$defs/Request" },
+    { "$ref": "#/$defs/ProgressEvent" },
+    { "$ref": "#/$defs/Response" },
+    { "$ref": "#/$defs/Error" },
+    { "$ref": "#/$defs/CancelRequest" }
+  ],
+  "$defs": {
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "method", "params"],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "type": {
+          "const": "request"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique request / job correlation identifier."
+        },
+        "method": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "Snake-case RPC method name handled by worker_main.py.",
+          "examples": [
+            "ping",
+            "shutdown",
+            "echo_utf8",
+            "test_slow_progress",
+            "inspect_pdf",
+            "split_book",
+            "analyze_unit",
+            "render_pdf_page_preview",
+            "render_tier1_figure",
+            "run_qa_layer1",
+            "build_unit",
+            "merge_book",
+            "generate_workflow",
+            "verify_golden_diff"
+          ]
+        },
+        "params": {
+          "type": "object",
+          "description": "Named parameters object for the invoked RPC method."
+        }
+      }
+    },
+    "ProgressEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "job_id", "pct", "stage", "message"],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "type": {
+          "const": "progress"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Correlation ID matching the active Request.id."
+        },
+        "pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Completion percentage in [0, 100]."
+        },
+        "stage": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Pipeline stage identifier (e.g., analyze, tier1, render_1to1, render_reflow, render_epub, qa)."
+        },
+        "message": {
+          "type": "string",
+          "description": "Human-readable UTF-8 progress update."
+        }
+      }
+    },
+    "Response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "result"],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "type": {
+          "const": "response"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Correlation ID matching Request.id."
+        },
+        "result": {
+          "description": "Arbitrary JSON result value returned on RPC success."
+        }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "code", "message"],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "type": {
+          "const": "error"
+        },
+        "id": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" }
+          ],
+          "description": "Correlation ID matching Request.id, or null for frame-level parse errors."
+        },
+        "code": {
+          "type": "integer",
+          "description": "JSON-RPC 2.0 integer error code (-32700 parse, -32601 method not found, -32602 invalid params, -32603 internal, -32800 cancelled)."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable error description."
+        },
+        "data": {
+          "description": "Optional structured diagnostic payload (e.g., traceback, job_id, validation details)."
+        }
+      }
+    },
+    "CancelRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "job_id"],
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "type": {
+          "const": "cancel"
+        },
+        "job_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identifier of the in-flight Request.id to cancel cooperatively."
+        }
+      }
+    }
+  }
+}
