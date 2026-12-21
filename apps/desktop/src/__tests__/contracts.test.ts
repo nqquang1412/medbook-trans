@@ -335,4 +335,167 @@ describe("MedBook Studio TS contracts", () => {
     expect(mockListen).toHaveBeenCalledWith(TAURI_EVENTS.jobProgress, expect.any(Function));
     expect(unlisten).toBe(unlistenSpy);
   });
+
+  it("forwards all 13 Phase 2 IPC commands with exact snake_case payload keys via createTauriApi", async () => {
+    const api = createTauriApi();
+
+    const profile: BookProfileV1 = {
+      schema_version: "1.0",
+      book_id: "millers_basics_8e",
+      title_en: "Miller's Basics of Anesthesia 8e",
+      title_vi: "Gây mê Cơ bản Miller 8e",
+      source_pdf: "D:/BookTranslate/Millers_Basics_8e.pdf",
+      pdf_class: "flattened_raster_synthetic_fonts",
+      publisher_preset: "elsevier",
+      language_variant: "us",
+      geometry: {
+        page_size_pt: [576, 756],
+        columns: 2,
+        recto_verso_offset_pt: 0,
+        page_number_offset: 0,
+      },
+      deliverables: ["pdf_reflow_a4", "epub3"],
+      tier1_policy: {
+        vector_fill_false: false,
+        raster_default_dpi: 300,
+        force_srgb: true,
+        transcode_jpx: true,
+      },
+    };
+    const term: GlossaryTerm = {
+      id: "t-1",
+      layer: "global",
+      scope_key: "",
+      entry_kind: "core_term",
+      en: "regional anesthesia",
+      vi: "gây tê vùng",
+      specialty: "GMHS",
+      lock_level: "locked",
+      forbidden: [],
+      context_warn: [],
+      note: null,
+      source_ref: null,
+      updated_at: "2026-12-21T00:00:00Z",
+    };
+    const filter: GlossaryQueryFilter = {
+      query: "gây tê",
+      layer: "global",
+      limit: 50,
+      offset: 0,
+    };
+    const apiSpec: ExternalApiJobSpec = {
+      book_id: "millers_basics_8e",
+      unit_slugs: ["ch01"],
+      concurrency: 4,
+      mode: "translate",
+      overwrite_existing: false,
+    };
+    const apiConfig: ExternalApiConfig = {
+      provider: "openai_compatible",
+      base_url: "https://api.example.com/v1",
+      model: "gpt-4o-mini",
+      api_key: "sk-test",
+      input_cost_per_1m_usd: 0.15,
+      output_cost_per_1m_usd: 0.6,
+      timeout_secs: 60,
+      max_retries: 2,
+    };
+
+    mockInvoke.mockResolvedValue({ ok: true });
+
+    await api.inspectPdf("D:/BookTranslate/Millers_Basics_8e.pdf", 24);
+    expect(mockInvoke).toHaveBeenLastCalledWith("inspect_pdf", {
+      pdf_path: "D:/BookTranslate/Millers_Basics_8e.pdf",
+      sample_pages: 24,
+    });
+
+    await api.inspectPdf("D:/BookTranslate/Millers_Basics_8e.pdf");
+    expect(mockInvoke).toHaveBeenLastCalledWith("inspect_pdf", {
+      pdf_path: "D:/BookTranslate/Millers_Basics_8e.pdf",
+      sample_pages: null,
+    });
+
+    await api.saveBookProfile(profile, true);
+    expect(mockInvoke).toHaveBeenLastCalledWith("save_book_profile", {
+      profile,
+      overwrite: true,
+    });
+
+    await api.runWizardPilot(
+      "millers_basics_8e",
+      "D:/BookTranslate/Millers_Basics_8e.pdf",
+      "ch02"
+    );
+    expect(mockInvoke).toHaveBeenLastCalledWith("run_wizard_pilot", {
+      book_id: "millers_basics_8e",
+      pdf_path: "D:/BookTranslate/Millers_Basics_8e.pdf",
+      pilot_slug: "ch02",
+    });
+
+    await api.runWizardPilot("millers_basics_8e", "D:/BookTranslate/Millers_Basics_8e.pdf");
+    expect(mockInvoke).toHaveBeenLastCalledWith("run_wizard_pilot", {
+      book_id: "millers_basics_8e",
+      pdf_path: "D:/BookTranslate/Millers_Basics_8e.pdf",
+      pilot_slug: null,
+    });
+
+    await api.importGlossaryWorkspace();
+    expect(mockInvoke).toHaveBeenLastCalledWith("import_glossary_workspace");
+
+    await api.queryGlossaryTerms(filter);
+    expect(mockInvoke).toHaveBeenLastCalledWith("query_glossary_terms", { filter });
+
+    await api.upsertGlossaryTerm(term);
+    expect(mockInvoke).toHaveBeenLastCalledWith("upsert_glossary_term", { term });
+
+    await api.deleteGlossaryTerm("t-1");
+    expect(mockInvoke).toHaveBeenLastCalledWith("delete_glossary_term", { id: "t-1" });
+
+    await api.listGlossaryConflicts(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith("list_glossary_conflicts", {
+      unresolved_only: true,
+    });
+
+    await api.resolveGlossaryConflict(
+      "c-1",
+      "regional_valid",
+      "UK vs US drug convention"
+    );
+    expect(mockInvoke).toHaveBeenLastCalledWith("resolve_glossary_conflict", {
+      id: "c-1",
+      resolution: "regional_valid",
+      note: "UK vs US drug convention",
+    });
+
+    await api.testGlossaryQaSample(
+      "Give adrenaline.",
+      "Dùng adrenaline.",
+      "uk",
+      "oxford_5th"
+    );
+    expect(mockInvoke).toHaveBeenLastCalledWith("test_glossary_qa_sample", {
+      en_text: "Give adrenaline.",
+      vi_text: "Dùng adrenaline.",
+      language_variant: "uk",
+      book_id: "oxford_5th",
+    });
+
+    await api.publishGlossary(false);
+    expect(mockInvoke).toHaveBeenLastCalledWith("publish_glossary", {
+      include_books: false,
+    });
+
+    await api.estimateExternalApiJob(apiSpec, apiConfig);
+    expect(mockInvoke).toHaveBeenLastCalledWith("estimate_external_api_job", {
+      spec: apiSpec,
+      config: apiConfig,
+    });
+
+    await api.runExternalApiJob(apiSpec, apiConfig, "sha256-deadbeef");
+    expect(mockInvoke).toHaveBeenLastCalledWith("run_external_api_job", {
+      spec: apiSpec,
+      config: apiConfig,
+      confirmation_hash: "sha256-deadbeef",
+    });
+  });
 });

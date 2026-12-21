@@ -1,5 +1,7 @@
 pub mod commands;
+pub mod commands_phase2;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -28,6 +30,7 @@ pub struct StudioState {
     pub db: Mutex<StudioDb>,
     pub worker: AsyncMutex<Option<Arc<WorkerClient>>>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
+    pub external_api_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     shutting_down: AtomicBool,
 }
 
@@ -45,6 +48,7 @@ impl StudioState {
             db: Mutex::new(db),
             worker: AsyncMutex::new(None),
             watcher: Mutex::new(None),
+            external_api_cancels: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -107,10 +111,22 @@ impl StudioState {
             .cloned()
     }
 
-    /// Cleanly stops the filesystem watcher and terminates the Python worker process tree.
-    /// Prevents any late IPC call from spawning a new worker. Safe to invoke multiple times.
+    /// Returns `true` once [`Self::shutdown_all`] has begun.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Cleanly stops the filesystem watcher, cancels in-flight External API jobs, and terminates
+    /// the Python worker process tree. Prevents any late IPC call from spawning a new worker.
+    /// Safe to invoke multiple times.
     pub async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(mut cancels) = self.external_api_cancels.lock() {
+            for flag in cancels.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            cancels.clear();
+        }
         if let Ok(mut guard) = self.watcher.lock() {
             let _ = guard.take();
         }
@@ -446,6 +462,14 @@ pub(crate) fn reject_unc_or_device_path(raw: &str) -> Result<(), String> {
     {
         return Err("UNC / network paths are forbidden".to_string());
     }
+    // Block Windows drive-relative paths (`D:foo.pdf`, `C:`) where byte 2 is neither `/` nor `\`.
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() < 3 || !matches!(bytes[2], b'/' | b'\\'))
+    {
+        return Err("Windows drive-relative paths are forbidden".to_string());
+    }
     // Block Windows NTFS Alternate Data Streams (`foo.png:stream`, `foo.png::$DATA`) and stray colons.
     // The only permitted colon is a leading ASCII drive prefix (`D:\...` or `D:/...`).
     for (idx, &b) in bytes.iter().enumerate() {
@@ -708,6 +732,19 @@ pub fn run() {
             commands::merge_book,
             commands::cancel_job,
             commands::generate_antigravity_pack,
+            commands_phase2::inspect_pdf,
+            commands_phase2::save_book_profile,
+            commands_phase2::run_wizard_pilot,
+            commands_phase2::import_glossary_workspace,
+            commands_phase2::query_glossary_terms,
+            commands_phase2::upsert_glossary_term,
+            commands_phase2::delete_glossary_term,
+            commands_phase2::list_glossary_conflicts,
+            commands_phase2::resolve_glossary_conflict,
+            commands_phase2::test_glossary_qa_sample,
+            commands_phase2::publish_glossary,
+            commands_phase2::estimate_external_api_job,
+            commands_phase2::run_external_api_job,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MedBook Studio Tauri application");
@@ -935,7 +972,7 @@ mod tests {
         assert!(reject_unc_or_device_path("D:/BookTranslate/books/hadzic_3rd/output/ch01/assets/fig.png").is_ok());
         assert!(reject_unc_or_device_path("books/hadzic_3rd/output/ch01/assets/fig_1_1_vi.png").is_ok());
 
-        // NTFS ADS and stray colons must be strictly rejected
+        // NTFS ADS, Windows drive-relative paths, and stray colons must be strictly rejected
         for ads_path in [
             "foo.png:stream.png",
             "foo.png::$DATA",
@@ -943,6 +980,8 @@ mod tests {
             r"D:\BookTranslate\studio\foo.png:stream.png",
             ":leading.png",
             "1:/not_a_drive.png",
+            "D:relative.png",
+            "C:",
         ] {
             assert!(
                 reject_unc_or_device_path(ads_path).is_err(),

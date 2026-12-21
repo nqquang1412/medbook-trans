@@ -826,6 +826,40 @@ export interface TauriApi {
   mergeBook(bookId: string, variants?: string[]): Promise<Record<string, unknown>>;
   cancelJob(jobId: string): Promise<void>;
   generateAntigravityPack(spec: AntigravityJobSpec): Promise<AntigravityLaunchPack>;
+  // Phase 2: PDF Wizard, 3-Layer Glossary Master, and Text-Only External API
+  inspectPdf(pdfPath: string, samplePages?: number): Promise<InspectPdfReport>;
+  saveBookProfile(profile: BookProfileV1, overwrite?: boolean): Promise<string>;
+  runWizardPilot(
+    bookId: string,
+    pdfPath: string,
+    pilotSlug?: string | null
+  ): Promise<WizardPilotResult>;
+  importGlossaryWorkspace(): Promise<GlossaryImportSummary>;
+  queryGlossaryTerms(filter: GlossaryQueryFilter): Promise<GlossaryPageResult>;
+  upsertGlossaryTerm(term: GlossaryTerm): Promise<GlossaryTerm>;
+  deleteGlossaryTerm(id: string): Promise<boolean>;
+  listGlossaryConflicts(unresolvedOnly?: boolean): Promise<GlossaryConflict[]>;
+  resolveGlossaryConflict(
+    id: string,
+    resolution: ConflictResolution,
+    note?: string | null
+  ): Promise<void>;
+  testGlossaryQaSample(
+    enText: string,
+    viText: string,
+    languageVariant: LanguageVariant,
+    bookId?: string | null
+  ): Promise<QaReport>;
+  publishGlossary(includeBooks?: boolean): Promise<GlossaryPublishResult>;
+  estimateExternalApiJob(
+    spec: ExternalApiJobSpec,
+    config: ExternalApiConfig
+  ): Promise<DryRunEstimate>;
+  runExternalApiJob(
+    spec: ExternalApiJobSpec,
+    config: ExternalApiConfig,
+    confirmationHash: string
+  ): Promise<ExternalApiRunResult>;
   onWorkspaceEvent(handler: (event: WorkspaceEvent) => void): Promise<() => void>;
   onJobProgress(handler: (event: JobProgressEvent) => void): Promise<() => void>;
 }

@@ -241,11 +241,21 @@ pub async fn run_qa_unit(
     validate_identifier(&book_id, "book_id")?;
     validate_identifier(&slug, "slug")?;
 
-    let params = json!({
-        "workspace_root": normalize_slashes(&state.workspace_root),
-        "book_id": book_id,
-        "slug": slug,
-    });
+    let mut params = Map::new();
+    params.insert(
+        "workspace_root".into(),
+        Value::String(normalize_slashes(&state.workspace_root)),
+    );
+    params.insert("book_id".into(), Value::String(book_id.clone()));
+    params.insert("slug".into(), Value::String(slug.clone()));
+
+    let variant =
+        crate::commands_phase2::infer_book_language_variant(&state.workspace_root, &book_id);
+    if let Some(snapshot_val) =
+        crate::commands_phase2::build_optional_qa_snapshot(&state, variant, Some(&book_id))?
+    {
+        params.insert("glossary_rules_snapshot".into(), snapshot_val);
+    }
 
     let report = run_worker_job_with_progress(
         &app,
@@ -253,7 +263,7 @@ pub async fn run_qa_unit(
         &book_id,
         Some(&slug),
         "run_qa_layer1",
-        params,
+        Value::Object(params),
     )
     .await?;
 
@@ -477,15 +487,33 @@ pub async fn merge_book(
     .await
 }
 
-/// 11. Cooperatively cancels an in-flight worker job by `job_id`.
+pub(crate) fn cancel_external_api_job_flag(state: &StudioState, job_id: &str) -> bool {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(guard) = state.external_api_cancels.lock() {
+        if let Some(flag) = guard.get(trimmed) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+    }
+    false
+}
+
+/// 11. Cooperatively cancels an in-flight External API or Python worker job by `job_id`.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn cancel_job(state: State<'_, StudioState>, job_id: String) -> Result<(), String> {
-    if job_id.trim().is_empty() {
+    let trimmed = job_id.trim();
+    if trimmed.is_empty() {
         return Err("job_id must not be empty".to_string());
+    }
+    if cancel_external_api_job_flag(&state, trimmed) {
+        return Ok(());
     }
     if let Some(worker) = state.get_existing_worker().await {
         worker
-            .cancel(job_id.trim())
+            .cancel(trimmed)
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -528,7 +556,7 @@ pub async fn generate_antigravity_pack(
 // Internal Helpers
 // ============================================================================
 
-async fn run_worker_job_with_progress(
+pub(crate) async fn run_worker_job_with_progress(
     app: &AppHandle,
     state: &StudioState,
     book_id: &str,
@@ -638,7 +666,7 @@ pub(crate) fn check_merge_book_profile(
     Ok(profile_path)
 }
 
-fn upsert_job_quietly(state: &StudioState, job: &JobRow) {
+pub(crate) fn upsert_job_quietly(state: &StudioState, job: &JobRow) {
     if let Ok(mut db) = state.db.lock() {
         let _ = db.upsert_job(job);
     }
@@ -1237,6 +1265,13 @@ fn read_fallback_qa_report(unit_dir: &Path) -> Option<Value> {
 }
 
 pub(crate) fn resolve_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
+    if let Ok(ws_pdf) = resolve_workspace_pdf_path(workspace_root, raw) {
+        return Ok(ws_pdf);
+    }
+    crate::commands_phase2::validate_external_pdf_path(workspace_root, raw)
+}
+
+fn resolve_workspace_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("pdf_path must not be empty".to_string());
@@ -1251,6 +1286,11 @@ pub(crate) fn resolve_pdf_path(workspace_root: &Path, raw: &str) -> Result<PathB
     let path = Path::new(trimmed);
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("pdf_path must not contain '..' path traversal".to_string());
+    }
+    if path.has_root() && !path.is_absolute() {
+        return Err(
+            "pdf_path must not be a drive-root-relative path without a drive letter".to_string(),
+        );
     }
     let ext_ok = path
         .extension()
@@ -1452,14 +1492,14 @@ fn recompute_unit_status_after_qa(unit: &UnitRow) -> &'static str {
     }
 }
 
-fn json_u32(val: &Value, key: &str) -> u32 {
+pub(crate) fn json_u32(val: &Value, key: &str) -> u32 {
     val.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
 }
 
-fn normalize_slashes(path: &Path) -> String {
+pub(crate) fn normalize_slashes(path: &Path) -> String {
     crate::strip_verbatim_prefix(path)
         .to_string_lossy()
         .replace('\\', "/")
@@ -1539,48 +1579,53 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pdf_path_enforces_workspace_containment_and_blocks_mixed_unc() {
+    fn resolve_pdf_path_allows_workspace_and_validated_external_pdf_while_blocking_unsafe_paths() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join("workspace");
-        let sibling_evil = tmp.path().join("workspace_evil");
         let outside = tmp.path().join("outside");
         let valid_pdf = ws.join("books/hadzic_3rd/raw/ch01.pdf");
 
         fs::create_dir_all(valid_pdf.parent().unwrap()).unwrap();
-        fs::create_dir_all(&sibling_evil).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
         fs::write(&valid_pdf, b"%PDF-1.7").unwrap();
-        let evil_pdf = sibling_evil.join("leak.pdf");
-        fs::write(&evil_pdf, b"%PDF-1.7").unwrap();
-        let outside_pdf = outside.join("secret.pdf");
+        let outside_pdf = outside.join("user_book.pdf");
         fs::write(&outside_pdf, b"%PDF-1.7").unwrap();
+        let outside_txt = outside.join("secret.txt");
+        fs::write(&outside_txt, b"plain text").unwrap();
 
         // Valid relative & absolute PDFs inside workspace succeed.
         assert!(resolve_pdf_path(&ws, "books/hadzic_3rd/raw/ch01.pdf").is_ok());
         assert!(resolve_pdf_path(&ws, &valid_pdf.to_string_lossy()).is_ok());
 
-        // Mixed-slash & standard UNC paths are rejected before canonicalization.
-        for unc in [
+        // Phase 2: Validated canonical external local .pdf is allowed for Wizard preview.
+        let ext_resolved = resolve_pdf_path(&ws, &outside_pdf.to_string_lossy()).unwrap();
+        assert!(ext_resolved.ends_with("user_book.pdf"));
+
+        // Mixed-slash UNC, standard UNC, drive-relative, ADS, traversal, and non-.pdf are strictly rejected.
+        for bad in [
             r"/\host/share/a.pdf",
             r"\/host\share\a.pdf",
             r"\\host\share\a.pdf",
             r"//host/share/a.pdf",
             r"\\?\UNC\host\share\a.pdf",
+            "D:relative.pdf",
+            r"D:\a.pdf:stream",
+            "../outside/user_book.pdf",
         ] {
-            let err = resolve_pdf_path(&ws, unc).unwrap_err();
+            let err = resolve_pdf_path(&ws, bad).unwrap_err();
             assert!(
-                err.contains("UNC") || err.contains("forbidden"),
-                "expected UNC rejection for {unc}, got: {err}"
+                err.contains("UNC")
+                    || err.contains("forbidden")
+                    || err.contains("traversal")
+                    || err.contains("drive-relative"),
+                "expected rejection for {bad}, got: {err}"
             );
         }
 
-        // Out-of-workspace and sibling-prefix PDFs are rejected strictly.
-        let err_out = resolve_pdf_path(&ws, &outside_pdf.to_string_lossy()).unwrap_err();
-        assert!(err_out.contains("workspace_root"), "unexpected: {err_out}");
-
-        let err_sib = resolve_pdf_path(&ws, &evil_pdf.to_string_lossy()).unwrap_err();
-        assert!(err_sib.contains("workspace_root"), "unexpected: {err_sib}");
+        // External non-PDF files are always rejected.
+        let err_txt = resolve_pdf_path(&ws, &outside_txt.to_string_lossy()).unwrap_err();
+        assert!(err_txt.contains(".pdf"), "unexpected: {err_txt}");
     }
 
     #[test]

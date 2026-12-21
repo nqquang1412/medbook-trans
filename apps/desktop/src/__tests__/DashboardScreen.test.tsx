@@ -146,6 +146,19 @@ function createMockApiHarness(): MockApiHarness {
     mergeBook: vi.fn().mockResolvedValue({ status: "ok", book_id: "hadzic_3rd" }),
     cancelJob: vi.fn().mockResolvedValue(undefined),
     generateAntigravityPack: vi.fn().mockResolvedValue(launchPack),
+    inspectPdf: vi.fn(),
+    saveBookProfile: vi.fn(),
+    runWizardPilot: vi.fn(),
+    importGlossaryWorkspace: vi.fn(),
+    queryGlossaryTerms: vi.fn(),
+    upsertGlossaryTerm: vi.fn(),
+    deleteGlossaryTerm: vi.fn(),
+    listGlossaryConflicts: vi.fn(),
+    resolveGlossaryConflict: vi.fn(),
+    testGlossaryQaSample: vi.fn(),
+    publishGlossary: vi.fn(),
+    estimateExternalApiJob: vi.fn(),
+    runExternalApiJob: vi.fn(),
     onWorkspaceEvent: vi.fn().mockImplementation(async (handler) => {
       workspaceHandler = handler;
       return unlistenWorkspace;

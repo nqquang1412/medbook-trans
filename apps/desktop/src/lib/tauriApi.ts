@@ -6,8 +6,22 @@ import {
   type AntigravityJobSpec,
   type AntigravityLaunchPack,
   type BatchIR,
+  type BookProfileV1,
   type BookRow,
+  type ConflictResolution,
+  type DryRunEstimate,
+  type ExternalApiConfig,
+  type ExternalApiJobSpec,
+  type ExternalApiRunResult,
+  type GlossaryConflict,
+  type GlossaryImportSummary,
+  type GlossaryPageResult,
+  type GlossaryPublishResult,
+  type GlossaryQueryFilter,
+  type GlossaryTerm,
+  type InspectPdfReport,
   type JobProgressEvent,
+  type LanguageVariant,
   type QaReport,
   type ScanSummary,
   type TauriApi,
@@ -16,6 +30,7 @@ import {
   type UnitRow,
   type UnitSidecarsIR,
   type UnitWorkspacePayload,
+  type WizardPilotResult,
   type WorkspaceEvent,
 } from "../types/contracts";
 
@@ -110,6 +125,114 @@ export function createTauriApi(): TauriApi {
     generateAntigravityPack(spec: AntigravityJobSpec): Promise<AntigravityLaunchPack> {
       return invoke<AntigravityLaunchPack>(TAURI_COMMANDS.generateAntigravityPack, {
         spec,
+      });
+    },
+
+    inspectPdf(pdfPath: string, samplePages?: number): Promise<InspectPdfReport> {
+      return invoke<InspectPdfReport>(TAURI_COMMANDS.inspectPdf, {
+        pdf_path: pdfPath,
+        sample_pages: samplePages ?? null,
+      });
+    },
+
+    saveBookProfile(profile: BookProfileV1, overwrite?: boolean): Promise<string> {
+      return invoke<string>(TAURI_COMMANDS.saveBookProfile, {
+        profile,
+        overwrite: overwrite ?? null,
+      });
+    },
+
+    runWizardPilot(
+      bookId: string,
+      pdfPath: string,
+      pilotSlug?: string | null
+    ): Promise<WizardPilotResult> {
+      return invoke<WizardPilotResult>(TAURI_COMMANDS.runWizardPilot, {
+        book_id: bookId,
+        pdf_path: pdfPath,
+        pilot_slug: pilotSlug ?? null,
+      });
+    },
+
+    importGlossaryWorkspace(): Promise<GlossaryImportSummary> {
+      return invoke<GlossaryImportSummary>(TAURI_COMMANDS.importGlossaryWorkspace);
+    },
+
+    queryGlossaryTerms(filter: GlossaryQueryFilter): Promise<GlossaryPageResult> {
+      return invoke<GlossaryPageResult>(TAURI_COMMANDS.queryGlossaryTerms, {
+        filter,
+      });
+    },
+
+    upsertGlossaryTerm(term: GlossaryTerm): Promise<GlossaryTerm> {
+      return invoke<GlossaryTerm>(TAURI_COMMANDS.upsertGlossaryTerm, {
+        term,
+      });
+    },
+
+    deleteGlossaryTerm(id: string): Promise<boolean> {
+      return invoke<boolean>(TAURI_COMMANDS.deleteGlossaryTerm, {
+        id,
+      });
+    },
+
+    listGlossaryConflicts(unresolvedOnly?: boolean): Promise<GlossaryConflict[]> {
+      return invoke<GlossaryConflict[]>(TAURI_COMMANDS.listGlossaryConflicts, {
+        unresolved_only: unresolvedOnly ?? null,
+      });
+    },
+
+    resolveGlossaryConflict(
+      id: string,
+      resolution: ConflictResolution,
+      note?: string | null
+    ): Promise<void> {
+      return invoke<void>(TAURI_COMMANDS.resolveGlossaryConflict, {
+        id,
+        resolution,
+        note: note ?? null,
+      });
+    },
+
+    testGlossaryQaSample(
+      enText: string,
+      viText: string,
+      languageVariant: LanguageVariant,
+      bookId?: string | null
+    ): Promise<QaReport> {
+      return invoke<QaReport>(TAURI_COMMANDS.testGlossaryQaSample, {
+        en_text: enText,
+        vi_text: viText,
+        language_variant: languageVariant,
+        book_id: bookId ?? null,
+      });
+    },
+
+    publishGlossary(includeBooks?: boolean): Promise<GlossaryPublishResult> {
+      return invoke<GlossaryPublishResult>(TAURI_COMMANDS.publishGlossary, {
+        include_books: includeBooks ?? null,
+      });
+    },
+
+    estimateExternalApiJob(
+      spec: ExternalApiJobSpec,
+      config: ExternalApiConfig
+    ): Promise<DryRunEstimate> {
+      return invoke<DryRunEstimate>(TAURI_COMMANDS.estimateExternalApiJob, {
+        spec,
+        config,
+      });
+    },
+
+    runExternalApiJob(
+      spec: ExternalApiJobSpec,
+      config: ExternalApiConfig,
+      confirmationHash: string
+    ): Promise<ExternalApiRunResult> {
+      return invoke<ExternalApiRunResult>(TAURI_COMMANDS.runExternalApiJob, {
+        spec,
+        config,
+        confirmation_hash: confirmationHash,
       });
     },
 
