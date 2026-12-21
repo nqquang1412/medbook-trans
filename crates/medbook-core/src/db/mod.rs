@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -69,6 +69,57 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_units_book_id ON units(book_id);
 CREATE INDEX IF NOT EXISTS idx_qa_runs_book_slug ON qa_runs(book_id, slug);
 CREATE INDEX IF NOT EXISTS idx_jobs_book_id ON jobs(book_id);
+"#;
+
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS glossary_terms (
+    id                TEXT PRIMARY KEY,
+    layer             TEXT NOT NULL,
+    scope_key         TEXT NOT NULL,
+    entry_kind        TEXT NOT NULL,
+    en                TEXT NOT NULL,
+    en_norm           TEXT NOT NULL,
+    vi                TEXT NOT NULL,
+    specialty         TEXT,
+    lock_level        TEXT NOT NULL,
+    forbidden_json    TEXT NOT NULL,
+    context_warn_json TEXT NOT NULL,
+    note              TEXT,
+    source_ref        TEXT,
+    sort_order        INTEGER NOT NULL DEFAULT 0,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS glossary_conflicts (
+    id          TEXT PRIMARY KEY,
+    en_norm     TEXT NOT NULL,
+    term_a_id   TEXT NOT NULL,
+    term_b_id   TEXT NOT NULL,
+    layer_a     TEXT NOT NULL,
+    scope_a     TEXT NOT NULL,
+    vi_a        TEXT NOT NULL,
+    layer_b     TEXT NOT NULL,
+    scope_b     TEXT NOT NULL,
+    vi_b        TEXT NOT NULL,
+    resolution  TEXT NOT NULL,
+    note        TEXT,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS glossary_meta (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_layer_scope
+    ON glossary_terms(layer, scope_key);
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_en_norm
+    ON glossary_terms(en_norm);
+CREATE INDEX IF NOT EXISTS idx_glossary_terms_entry_kind
+    ON glossary_terms(entry_kind);
+CREATE INDEX IF NOT EXISTS idx_glossary_conflicts_resolution
+    ON glossary_conflicts(resolution);
 "#;
 
 /// Indexed book metadata stored in the local MedBook Studio SQLite catalog.
@@ -156,22 +207,54 @@ impl StudioDb {
         Self::init_with_conn(conn)
     }
 
-    fn init_with_conn(conn: Connection) -> Result<Self> {
+    fn init_with_conn(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(MIGRATION_V1_SQL)?;
-        let existing_version: Option<i64> = conn
+        let existing_version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten()
+            .unwrap_or(0);
+        if existing_version < CURRENT_SCHEMA_VERSION {
+            let tx = conn.transaction()?;
+            let now = Utc::now().to_rfc3339();
+            if existing_version < 1 {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![1_i64, &now],
+                )?;
+            }
+            if existing_version < 2 {
+                tx.execute_batch(MIGRATION_V2_SQL)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![CURRENT_SCHEMA_VERSION, &now],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Returns the highest applied SQLite schema migration version.
+    pub fn schema_version(&self) -> Result<i64> {
+        let version: Option<i64> = self
+            .conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
                 row.get(0)
             })
             .optional()?
             .flatten();
-        if existing_version.unwrap_or(0) < CURRENT_SCHEMA_VERSION {
-            let now = Utc::now().to_rfc3339();
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, now],
-            )?;
-        }
-        Ok(Self { conn })
+        Ok(version.unwrap_or(0))
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Lists all indexed books sorted by `book_id`.
