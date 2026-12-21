@@ -142,6 +142,16 @@ impl ExternalApiConfig {
                 "base_url must include a valid host".into(),
             ));
         }
+        if parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(CoreError::Validation(
+                "base_url must not contain query strings, fragments, or embedded credentials"
+                    .into(),
+            ));
+        }
 
         let model = self.model.trim();
         if model.is_empty() {
@@ -265,16 +275,22 @@ pub struct TokenUsage {
 /// - Flattened raster tables (`table.is_raster_table == Some(true)`),
 /// - Image-only equations (`UnitKind::Equation` with empty/absent `en`),
 /// - Non-text units (empty/absent `en` and no live-text `table.rows_en`),
-/// - Any unit whose `en` text contains a `data:image/` URI payload.
+/// - Any unit whose `en` text or live table cells contain a `data:image/` URI payload.
 pub fn is_text_only_translatable(unit: &UnitIR) -> bool {
     let en_trimmed = unit.en.as_deref().map(str::trim).unwrap_or("");
-    if en_trimmed.to_ascii_lowercase().starts_with("data:image/") {
+    if en_trimmed.to_ascii_lowercase().contains("data:image/") {
         return false;
     }
     let has_en_text = !en_trimmed.is_empty();
 
     if let Some(table) = &unit.table {
         if table.is_raster_table == Some(true) {
+            return false;
+        }
+        if table.rows_en.iter().any(|row| {
+            row.iter()
+                .any(|cell| cell.to_ascii_lowercase().contains("data:image/"))
+        }) {
             return false;
         }
         let has_live_rows = table
@@ -675,14 +691,7 @@ impl ExternalApiProvider {
                         ))
                     })?;
 
-                let expected_splits = expected_split_markers(unit);
-                let actual_splits = vi_text.matches(SPLIT_MARKER).count();
-                if actual_splits != expected_splits {
-                    return Err(CoreError::Validation(format!(
-                        "Unit '{}' ||SPLIT|| marker mismatch: expected {}, got {}",
-                        unit.uid, expected_splits, actual_splits
-                    )));
-                }
+                validate_split_markers(&unit.uid, unit, vi_text)?;
                 unit.vi = Some(vi_text.to_string());
             }
 
@@ -1116,10 +1125,10 @@ impl ExternalApiProvider {
                 continue;
             }
 
-            let snippet = truncate_chars(&resp_text, MAX_ERROR_BODY_CHARS);
-            let redacted = self.redact_secret(&snippet);
+            let redacted = self.redact_secret(&resp_text);
+            let snippet = truncate_chars(&redacted, MAX_ERROR_BODY_CHARS);
             return Err(CoreError::WorkerProcess(format!(
-                "External API HTTP {status_code}: {redacted}"
+                "External API HTTP {status_code}: {snippet}"
             )));
         }
 
@@ -1591,7 +1600,7 @@ fn assert_text_only_json_payload(value: &Value) -> Result<()> {
             Ok(())
         }
         Value::String(s) => {
-            if s.trim().to_ascii_lowercase().starts_with("data:image/") {
+            if s.to_ascii_lowercase().contains("data:image/") {
                 return Err(CoreError::Validation(
                     "Refusing to send non-text-only payload containing data:image/ URI".into(),
                 ));
@@ -1636,19 +1645,34 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
 }
 
 fn expected_split_markers(unit: &UnitIR) -> usize {
-    let from_spec = unit
-        .split
-        .as_ref()
-        .map(|s| s.target_uids.len())
-        .unwrap_or(0);
-    if from_spec > 0 {
-        from_spec
+    if let Some(split) = &unit.split {
+        if split.target_uids.is_empty() {
+            1
+        } else {
+            split.target_uids.len()
+        }
     } else {
         unit.en
             .as_deref()
             .map(|en| en.matches(SPLIT_MARKER).count())
             .unwrap_or(0)
     }
+}
+
+fn validate_split_markers(uid: &str, unit: &UnitIR, vi_text: &str) -> Result<()> {
+    let expected_splits = expected_split_markers(unit);
+    let actual_splits = vi_text.matches(SPLIT_MARKER).count();
+    if actual_splits != expected_splits {
+        return Err(CoreError::Validation(format!(
+            "Unit '{uid}' ||SPLIT|| marker mismatch: expected {expected_splits}, got {actual_splits}"
+        )));
+    }
+    if expected_splits > 0 && vi_text.split(SPLIT_MARKER).any(|part| part.trim().is_empty()) {
+        return Err(CoreError::Validation(format!(
+            "Unit '{uid}' ||SPLIT|| has empty text on one side"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_table_rows_dimensions(
@@ -1795,8 +1819,7 @@ fn is_translated_batch_complete(
             else {
                 return false;
             };
-            let expected_splits = expected_split_markers(en_unit);
-            if vi_str.matches(SPLIT_MARKER).count() != expected_splits {
+            if validate_split_markers(&en_unit.uid, en_unit, vi_str).is_err() {
                 return false;
             }
         }

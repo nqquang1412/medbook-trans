@@ -1258,6 +1258,16 @@ fn config_validation_enforces_url_model_cost_timeout_and_api_key() {
     assert!(bad_url.validate().is_err());
     bad_url.base_url = "".into();
     assert!(bad_url.validate().is_err());
+    bad_url.base_url = "https://api.example.com/v1?key=leaked".into();
+    assert!(bad_url.validate().is_err());
+    bad_url.base_url = "https://api.example.com/v1#section".into();
+    assert!(bad_url.validate().is_err());
+    bad_url.base_url = "https://user:pass@api.example.com/v1".into();
+    assert!(bad_url.validate().is_err());
+    bad_url.base_url = "https://user@api.example.com/v1".into();
+    assert!(bad_url.validate().is_err());
+    bad_url.base_url = "https://:pass@api.example.com/v1".into();
+    assert!(bad_url.validate().is_err());
 
     let mut bad_model = base_config(
         ExternalApiProviderKind::OpenAiCompatible,
@@ -1501,4 +1511,280 @@ async fn translate_batch_rejects_split_mismatch_and_table_dimension_mismatch() {
         .await
         .unwrap_err();
     assert!(matches!(err_tbl, CoreError::Validation(_)));
+}
+
+#[tokio::test]
+async fn data_image_inline_and_table_cells_are_excluded_and_payload_guard_blocks_before_http() {
+    let tmp = TempDirGuard::new("medbook_extapi_data_image_guard");
+    let ws = tmp.path();
+
+    let clean_unit = make_text_unit("u_clean", "Propofol reduces ICP.", None);
+    let inline_img_unit = make_text_unit(
+        "u_inline_img",
+        r#"See diagram <img src="data:image/png;base64,iVBORw0KGgoAAAANS"> inline."#,
+        None,
+    );
+    let table_img_unit = make_live_table_unit(
+        "u_table_img",
+        vec![
+            vec!["Drug".into(), "Icon".into()],
+            vec![
+                "Fentanyl".into(),
+                "prefix DATA:IMAGE/JPEG;base64,/9j/4AAQ suffix".into(),
+            ],
+        ],
+        None,
+    );
+
+    assert!(is_text_only_translatable(&clean_unit));
+    assert!(!is_text_only_translatable(&inline_img_unit));
+    assert!(!is_text_only_translatable(&table_img_unit));
+
+    let b_en = make_batch(
+        "pilot_book",
+        "ch01",
+        1,
+        vec![clean_unit.clone(), inline_img_unit, table_img_unit],
+    );
+    write_canonical_batch(ws, "pilot_book", "ch01", "batch_01_en.json", &b_en);
+
+    let server = MockHttpServer::start(|_, _| {
+        MockResponse::with_status(
+            500,
+            "Internal Server Error",
+            r#"{"error":"must never receive data:image payload"}"#,
+        )
+    })
+    .await;
+
+    let provider = ExternalApiProvider::new(base_config(
+        ExternalApiProviderKind::OpenAiCompatible,
+        server.base_url.clone(),
+    ))
+    .unwrap();
+    let spec = ExternalApiJobSpec {
+        book_id: "pilot_book".into(),
+        unit_slugs: vec!["ch01".into()],
+        concurrency: 1,
+        mode: ExternalApiMode::Translate,
+        overwrite_existing: false,
+    };
+
+    let est = provider.estimate_dry_run(ws, &spec, "").unwrap();
+    assert_eq!(est.text_units_count, 1);
+    assert_eq!(
+        est.skipped_visual_units,
+        vec![
+            "ch01/u_inline_img".to_string(),
+            "ch01/u_table_img".to_string()
+        ]
+    );
+
+    // 1. Glossary hint containing embedded data:image/ must be blocked before sending any HTTP request
+    let err_hint = provider
+        .translate_batch(
+            &make_batch("pilot_book", "ch01", 1, vec![clean_unit]),
+            r#"term = <img src="data:image/png;base64,AAAA">"#,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_hint, CoreError::Validation(_)));
+
+    // 2. BlindReview with embedded data:image/ in translated `vi` must be blocked before any HTTP request
+    let review_batch = make_batch(
+        "pilot_book",
+        "ch01",
+        1,
+        vec![make_text_unit(
+            "u_rev",
+            "Clean English source text.",
+            Some(r#"Bản dịch chèn ảnh <img src="data:image/webp;base64,UklGR"> cấm."#),
+        )],
+    );
+    let err_rev = provider
+        .blind_review_batch(&review_batch, "", &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_rev, CoreError::Validation(_)));
+
+    assert_eq!(
+        server.count(),
+        0,
+        "mock server must receive ZERO HTTP requests when payload guard triggers"
+    );
+}
+
+#[tokio::test]
+async fn redacts_api_key_straddling_error_body_truncation_boundary() {
+    let secret = "sk-straddle-secret-9876543210";
+    let secret_prefix = &secret[..10];
+    // Place the secret directly across character index 500 (MAX_ERROR_BODY_CHARS)
+    let long_body = format!(
+        "{}{secret}{}",
+        "A".repeat(492),
+        "Z".repeat(80)
+    );
+
+    let server = MockHttpServer::start(move |_, _| {
+        MockResponse::with_status(401, "Unauthorized", long_body.clone())
+    })
+    .await;
+
+    let mut cfg = base_config(
+        ExternalApiProviderKind::OpenAiCompatible,
+        server.base_url.clone(),
+    );
+    cfg.api_key = Some(secret.into());
+    let provider = ExternalApiProvider::new(cfg).unwrap();
+
+    let batch = make_batch(
+        "pilot_book",
+        "ch01",
+        1,
+        vec![make_text_unit("u_01", "Verify oxygenation.", None)],
+    );
+    let err = provider
+        .translate_batch(&batch, "", &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    let err_str = err.to_string();
+    assert!(
+        !err_str.contains(secret),
+        "full api_key must never appear in error: {err_str}"
+    );
+    assert!(
+        !err_str.contains(secret_prefix),
+        "partial api_key prefix across truncation boundary must never leak: {err_str}"
+    );
+    assert!(
+        err_str.contains("[REDAC"),
+        "expected redaction marker near truncation boundary: {err_str}"
+    );
+}
+
+#[tokio::test]
+async fn split_validation_matches_qa_check_for_legacy_empty_target_uids_and_empty_sides() {
+    let tmp = TempDirGuard::new("medbook_extapi_split_qa_parity");
+    let ws = tmp.path();
+
+    // Legacy `split_needed: true` with empty `target_uids` and only `ratios` -> requires 1 ||SPLIT||
+    let legacy_ratios_only_split = UnitIR {
+        uid: "u_legacy_split".into(),
+        kind: UnitKind::Paragraph,
+        page_1based: 1,
+        bbox_pt: None,
+        en: Some("Cross-column continuation without explicit target_uids.".into()),
+        vi: None,
+        split: Some(SplitSpec {
+            target_uids: Vec::new(),
+            ratios: vec![0.6, 0.4],
+        }),
+        table: None,
+        figure_ref: None,
+        raw_extra: Map::new(),
+    };
+
+    let b_en = make_batch(
+        "pilot_book",
+        "ch01",
+        1,
+        vec![legacy_ratios_only_split.clone()],
+    );
+    write_canonical_batch(ws, "pilot_book", "ch01", "batch_01_en.json", &b_en);
+
+    // 1. Existing batch_01_vi.json missing ||SPLIT|| on ratios-only split is NOT complete -> must stay pending
+    let mut b_vi_missing_split = b_en.clone();
+    b_vi_missing_split.units[0].vi = Some("Bản dịch thiếu dấu phân tách.".into());
+    write_canonical_batch(
+        ws,
+        "pilot_book",
+        "ch01",
+        "batch_01_vi.json",
+        &b_vi_missing_split,
+    );
+
+    let spec = ExternalApiJobSpec {
+        book_id: "pilot_book".into(),
+        unit_slugs: vec!["ch01".into()],
+        concurrency: 1,
+        mode: ExternalApiMode::Translate,
+        overwrite_existing: false,
+    };
+
+    // Mock server rejects 0 markers or empty-side markers; verifies both
+    let server = MockHttpServer::start(|attempt, _| {
+        let vi = match attempt {
+            0 => "Thiếu dấu phân tách.",
+            1 => "||SPLIT|| Vế trái rỗng.",
+            2 => "Vế phải rỗng. ||SPLIT||   ",
+            _ => "Phần một đầy đủ. ||SPLIT|| Phần hai đầy đủ.",
+        };
+        let content = json!({
+            "translations": [{ "uid": "u_legacy_split", "vi": vi }]
+        })
+        .to_string();
+        MockResponse::ok_json(json!({
+            "choices": [{ "message": { "content": content } }],
+            "usage": { "prompt_tokens": 25, "completion_tokens": 15 }
+        }))
+    })
+    .await;
+
+    let provider = ExternalApiProvider::new(base_config(
+        ExternalApiProviderKind::OpenAiCompatible,
+        server.base_url.clone(),
+    ))
+    .unwrap();
+
+    let est_missing = provider.estimate_dry_run(ws, &spec, "").unwrap();
+    assert_eq!(est_missing.pending_batches, 1);
+    assert_eq!(est_missing.skipped_existing_batches, 0);
+
+    // 2. Existing batch_01_vi.json with empty text on one side of ||SPLIT|| is NOT complete -> must stay pending
+    let mut b_vi_empty_side = b_en.clone();
+    b_vi_empty_side.units[0].vi = Some("Phần đầu ||SPLIT||   ".into());
+    write_canonical_batch(
+        ws,
+        "pilot_book",
+        "ch01",
+        "batch_01_vi.json",
+        &b_vi_empty_side,
+    );
+    let est_empty_side = provider.estimate_dry_run(ws, &spec, "").unwrap();
+    assert_eq!(est_empty_side.pending_batches, 1);
+    assert_eq!(est_empty_side.skipped_existing_batches, 0);
+
+    // 3. translate_batch rejects 0 markers (attempt 0), empty left side (attempt 1), empty right side (attempt 2),
+    // and accepts valid non-empty both sides (attempt 3).
+    let cancel = AtomicBool::new(false);
+    let err0 = provider
+        .translate_batch(&b_en, "", &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(err0, CoreError::Validation(_)));
+
+    let err1 = provider
+        .translate_batch(&b_en, "", &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err1, CoreError::Validation(ref msg) if msg.contains("empty text on one side")),
+        "expected empty-side validation error, got {err1:?}"
+    );
+
+    let err2 = provider
+        .translate_batch(&b_en, "", &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, CoreError::Validation(ref msg) if msg.contains("empty text on one side")),
+        "expected empty-side validation error, got {err2:?}"
+    );
+
+    let (ok_batch, _) = provider.translate_batch(&b_en, "", &cancel).await.unwrap();
+    assert_eq!(
+        ok_batch.units[0].vi.as_deref(),
+        Some("Phần một đầy đủ. ||SPLIT|| Phần hai đầy đủ.")
+    );
 }
