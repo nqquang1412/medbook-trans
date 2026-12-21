@@ -1519,7 +1519,6 @@ button:disabled {
   padding: 20px;
   display: flex;
   align-items: flex-start;
-  justify-content: center;
   background-color: #1c2329;
   background-image:
     linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
@@ -1529,6 +1528,7 @@ button:disabled {
 
 .tier1-stage-frame {
   position: relative;
+  margin: 0 auto;
   flex-shrink: 0;
   background-color: #ffffff;
   border: 1px solid #33414d;

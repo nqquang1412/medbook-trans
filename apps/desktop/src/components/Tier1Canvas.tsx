@@ -243,7 +243,7 @@ export function Tier1Canvas({
     if (figure.source.type === "pdf_vector") {
       return stageDimensionsOverride ?? measuredImgSize;
     }
-    return measuredImgSize ?? stageDimensionsOverride;
+    return measuredImgSize;
   }, [figure.source.type, measuredImgSize, stageDimensionsOverride]);
 
   const geometry = useMemo(
@@ -280,7 +280,7 @@ export function Tier1Canvas({
     const coupleRedact =
       target === "bbox" &&
       redactPx !== null &&
-      boxesNearlyEqual(label.bbox, label.redact_bbox as BBox4);
+      boxesNearlyEqual(bboxPx, redactPx, 0.5);
 
     try {
       ev.currentTarget.setPointerCapture?.(ev.pointerId);
@@ -371,6 +371,11 @@ export function Tier1Canvas({
     if (img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
     if (figure.source.type === "pdf_vector" && kind === "raw") {
       // Do not allow an uncropped page preview to override crop_rect_pt intrinsic dimensions
+      return;
+    }
+    if (figure.source.type === "raster_png" && kind === "preview") {
+      // Raster preview is rendered on a fixed 456pt page (e.g. 1900px @ 300 DPI);
+      // keep SVG px coordinate space locked strictly to the raw PNG's natural dimensions.
       return;
     }
     setMeasuredImgSize({ width: img.naturalWidth, height: img.naturalHeight });
@@ -553,11 +558,11 @@ export function Tier1Canvas({
                 const bw = Math.max(1, bx1 - bx0);
                 const bh = Math.max(1, by1 - by0);
 
-                const hasDistinctRedact =
-                  label.redact_bbox != null && !boxesNearlyEqual(label.bbox, label.redact_bbox);
                 const redactPx = label.redact_bbox
                   ? geometry.nativeToCanvas(label.redact_bbox)
                   : null;
+                const hasDistinctRedact =
+                  redactPx !== null && !boxesNearlyEqual(bboxPx, redactPx, 0.5);
 
                 return (
                   <g

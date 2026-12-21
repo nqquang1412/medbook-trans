@@ -588,4 +588,341 @@ describe("Tier1EditorScreen", () => {
     expect(syncedAxis.text_vi).toBe("Thần kinh đùi (cập nhật)");
     expect(syncedAxis.en).toBe("Femoral nerve");
   });
+
+  it("keeps raster_png px SVG viewBox and drag coordinates in raw 800x600 space after 1900x1425 preview loads", async () => {
+    const workspace = createWorkspacePayload([createRasterFigure()]);
+    // Simulate Python tier1_engine.py fixed 456pt page @ 300 DPI -> 1900x1425 preview
+    const api = createMockApi(workspace, {
+      preview_url: "medbook-img://localhost/cache%2Ffig_1_1_preview_1900.png",
+      width_px: 1900,
+      height_px: 1425,
+      dpi: 300,
+      noto_fonts_count: 0,
+      overflow_labels: [],
+      cmyk_count: 0,
+    });
+
+    render(
+      <Tier1EditorScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+      />
+    );
+
+    const rawImg = (await screen.findByAltText(/Ảnh gốc/i)) as HTMLImageElement;
+    Object.defineProperty(rawImg, "naturalWidth", { value: 800, configurable: true });
+    Object.defineProperty(rawImg, "naturalHeight", { value: 600, configurable: true });
+    fireEvent.load(rawImg);
+
+    const stageFrame = screen.getByTestId("tier1-stage-frame");
+    const svg = screen.getByLabelText(/Lớp khung vector nhãn Tier-1/i);
+    expect(stageFrame.style.width).toBe("800px");
+    expect(stageFrame.style.height).toBe("600px");
+    expect(svg.getAttribute("viewBox")).toBe("0 0 800 600");
+
+    // Click [Xuất ảnh] -> switches to Bản VI and loads a 1900x1425 preview image
+    fireEvent.click(screen.getByRole("button", { name: /Xuất ảnh/i }));
+    const previewImg = (await screen.findByAltText(/Bản Việt hóa/i)) as HTMLImageElement;
+    Object.defineProperty(previewImg, "naturalWidth", { value: 1900, configurable: true });
+    Object.defineProperty(previewImg, "naturalHeight", { value: 1425, configurable: true });
+    fireEvent.load(previewImg);
+
+    // Stage and SVG coordinate space MUST remain locked to raw 800x600, NOT jump to 1900x1425
+    expect(stageFrame.style.width).toBe("800px");
+    expect(stageFrame.style.height).toBe("600px");
+    expect(svg.getAttribute("viewBox")).toBe("0 0 800 600");
+
+    // Drag in Bản VI mode by (+50, +25) px -> bbox shifts cleanly from [100,120,300,170] to [150,145,350,195]
+    const bboxRect = screen.getByTestId("tier1-bbox-lbl_001");
+    fireEvent.pointerDown(bboxRect, { clientX: 200, clientY: 140, button: 0, pointerId: 10 });
+    fireEvent.pointerMove(window, { clientX: 250, clientY: 165, pointerId: 10 });
+    fireEvent.pointerUp(window, { pointerId: 10 });
+
+    // Switch to Kéo so sánh and fire both raw (800x600) and preview (1900x1425) loads
+    fireEvent.click(screen.getByRole("button", { name: /Kéo so sánh/i }));
+    const cmpRawImg = screen.getByAltText(/Ảnh gốc/i) as HTMLImageElement;
+    const cmpPreviewImg = screen.getByAltText(/Bản Việt hóa/i) as HTMLImageElement;
+    Object.defineProperty(cmpRawImg, "naturalWidth", { value: 800, configurable: true });
+    Object.defineProperty(cmpRawImg, "naturalHeight", { value: 600, configurable: true });
+    Object.defineProperty(cmpPreviewImg, "naturalWidth", { value: 1900, configurable: true });
+    Object.defineProperty(cmpPreviewImg, "naturalHeight", { value: 1425, configurable: true });
+    fireEvent.load(cmpRawImg);
+    fireEvent.load(cmpPreviewImg);
+
+    expect(svg.getAttribute("viewBox")).toBe("0 0 800 600");
+
+    // Drag another (+20, +10) px in Kéo so sánh mode -> [170, 155, 370, 205]
+    const cmpBboxRect = screen.getByTestId("tier1-bbox-lbl_001");
+    fireEvent.pointerDown(cmpBboxRect, { clientX: 250, clientY: 165, button: 0, pointerId: 11 });
+    fireEvent.pointerMove(window, { clientX: 270, clientY: 175, pointerId: 11 });
+    fireEvent.pointerUp(window, { pointerId: 11 });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Lưu$/i }));
+    await waitFor(() => {
+      expect(api.saveUnitEdits).toHaveBeenCalledTimes(1);
+    });
+    const savedFig = vi.mocked(api.saveUnitEdits).mock.calls[0][3]?.figures[0];
+    expect(savedFig?.labels[0].bbox).toEqual([170, 155, 370, 205]);
+  });
+
+  it("renders distinct redact_bbox differing by 0.02 in norm mode separately and drags independently from bbox", () => {
+    const normFig: RasterPngSpec = {
+      schema_version: "1.0",
+      fig_id: "fig_norm_redact",
+      source: { type: "raster_png", asset_relpath: "assets/fig_norm_redact.png" },
+      coord_mode: "norm",
+      target_dpi: 300,
+      labels: [
+        {
+          id: "nr1",
+          bbox: [0.1, 0.2, 0.5, 0.4],
+          redact_bbox: [0.08, 0.18, 0.52, 0.42], // differs by 0.02 (< 0.05 native, = 20px on 1000x750 stage)
+          text_vi: "Nhãn có khung xóa riêng",
+          fill: "auto",
+          pad: 0,
+        },
+      ],
+    };
+
+    const onUpdateLabelBox = vi.fn();
+    render(
+      <Tier1Canvas
+        figure={normFig}
+        rawImageUrl="medbook-img://localhost/books%2Fhadzic_3rd%2Foutput%2Fch01%2Fassets%2Ffig_norm_redact.png"
+        previewImageUrl={null}
+        viewMode="original"
+        zoom={1}
+        selectedLabelId="nr1"
+        onSelectLabel={vi.fn()}
+        onUpdateLabelBox={onUpdateLabelBox}
+      />
+    );
+
+    const bboxRect = screen.getByTestId("tier1-bbox-nr1");
+    const redactRect = screen.getByTestId("tier1-redact-nr1");
+    expect(redactRect).toBeTruthy();
+
+    // Drag bbox by (+50, 0) on 1000x750 stage -> +0.05 X, without coupling redact_bbox
+    fireEvent.pointerDown(bboxRect, { clientX: 200, clientY: 200, button: 0, pointerId: 20 });
+    fireEvent.pointerMove(window, { clientX: 250, clientY: 200, pointerId: 20 });
+    fireEvent.pointerUp(window, { pointerId: 20 });
+
+    const bboxCall = onUpdateLabelBox.mock.calls.at(-1);
+    expect(bboxCall?.[0]).toBe("nr1");
+    expect(bboxCall?.[1]).toEqual({ bbox: [0.15, 0.2, 0.55, 0.4] });
+    expect("redact_bbox" in (bboxCall?.[1] ?? {})).toBe(false);
+
+    // Drag redact_bbox independently by (-20, 0) -> -0.02 X, without touching bbox
+    fireEvent.pointerDown(redactRect, { clientX: 90, clientY: 140, button: 0, pointerId: 21 });
+    fireEvent.pointerMove(window, { clientX: 70, clientY: 140, pointerId: 21 });
+    fireEvent.pointerUp(window, { pointerId: 21 });
+
+    const redactCall = onUpdateLabelBox.mock.calls.at(-1);
+    expect(redactCall?.[0]).toBe("nr1");
+    expect(redactCall?.[1]).toEqual({ redact_bbox: [0.06, 0.18, 0.5, 0.42] });
+    expect("bbox" in (redactCall?.[1] ?? {})).toBe(false);
+  });
+
+  it("allows typing multi-digit size_vi (12) without premature clamping and clamps <4 only on blur", () => {
+    let currentLabel: RasterPngSpec["labels"][number] = {
+      id: "sz1",
+      bbox: [10, 10, 120, 40],
+      text_vi: "Cỡ chữ 12",
+      fill: "auto",
+      size_vi: 8,
+      pad: 0,
+    };
+
+    const onChangeLabel = vi.fn((updated) => {
+      currentLabel = updated as RasterPngSpec["labels"][number];
+    });
+
+    const { rerender } = render(
+      <Tier1Inspector
+        sourceType="raster_png"
+        label={currentLabel}
+        onChangeLabel={onChangeLabel}
+        onAddBlankStrip={vi.fn()}
+        onDeleteLabel={vi.fn()}
+      />
+    );
+
+    const sizeInput = screen.getByLabelText(/Cỡ chữ/i) as HTMLInputElement;
+
+    // Simulate clearing, typing "1", then typing "12"
+    fireEvent.change(sizeInput, { target: { value: "" } });
+    expect(sizeInput.value).toBe("");
+
+    fireEvent.change(sizeInput, { target: { value: "1" } });
+    rerender(
+      <Tier1Inspector
+        sourceType="raster_png"
+        label={currentLabel}
+        onChangeLabel={onChangeLabel}
+        onAddBlankStrip={vi.fn()}
+        onDeleteLabel={vi.fn()}
+      />
+    );
+    expect(sizeInput.value).toBe("1");
+
+    fireEvent.change(sizeInput, { target: { value: "12" } });
+    rerender(
+      <Tier1Inspector
+        sourceType="raster_png"
+        label={currentLabel}
+        onChangeLabel={onChangeLabel}
+        onAddBlankStrip={vi.fn()}
+        onDeleteLabel={vi.fn()}
+      />
+    );
+    expect(sizeInput.value).toBe("12");
+    expect(currentLabel.size_vi).toBe(12);
+
+    // Typing "2" and blurring clamps cleanly to 4
+    fireEvent.change(sizeInput, { target: { value: "2" } });
+    fireEvent.blur(sizeInput);
+    rerender(
+      <Tier1Inspector
+        sourceType="raster_png"
+        label={currentLabel}
+        onChangeLabel={onChangeLabel}
+        onAddBlankStrip={vi.fn()}
+        onDeleteLabel={vi.fn()}
+      />
+    );
+    expect(sizeInput.value).toBe("4");
+    expect(currentLabel.size_vi).toBe(4);
+  });
+
+  it("syncs full typography edits, redact_bbox removal, label deletion, and new blank strips into raw_extra.tier1_axis_vi without leaking deleted metadata", async () => {
+    const multiLabelFig: RasterPngSpec = {
+      schema_version: "1.0",
+      fig_id: "fig_1_1",
+      source: {
+        type: "raster_png",
+        asset_relpath: "assets/fig_1_1.png",
+      },
+      coord_mode: "px",
+      target_dpi: 300,
+      labels: [
+        {
+          id: "lbl_001",
+          bbox: [100, 120, 300, 170],
+          text_vi: "Nhãn sẽ xóa",
+          fill: "auto",
+          size_vi: 8,
+          pad: 0,
+        },
+        {
+          id: "lbl_002",
+          bbox: [120, 200, 320, 250],
+          redact_bbox: [115, 195, 325, 255],
+          text_vi: "Động mạch đùi",
+          fill: "auto",
+          size_vi: 9,
+          pad: 0,
+          align: "center",
+          family: "arial",
+          color: "#000000",
+          bold: false,
+          italic: false,
+          angle: 0,
+        },
+      ],
+    };
+
+    const legacyWorkspace = createWorkspacePayload([multiLabelFig]);
+    legacyWorkspace.batches[0].units.push({
+      uid: "u_cap_fig_1_1",
+      kind: "figure_caption",
+      page_1based: 2,
+      en: "Figure 1-1.",
+      vi: "Hình 1-1.",
+      raw_extra: {
+        fig_id: "fig_1_1",
+        asset_path: "assets/fig_1_1.png",
+        tier1_axis_vi: [
+          {
+            id: "lbl_001",
+            bbox: [100, 120, 300, 170],
+            text_vi: "Nhãn sẽ xóa",
+            fill: "auto",
+            pad: 0,
+            en: "Deleted Femoral Nerve",
+          },
+          {
+            id: "lbl_002",
+            bbox: [120, 200, 320, 250],
+            redact_bbox: [115, 195, 325, 255],
+            text_vi: "Động mạch đùi",
+            fill: "auto",
+            size_vi: 9,
+            pad: 0,
+            en: "Femoral Artery",
+          },
+        ],
+      },
+    });
+    const api = createMockApi(legacyWorkspace);
+
+    render(
+      <Tier1EditorScreen
+        api={api}
+        bookId="hadzic_3rd"
+        slug="ch01"
+        onBack={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByDisplayValue("Nhãn sẽ xóa")).toBeTruthy();
+
+    // Delete lbl_001 (which held `en: "Deleted Femoral Nerve"`)
+    fireEvent.click(screen.getByRole("button", { name: /Xóa nhãn/i }));
+
+    // lbl_002 is now selected; edit typography/style and turn off redact_bbox
+    expect(await screen.findByDisplayValue("Động mạch đùi")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/Cỡ chữ/i), { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText(/Canh lề/i), { target: { value: "left" } });
+    fireEvent.change(screen.getByLabelText(/Phông chữ/i), { target: { value: "segoe" } });
+    fireEvent.change(screen.getByLabelText(/Góc xoay/i), { target: { value: "90" } });
+    fireEvent.change(screen.getByLabelText(/^Màu chữ/i), { target: { value: "#1d4ed8" } });
+    fireEvent.click(screen.getByLabelText(/In đậm/i));
+    fireEvent.click(screen.getByLabelText(/In nghiêng/i));
+    fireEvent.click(screen.getByLabelText(/Khung xóa riêng/i));
+
+    // Insert a new blank strip
+    fireEvent.click(screen.getAllByRole("button", { name: /\+ Thêm dải xóa phụ/i })[0]);
+
+    // Save
+    fireEvent.click(screen.getByRole("button", { name: /^Lưu$/i }));
+    await waitFor(() => {
+      expect(api.saveUnitEdits).toHaveBeenCalledTimes(1);
+    });
+
+    const savedBatches = vi.mocked(api.saveUnitEdits).mock.calls[0][2];
+    const syncedList = savedBatches[0].units[1].raw_extra?.tier1_axis_vi as Array<
+      Record<string, unknown>
+    >;
+    expect(syncedList).toHaveLength(2);
+
+    // lbl_002 preserved its own `en` metadata, synced all typography edits, and deleted redact_bbox
+    expect(syncedList[0].id).toBe("lbl_002");
+    expect(syncedList[0].en).toBe("Femoral Artery");
+    expect(syncedList[0].size_vi).toBe(12);
+    expect(syncedList[0].align).toBe("left");
+    expect(syncedList[0].family).toBe("segoe");
+    expect(syncedList[0].angle).toBe(90);
+    expect(syncedList[0].color).toBe("#1d4ed8");
+    expect(syncedList[0].bold).toBe(true);
+    expect(syncedList[0].italic).toBe(true);
+    expect("redact_bbox" in syncedList[0]).toBe(false);
+
+    // New blank strip MUST NOT inherit `en` metadata from deleted lbl_001 or lbl_002
+    expect(String(syncedList[1].id)).toMatch(/^strip_/);
+    expect(syncedList[1].text_vi).toBe("");
+    expect(syncedList[1].pad).toBe(0);
+    expect("en" in syncedList[1]).toBe(false);
+  });
 });

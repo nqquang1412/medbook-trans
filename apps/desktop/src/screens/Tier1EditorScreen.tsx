@@ -162,8 +162,8 @@ function sanitizeFigureSpec(spec: Tier1FigureSpec): Tier1FigureSpec {
 }
 
 /**
- * Syncs matching legacy `tier1_axis_vi` entries inside `batches` ONLY when a unit already
- * declares `raw_extra.tier1_axis_vi` or `figure_ref.tier1_axis_vi` matching an edited figure.
+ * Syncs matching legacy `raw_extra.tier1_axis_vi` entries inside `batches` ONLY when a unit
+ * already declares `raw_extra.tier1_axis_vi` matching an edited figure.
  * Returns the original `batches` reference untouched whenever no legacy axis entries match.
  */
 function syncLegacyBatchTier1Axis(
@@ -188,23 +188,21 @@ function syncLegacyBatchTier1Axis(
     let batchChanged = false;
     const nextUnits = batch.units.map((unit) => {
       const rawExtra = unit.raw_extra;
-      const figRefObj =
-        unit.figure_ref && typeof unit.figure_ref === "object"
-          ? (unit.figure_ref as unknown as Record<string, unknown>)
-          : null;
-
-      const hasRawAxis = Array.isArray(rawExtra?.tier1_axis_vi);
-      const hasRefAxis = Array.isArray(figRefObj?.tier1_axis_vi);
-      if (!hasRawAxis && !hasRefAxis) {
+      if (!Array.isArray(rawExtra?.tier1_axis_vi)) {
         return unit;
       }
 
+      const figRefObj =
+        unit.figure_ref && typeof unit.figure_ref === "object"
+          ? unit.figure_ref
+          : null;
+
       const candidateFigId =
-        (typeof rawExtra?.fig_id === "string" && rawExtra.fig_id) ||
+        (typeof rawExtra.fig_id === "string" && rawExtra.fig_id) ||
         (typeof figRefObj?.fig_id === "string" && figRefObj.fig_id) ||
         null;
       const candidateAsset =
-        (typeof rawExtra?.asset_path === "string" && rawExtra.asset_path.replace(/\\/g, "/")) ||
+        (typeof rawExtra.asset_path === "string" && rawExtra.asset_path.replace(/\\/g, "/")) ||
         (typeof figRefObj?.asset_relpath === "string" &&
           figRefObj.asset_relpath.replace(/\\/g, "/")) ||
         null;
@@ -216,50 +214,98 @@ function syncLegacyBatchTier1Axis(
         return unit;
       }
 
-      const mergeAxisList = (existingList: unknown[]): unknown[] =>
-        matched.labels.map((lbl, idx) => {
-          const prev =
-            existingList.find(
-              (item) =>
-                item &&
-                typeof item === "object" &&
-                (item as Record<string, unknown>).id === lbl.id
-            ) ?? existingList[idx];
-          const baseObj =
-            prev && typeof prev === "object"
+      const mergeAxisList = (existingList: unknown[]): unknown[] => {
+        const anyExistingHasId = existingList.some(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            typeof (item as Record<string, unknown>).id === "string" &&
+            ((item as Record<string, unknown>).id as string).length > 0
+        );
+
+        return matched.labels.map((lbl) => {
+          let prev = existingList.find(
+            (item) =>
+              item !== null &&
+              typeof item === "object" &&
+              (item as Record<string, unknown>).id === lbl.id
+          );
+
+          // For keyless legacy entries only, map synthetic lbl_NNN back to its original slot
+          // without ever leaking deleted metadata onto newly inserted blank strips or IDs.
+          if (!prev && !anyExistingHasId && !lbl.id.startsWith("strip_")) {
+            const syntheticMatch = /^lbl_(\d+)$/.exec(lbl.id);
+            if (syntheticMatch) {
+              const origIdx = Number(syntheticMatch[1]) - 1;
+              const candidate = existingList[origIdx];
+              if (
+                candidate !== null &&
+                typeof candidate === "object" &&
+                (candidate as Record<string, unknown>).id == null
+              ) {
+                prev = candidate;
+              }
+            }
+          }
+
+          const merged: Record<string, unknown> =
+            prev !== null && typeof prev === "object"
               ? { ...(prev as Record<string, unknown>) }
               : {};
-          return {
-            ...baseObj,
-            id: lbl.id,
-            bbox: lbl.bbox,
-            ...(lbl.redact_bbox !== undefined ? { redact_bbox: lbl.redact_bbox } : {}),
-            text_vi: lbl.text_vi,
-            fill: lbl.fill,
-            pad: lbl.pad ?? 0,
-          };
+
+          merged.id = lbl.id;
+          merged.bbox = lbl.bbox;
+          merged.text_vi = lbl.text_vi;
+          merged.fill = lbl.fill;
+          merged.pad = lbl.pad ?? 0;
+
+          if (lbl.redact_bbox != null) {
+            merged.redact_bbox = lbl.redact_bbox;
+          } else {
+            delete merged.redact_bbox;
+          }
+
+          if (lbl.redact_bboxes && lbl.redact_bboxes.length > 0) {
+            merged.redact_bboxes = lbl.redact_bboxes;
+          } else {
+            delete merged.redact_bboxes;
+          }
+
+          if (lbl.size_vi !== undefined) merged.size_vi = lbl.size_vi;
+          if (lbl.align !== undefined) merged.align = lbl.align;
+          if (lbl.bold !== undefined) merged.bold = lbl.bold;
+          if (lbl.italic !== undefined) merged.italic = lbl.italic;
+          if (lbl.color !== undefined) merged.color = lbl.color;
+          if (lbl.family !== undefined) merged.family = lbl.family;
+          if (lbl.angle !== undefined) merged.angle = lbl.angle;
+          if (lbl.dir !== undefined) merged.dir = lbl.dir;
+
+          if (lbl.max_width != null) {
+            merged.max_width = lbl.max_width;
+          } else if (lbl.max_width === null) {
+            delete merged.max_width;
+          }
+
+          if ("html_vi" in lbl) {
+            if (lbl.html_vi != null) {
+              merged.html_vi = lbl.html_vi;
+            } else {
+              delete merged.html_vi;
+            }
+          }
+
+          return merged;
         });
+      };
 
       batchChanged = true;
       anyBatchChanged = true;
       return {
         ...unit,
-        ...(hasRawAxis
-          ? {
-              raw_extra: {
-                ...rawExtra,
-                tier1_axis_vi: mergeAxisList(rawExtra!.tier1_axis_vi as unknown[]),
-              },
-            }
-          : {}),
-        ...(hasRefAxis && figRefObj
-          ? {
-              figure_ref: {
-                ...figRefObj,
-                tier1_axis_vi: mergeAxisList(figRefObj.tier1_axis_vi as unknown[]),
-              } as unknown as typeof unit.figure_ref,
-            }
-          : {}),
+        raw_extra: {
+          ...rawExtra,
+          tier1_axis_vi: mergeAxisList(rawExtra.tier1_axis_vi as unknown[]),
+        },
       };
     });
 
@@ -889,7 +935,10 @@ export function Tier1EditorScreen({
             onUpdateLabelBox={handleUpdateLabelBox}
             overflowLabelIds={activePreview?.overflow_labels ?? []}
             stageDimensionsOverride={
-              activePreview && activePreview.width_px > 0 && activePreview.height_px > 0
+              isPdfVectorSpec(activeFigure) &&
+              activePreview &&
+              activePreview.width_px > 0 &&
+              activePreview.height_px > 0
                 ? { width: activePreview.width_px, height: activePreview.height_px }
                 : null
             }

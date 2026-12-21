@@ -139,6 +139,7 @@ export function Tier1Inspector({
 
   const [fillHexDraft, setFillHexDraft] = useState<string>(fillState.hexValue);
   const [textColorDraft, setTextColorDraft] = useState<string>(label?.color ?? "#000000");
+  const [sizeViDraft, setSizeViDraft] = useState<string>(String(label?.size_vi ?? 8));
   const [htmlModeOpen, setHtmlModeOpen] = useState<boolean>(
     Boolean(isPdfVector && label && "html_vi" in label && label.html_vi != null)
   );
@@ -150,6 +151,19 @@ export function Tier1Inspector({
   useEffect(() => {
     setTextColorDraft(label?.color ?? "#000000");
   }, [label?.id, label?.color]);
+
+  useEffect(() => {
+    setSizeViDraft(String(label?.size_vi ?? 8));
+  }, [label?.id]);
+
+  useEffect(() => {
+    const propVal = label?.size_vi ?? 8;
+    setSizeViDraft((prev) => {
+      if (prev === "") return prev;
+      const parsed = Number(prev);
+      return Number.isFinite(parsed) && parsed === propVal ? prev : String(propVal);
+    });
+  }, [label?.size_vi]);
 
   useEffect(() => {
     const hasHtml = Boolean(
@@ -452,11 +466,26 @@ export function Tier1Inspector({
                 min={4}
                 max={72}
                 step={0.5}
-                value={label.size_vi ?? 8}
+                value={sizeViDraft}
                 onChange={(ev) => {
-                  const val = Number(ev.target.value);
+                  const raw = ev.target.value;
+                  setSizeViDraft(raw);
+                  if (raw.trim() === "") return;
+                  const val = Number(raw);
                   if (!Number.isFinite(val) || val <= 0) return;
-                  emitUpdate({ size_vi: Math.max(4, val) });
+                  emitUpdate({ size_vi: Math.min(72, val) });
+                }}
+                onBlur={() => {
+                  const parsed = Number(sizeViDraft);
+                  const fallback = Math.max(4, Math.min(72, label.size_vi ?? 8));
+                  const clamped =
+                    sizeViDraft.trim() === "" || !Number.isFinite(parsed)
+                      ? fallback
+                      : Math.min(72, Math.max(4, parsed));
+                  setSizeViDraft(String(clamped));
+                  if (clamped !== label.size_vi) {
+                    emitUpdate({ size_vi: clamped });
+                  }
                 }}
               />
             </div>
