@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -73,11 +74,8 @@ impl WorkspaceWatcher {
             let Ok(event) = res else {
                 return;
             };
-            if !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
-                return;
-            }
-            for raw_path in event.paths {
-                if let Some((dedup_key, ws_event)) = classify_event_path(&cb_root, &raw_path) {
+            for raw_path in relevant_event_paths(&event) {
+                if let Some((dedup_key, ws_event)) = classify_event_path(&cb_root, raw_path) {
                     let _ = cb_tx.send(ControlMsg::FileEvent {
                         dedup_key,
                         event: ws_event,
@@ -186,10 +184,35 @@ fn apply_control_msg(
     }
 }
 
+fn relevant_event_paths(event: &Event) -> &[PathBuf] {
+    match event.kind {
+        EventKind::Create(_) => &event.paths,
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => &[],
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+            // RenameMode::Both carries [from, to]; only the destination path was written/updated.
+            event.paths.last().map(std::slice::from_ref).unwrap_or(&[])
+        }
+        EventKind::Modify(_) => &event.paths,
+        _ => &[],
+    }
+}
+
+fn is_watched_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    (name.starts_with("batch_") && name.ends_with("_vi.json")) || name.ends_with("_audit.json")
+}
+
 fn classify_event_path(
     canonical_root: &Path,
     raw_path: &Path,
 ) -> Option<(String, WorkspaceEvent)> {
+    // Cheap pure-string pre-filter to avoid fs::canonicalize syscalls on unrelated build artifacts.
+    if !is_watched_filename(raw_path) {
+        return None;
+    }
+
     let norm_path = canonicalize_clean(raw_path);
     let rel_parts = relative_normal_components(canonical_root, &norm_path)?;
 

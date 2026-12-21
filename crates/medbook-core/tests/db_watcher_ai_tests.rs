@@ -463,3 +463,62 @@ fn watcher_starts_and_drops_cleanly_without_tokio_runtime() {
 
     drop(watcher);
 }
+
+#[tokio::test]
+async fn watcher_ignores_rename_from_but_emits_on_atomic_rename_to() {
+    let tmp = TempDirGuard::new("medbook_watcher_rename");
+    let books_dir = tmp.path().join("books");
+    let batches_dir = books_dir
+        .join("rename_book")
+        .join("output")
+        .join("ch05")
+        .join("batches");
+    fs::create_dir_all(&batches_dir).unwrap();
+
+    // Create batch_01_vi.json before starting the watcher so only the rename fires events.
+    let existing_batch = batches_dir.join("batch_01_vi.json");
+    fs::write(&existing_batch, r#"{"units":[]}"#).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let watcher = WorkspaceWatcher::start(&books_dir, tx).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. Renaming batch_01_vi.json -> batch_01_vi.json.bak must NOT emit a spurious BatchViUpdated.
+    let backup_path = batches_dir.join("batch_01_vi.json.bak");
+    fs::rename(&existing_batch, &backup_path).unwrap();
+
+    let spurious = tokio::time::timeout(Duration::from_millis(600), rx.recv()).await;
+    assert!(
+        spurious.is_err(),
+        "renaming away from batch_01_vi.json must not emit BatchViUpdated, got: {spurious:?}"
+    );
+
+    // 2. Atomic rename batch_02_vi.json.tmp -> batch_02_vi.json MUST emit BatchViUpdated.
+    let tmp_batch = batches_dir.join("batch_02_vi.json.tmp");
+    let final_batch = batches_dir.join("batch_02_vi.json");
+    fs::write(&tmp_batch, r#"{"units":[{"uid":"u1"}]}"#).unwrap();
+    fs::rename(&tmp_batch, &final_batch).unwrap();
+
+    let ev = tokio::time::timeout(Duration::from_millis(2500), rx.recv())
+        .await
+        .expect("timed out waiting for BatchViUpdated after atomic rename")
+        .expect("watcher channel closed unexpectedly");
+
+    match ev {
+        WorkspaceEvent::BatchViUpdated {
+            book_id,
+            slug,
+            path,
+        } => {
+            assert_eq!(book_id, "rename_book");
+            assert_eq!(slug, "ch05");
+            assert_eq!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("batch_02_vi.json")
+            );
+        }
+        other => panic!("expected BatchViUpdated for batch_02_vi.json, got {other:?}"),
+    }
+
+    drop(watcher);
+}
