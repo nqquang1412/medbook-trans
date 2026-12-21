@@ -74,6 +74,9 @@ def test_inspect_pdf_distinguishes_vector_vs_flattened_raster():
     assert isinstance(vec["recto_verso_offset_pt"], (int, float))
     assert isinstance(vec["top_fonts"], list) and len(vec["top_fonts"]) > 0
     assert isinstance(vec["top_fills"], list)
+    assert all(fl.get("source") == "vector" for fl in vec["top_fills"])
+    assert isinstance(vec["sample_pages_1based"], list) and len(vec["sample_pages_1based"]) == vec["sampled_pages_count"]
+    assert isinstance(vec["style_clusters"], list) and len(vec["style_clusters"]) > 0
     assert isinstance(vec["toc"], dict)
     assert isinstance(vec["cmyk_count"], int) and vec["cmyk_count"] >= 0
     assert isinstance(vec["jpx_count"], int) and vec["jpx_count"] >= 0
@@ -776,5 +779,283 @@ def test_no_soft_hyphen_leak_across_vector_label_callout_title_and_midline_spans
 
     joined_en = " ".join(u.get("en") or "" for u in units)
     assert "electro<strong>physiology study.</strong>" in joined_en or "electrophysiology study." in joined_en
+
+
+def test_inspect_flattened_raster_synthetic_fonts_report(tmp_path: Path):
+    from PIL import ImageDraw
+    from booktranslate_core._text_utils import clean_span_text, normalize_text, spans_to_rich_html, strip_tags
+
+    # Verify BOM stripping helpers in _text_utils
+    assert clean_span_text("\ufeffScope of Anesthesia") == "Scope of Anesthesia"
+    assert normalize_text("1 - \ufeffScope\xad of  Anesthesia ") == "1 - Scope of Anesthesia"
+    assert strip_tags("<b>\ufeffHello</b>") == "Hello"
+    bom_spans = [
+        {"text": "\ufeffAirway", "font": "Arial", "size": 10.0, "flags": 0, "bbox": [50.0, 100.0, 90.0, 112.0], "origin": [50.0, 110.0]},
+        {"text": "\ufeff", "font": "Arial", "size": 10.0, "flags": 0, "bbox": [90.0, 100.0, 92.0, 112.0], "origin": [90.0, 110.0]},
+    ]
+    assert "\ufeff" not in spans_to_rich_html(bom_spans)
+
+    # Construct a 6-page flattened-raster PDF with JPEG background, header bar, tinted box,
+    # colored H1, chapter title on p1, white table header, repeating footer watermark, and BOM in TOC.
+    bg_jpg = tmp_path / "flat_bg.jpg"
+    im = Image.new("RGB", (612, 792), color=(255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((50, 260, 560, 286), fill=(0x23, 0x54, 0x27))  # #235427 header bar
+    draw.rectangle((50, 286, 560, 390), fill=(0xED, 0xF1, 0xFA))  # #edf1fa tinted box
+    im.save(bg_jpg, format="JPEG", quality=85)
+
+    pdf_path = tmp_path / "millers_synth_flat.pdf"
+    with pymupdf.open() as doc:
+        for idx in range(6):
+            p = doc.new_page(width=612, height=792)
+            p.insert_image(pymupdf.Rect(0, 0, 612, 792), filename=str(bg_jpg))
+            if idx == 0:
+                p.insert_text((60, 95), "SCOPE OF ANESTHESIA PRACTICE", fontsize=31.9, fontname="helv", color=(0, 0, 0))
+                p.insert_text((60, 130), "Manuel C. Pardo, Jr., Neal H. Cohen", fontsize=19.1, fontname="helv", color=(0, 0, 0))
+            p.insert_text(
+                (60, 175),
+                f"PERIOPERATIVE PATIENT CARE {idx + 1}",
+                fontsize=10.6,
+                fontname="helv",
+                color=(0x80 / 255.0, 0x14 / 255.0, 0x4A / 255.0),
+            )
+            p.insert_text(
+                (60, 200),
+                "Anesthesiology encompasses perioperative medicine, airway management, hemodynamic",
+                fontsize=10.1,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            p.insert_text(
+                (60, 214),
+                "monitoring, and critical care resuscitation for patients undergoing surgical procedures.",
+                fontsize=10.1,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            p.insert_text(
+                (60, 228),
+                "Volatile anesthetics produce dose-dependent reductions in systemic vascular resistance.",
+                fontsize=10.1,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            p.insert_text(
+                (60, 277),
+                f"Table 1.{idx + 1} Summary of Volatile Agents",
+                fontsize=9.0,
+                fontname="helv",
+                color=(1.0, 1.0, 1.0),
+            )
+            p.insert_text(
+                (60, 310),
+                "Isoflurane MAC 1.15% with moderate bronchodilation and coronary vasodilation.",
+                fontsize=8.5,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            p.insert_text(
+                (60, 326),
+                "Sevoflurane MAC 2.0% ideal for smooth inhalational induction in pediatric care.",
+                fontsize=8.5,
+                fontname="helv",
+                color=(0, 0, 0),
+            )
+            p.insert_text(
+                (250, 760),
+                "booksmedicos.org",
+                fontsize=10.0,
+                fontname="helv",
+                color=(0.0, 0x80 / 255.0, 1.0),
+            )
+
+        doc.set_toc([
+            [1, "\ufeffSection I - Introduction", 1],
+            [2, "1 - \ufeffScope of Anesthesia Practice", 1],
+            [2, "2 - \ufeffInhaled Anesthetics", 4],
+        ])
+        doc.save(pdf_path)
+
+    report = inspect_pdf(pdf_path, sample_pages=10)
+
+    expected_report_keys = {
+        "pdf_path",
+        "pdf_class",
+        "page_count",
+        "sampled_pages_count",
+        "sample_pages_1based",
+        "page_size_pt",
+        "columns_guess",
+        "recto_verso_offset_pt",
+        "top_fonts",
+        "style_clusters",
+        "top_fills",
+        "detected_watermarks",
+        "char_anomalies",
+        "tables_estimate",
+        "flowcharts_estimate",
+        "toc",
+        "unique_images_count",
+        "cmyk_count",
+        "jpx_count",
+        "jbig2_count",
+        "vector_drawings_avg",
+        "draft_profile",
+    }
+    assert set(report.keys()) == expected_report_keys
+
+    assert report["pdf_class"] == "flattened_raster_synthetic_fonts"
+    assert report["sample_pages_1based"] == [1, 2, 3, 4, 5, 6]
+    assert report["tables_estimate"] >= 1
+    assert isinstance(report["flowcharts_estimate"], int) and report["flowcharts_estimate"] >= 0
+
+    # TOC titles stripped of UTF-8 BOM
+    assert report["toc"]["chapters_count"] == 2
+    for ch in report["toc"]["chapters"]:
+        assert "\ufeff" not in ch["title"]
+    for se in report["toc"]["sample_entries"]:
+        assert "\ufeff" not in se["title"]
+
+    # Style clusters populated with exact contract keys
+    clusters = report["style_clusters"]
+    assert len(clusters) >= 3
+    required_cluster_keys = {
+        "cluster_id",
+        "size",
+        "is_bold",
+        "is_italic",
+        "color_hex",
+        "char_count",
+        "char_share_pct",
+        "sample_text",
+        "suggested_role",
+    }
+    for cl in clusters:
+        assert set(cl.keys()) == required_cluster_keys
+        assert "\ufeff" not in cl["sample_text"]
+
+    roles_found = {cl["suggested_role"] for cl in clusters}
+    assert "paragraph" in roles_found
+    assert "section_h1" in roles_found
+    assert "chapter_title" in roles_found
+    assert "ignore" in roles_found
+
+    # Raster background fills detected with source == "raster" (both dark green header & pale blue box)
+    fills = report["top_fills"]
+    assert len(fills) >= 2
+    for fl in fills:
+        assert set(fl.keys()) == {"rgb", "hex", "count", "sample_texts", "source"}
+        assert fl["source"] == "raster"
+    # Verify dark green header bar (#235427 -> near (32, 80, 32)) and pale blue tint (#edf1fa -> near (232, 240, 248))
+    assert any(fl["rgb"][1] > fl["rgb"][0] + 20 and fl["rgb"][1] < 130 for fl in fills), f"Missing dark green banner fill: {fills}"
+    assert any(fl["rgb"][2] >= 232 and fl["rgb"][0] >= 216 for fl in fills), f"Missing pale blue box fill: {fills}"
+
+    # Repeating watermark detected with exact contract keys
+    watermarks = report["detected_watermarks"]
+    assert any("booksmedicos.org" in w["text"] for w in watermarks)
+    wm = next(w for w in watermarks if "booksmedicos.org" in w["text"])
+    assert set(wm.keys()) == {"text", "pattern", "page_count", "page_share_pct", "color_hex", "position"}
+    assert wm["position"] == "footer"
+    assert wm["color_hex"] == "#0080ff"
+    assert wm["page_count"] == 6
+
+    # Char anomalies flags U+FEFF from TOC
+    anomalies = report["char_anomalies"]
+    bom_anom = next((a for a in anomalies if a["code"] == "U+FEFF"), None)
+    assert bom_anom is not None
+    assert bom_anom["label"] == "UTF-8 BOM"
+    assert bom_anom["count"] >= 3
+    assert set(bom_anom.keys()) == {"code", "label", "count", "sample"}
+
+    # Draft profile valid against schema with style_attributes, style_rules, and ignore_text_patterns
+    draft = report["draft_profile"]
+    validate_profile(draft)
+    assert draft["font_classifier"]["mode"] == "style_attributes"
+    assert len(draft["font_classifier"].get("style_rules", [])) >= 2
+    assert len(draft.get("ignore_text_patterns", [])) >= 1
+    assert any("booksmedicos" in pat for pat in draft["ignore_text_patterns"])
+
+
+def test_split_book_only_slugs_and_bom_cleanup(tmp_path: Path):
+    src_pdf = tmp_path / "bom_book.pdf"
+    with pymupdf.open() as doc:
+        for i, txt in enumerate([
+            "Front Matter Cover",
+            "Chapter 1: Scope of Practice",
+            "Chapter 1 Page 2",
+            "Chapter 2: Inhaled Anesthetics",
+            "Chapter 2 Page 2",
+            "Chapter 3: Intravenous Anesthetics",
+        ]):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 90), txt, fontsize=12)
+        doc.set_toc([
+            [1, "\ufeffSection I - Introduction", 2],
+            [2, "1 - \ufeffScope of Practice", 2],
+            [2, "2 - \ufeffInhaled Anesthetics", 4],
+            [2, "3 - \ufeffIntravenous Anesthetics", 6],
+        ])
+        doc.save(src_pdf)
+
+    profile = _base_profile(
+        str(src_pdf),
+        book_id="bom_pilot_book",
+        title_en="BOM Pilot Book",
+        title_vi="Sách Thí điểm BOM",
+        publisher_preset="elsevier",
+        geometry={"page_size_pt": [595.0, 842.0], "columns": 1, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+
+    out_dir = tmp_path / "pilot_out"
+    res = split_book(src_pdf, profile, out_dir, only_slugs=["ch02"])
+
+    toc_path = out_dir / "raw" / "book_toc.json"
+    assert toc_path.is_file()
+    raw_toc_text = toc_path.read_text(encoding="utf-8")
+    assert "\ufeff" not in raw_toc_text and "\\ufeff" not in raw_toc_text
+
+    manifest = json.loads(raw_toc_text)
+    validate_book_ir(manifest)
+    slugs = [u["slug"] for u in manifest["units"]]
+    assert {"ch01", "ch02", "ch03"}.issubset(set(slugs))
+
+    assert res["units_count"] == len(manifest["units"])
+    assert res["extracted_count"] == 1
+    assert list(res["unit_pdfs"].keys()) == ["ch02"]
+    assert (out_dir / "raw" / "ch02.pdf").is_file()
+    assert not (out_dir / "raw" / "ch01.pdf").exists()
+    assert not (out_dir / "raw" / "ch03.pdf").exists()
+    assert not (out_dir / "raw" / "front_matter.pdf").exists()
+
+    with pymupdf.open(out_dir / "raw" / "ch02.pdf") as ch02_doc:
+        assert len(ch02_doc) == 2
+
+    with pytest.raises(ValueError, match="ch99"):
+        split_book(src_pdf, profile, tmp_path / "bad_slug_out", only_slugs=["ch99"])
+
+
+def test_inspect_real_millers_basics_if_present():
+    matches = list(Path("D:/BookTranslate").glob("*Basics*.pdf"))
+    if not matches:
+        pytest.skip("Real Miller's Basics PDF not present in D:/BookTranslate")
+
+    report = inspect_pdf(matches[0], sample_pages=16)
+    assert report["pdf_class"] == "flattened_raster_synthetic_fonts"
+    assert len(report["sample_pages_1based"]) == 16
+    assert report["toc"]["chapters_count"] >= 20
+    for ch in report["toc"]["chapters"]:
+        assert "\ufeff" not in ch["title"]
+    assert len(report["style_clusters"]) >= 5
+    assert len(report["top_fills"]) >= 1
+    assert all(fl["source"] == "raster" for fl in report["top_fills"])
+    assert any("booksmedicos.org" in w["text"].lower() for w in report["detected_watermarks"])
+    assert any(a["code"] == "U+FEFF" for a in report["char_anomalies"])
+
+    draft = report["draft_profile"]
+    validate_profile(draft)
+    assert draft["font_classifier"]["mode"] == "style_attributes"
+    assert len(draft["font_classifier"].get("style_rules", [])) >= 3
+    assert len(draft.get("ignore_text_patterns", [])) >= 1
+
 
 

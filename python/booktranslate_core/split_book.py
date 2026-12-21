@@ -8,6 +8,7 @@ from typing import Any
 
 import pymupdf
 
+from booktranslate_core._text_utils import normalize_text
 from booktranslate_core.models import validate_book_ir, validate_profile, write_json_utf8
 
 PART_RE = re.compile(r"^(?:PART|SECTION)\s+(?:[IVXLCDM]+|\d+)\b", re.IGNORECASE)
@@ -26,7 +27,7 @@ FRONT_RE = re.compile(
 
 
 def _clean_title(text: str) -> str:
-    return re.sub(r"\s+", " ", text.replace("\xad", "")).strip()
+    return normalize_text(text)
 
 
 def _parse_exclude_ranges(profile: dict[str, Any]) -> list[tuple[int, int]]:
@@ -270,15 +271,24 @@ def _build_manifest_structure(
     return parts, units
 
 
-def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | str) -> dict[str, Any]:
-    """Splits a source PDF into per-unit PDFs in ``raw/<slug>.pdf`` and ``raw/book_toc.json``."""
+def split_book(
+    pdf_path: Path | str,
+    profile: dict[str, Any],
+    out_dir: Path | str,
+    only_slugs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Splits a source PDF into per-unit PDFs in ``raw/<slug>.pdf`` and ``raw/book_toc.json``.
+
+    Always writes the full ``BookManifestIR`` to ``raw/book_toc.json``. When ``only_slugs``
+    is provided, validates every requested slug against the manifest (raising ``ValueError``
+    if any slug is unknown) and extracts only the matching ``raw/<slug>.pdf`` files.
+    """
     validate_profile(profile)
     src = Path(pdf_path)
     if not src.is_file():
         raise FileNotFoundError(f"Source PDF not found: {src}")
 
     raw_dir = Path(out_dir) / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
 
     with pymupdf.open(src) as doc:
         total_pages = len(doc)
@@ -287,8 +297,23 @@ def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | st
         toc_raw = doc.get_toc()
         parts, units = _build_manifest_structure(toc_raw, total_pages, profile)
 
+        available_slugs = {u["slug"] for u in units}
+        selected_slugs: set[str] | None = None
+        if only_slugs is not None:
+            requested = [str(s).strip() for s in only_slugs]
+            unknown = [s for s in requested if s not in available_slugs]
+            if unknown:
+                raise ValueError(
+                    f"Unknown unit slug(s) in only_slugs: {', '.join(unknown)}. "
+                    f"Available: {', '.join(u['slug'] for u in units)}"
+                )
+            selected_slugs = set(requested)
+
+        raw_dir.mkdir(parents=True, exist_ok=True)
         unit_pdfs: dict[str, str] = {}
         for unit in units:
+            if selected_slugs is not None and unit["slug"] not in selected_slugs:
+                continue
             start_p1, end_p1 = unit["pdf_pages_1based"]
             out_pdf = raw_dir / f"{unit['slug']}.pdf"
             with pymupdf.open() as out_doc:
@@ -314,6 +339,7 @@ def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | st
         "total_pages": total_pages,
         "parts_count": len(parts),
         "units_count": len(units),
+        "extracted_count": len(unit_pdfs),
         "unit_pdfs": unit_pdfs,
         "manifest": manifest,
     }
