@@ -45,7 +45,8 @@
             "build_unit",
             "merge_book",
             "generate_workflow",
-            "verify_golden_diff"
+            "verify_golden_diff",
+            "test_qa_sample"
           ]
         },
         "params": {

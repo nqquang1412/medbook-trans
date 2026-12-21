@@ -81,6 +81,47 @@ pub enum FontClassifierMode {
     Hybrid,
 }
 
+/// Semantic role assigned by a declarative style rule (`book_profile.v1.schema.json#/$defs/StyleRule`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleRole {
+    ChapterBanner,
+    ChapterTitle,
+    ChapterAuthors,
+    SectionH1,
+    SectionH2,
+    SectionH3,
+    Paragraph,
+    TableTitle,
+    TableBody,
+    CalloutTitle,
+    FigureCaption,
+    Ignore,
+}
+
+/// Style-attribute classification rule (`book_profile.v1.schema.json#/$defs/StyleRule`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StyleRule {
+    pub role: StyleRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_black_color: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_caps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_page_only: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FontClassifier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +139,7 @@ pub struct FontClassifier {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style_rules: Option<Vec<Map<String, Value>>>,
+    pub style_rules: Option<Vec<StyleRule>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -207,6 +248,8 @@ pub struct BookProfileV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_english_sections: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_text_patterns: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_ranges: Option<Vec<ExcludeRange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflow_theme: Option<ReflowTheme>,
@@ -265,8 +308,58 @@ impl BookProfileV1 {
                 self.tier1_policy.raster_default_dpi
             )));
         }
+        if let Some(rules) = self
+            .font_classifier
+            .as_ref()
+            .and_then(|fc| fc.style_rules.as_ref())
+        {
+            for (idx, rule) in rules.iter().enumerate() {
+                if let Some(min_size) = rule.min_size {
+                    if !min_size.is_finite() || min_size <= 0.0 {
+                        return Err(CoreError::Validation(format!(
+                            "font_classifier.style_rules[{idx}].min_size must be finite and > 0, got {min_size}"
+                        )));
+                    }
+                }
+                if let Some(max_size) = rule.max_size {
+                    if !max_size.is_finite() || max_size <= 0.0 {
+                        return Err(CoreError::Validation(format!(
+                            "font_classifier.style_rules[{idx}].max_size must be finite and > 0, got {max_size}"
+                        )));
+                    }
+                }
+                if let (Some(min_size), Some(max_size)) = (rule.min_size, rule.max_size) {
+                    if min_size > max_size {
+                        return Err(CoreError::Validation(format!(
+                            "font_classifier.style_rules[{idx}] has min_size ({min_size}) > max_size ({max_size})"
+                        )));
+                    }
+                }
+                if let Some(ref color_hex) = rule.color_hex {
+                    if !is_valid_hex_color(color_hex) {
+                        return Err(CoreError::Validation(format!(
+                            "font_classifier.style_rules[{idx}].color_hex {color_hex:?} must match ^#[0-9a-fA-F]{{6}}$"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(ref patterns) = self.ignore_text_patterns {
+            for (idx, pattern) in patterns.iter().enumerate() {
+                if pattern.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "ignore_text_patterns[{idx}] must be non-empty"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_valid_book_id(s: &str) -> bool {

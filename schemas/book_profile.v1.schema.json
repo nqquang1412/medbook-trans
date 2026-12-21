@@ -139,6 +139,14 @@
       },
       "description": "Section headings preserved verbatim in English (e.g., REFERENCES, SUGGESTED READINGS)."
     },
+    "ignore_text_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Regex patterns stripped during PDF extraction (e.g., repeating watermarks)."
+    },
     "exclude_ranges": {
       "type": "array",
       "items": {
@@ -324,7 +332,57 @@
         },
         "style_rules": {
           "type": "array",
-          "items": { "type": "object" }
+          "items": { "$ref": "#/$defs/StyleRule" }
+        }
+      }
+    },
+    "StyleRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role"],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "chapter_banner",
+            "chapter_title",
+            "chapter_authors",
+            "section_h1",
+            "section_h2",
+            "section_h3",
+            "paragraph",
+            "table_title",
+            "table_body",
+            "callout_title",
+            "figure_caption",
+            "ignore"
+          ]
+        },
+        "min_size": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_size": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "color_hex": {
+          "$ref": "#/$defs/HexColor"
+        },
+        "non_black_color": {
+          "type": "boolean"
+        },
+        "bold": {
+          "type": "boolean"
+        },
+        "italic": {
+          "type": "boolean"
+        },
+        "all_caps": {
+          "type": "boolean"
+        },
+        "first_page_only": {
+          "type": "boolean"
         }
       }
     },

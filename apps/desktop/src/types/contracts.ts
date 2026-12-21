@@ -16,6 +16,20 @@ export const TAURI_COMMANDS = {
   mergeBook: "merge_book",
   cancelJob: "cancel_job",
   generateAntigravityPack: "generate_antigravity_pack",
+  // Phase 2: PDF Wizard, Glossary Master, and Text-Only External API
+  inspectPdf: "inspect_pdf",
+  saveBookProfile: "save_book_profile",
+  runWizardPilot: "run_wizard_pilot",
+  importGlossaryWorkspace: "import_glossary_workspace",
+  queryGlossaryTerms: "query_glossary_terms",
+  upsertGlossaryTerm: "upsert_glossary_term",
+  deleteGlossaryTerm: "delete_glossary_term",
+  listGlossaryConflicts: "list_glossary_conflicts",
+  resolveGlossaryConflict: "resolve_glossary_conflict",
+  testGlossaryQaSample: "test_glossary_qa_sample",
+  publishGlossary: "publish_glossary",
+  estimateExternalApiJob: "estimate_external_api_job",
+  runExternalApiJob: "run_external_api_job",
 } as const;
 
 export type TauriCommandName = (typeof TAURI_COMMANDS)[keyof typeof TAURI_COMMANDS];
@@ -400,6 +414,390 @@ export interface JobProgressEvent {
   pct: number;
   stage: string;
   message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Book Profile v1 (`schemas/book_profile.v1.schema.json`)
+// ---------------------------------------------------------------------------
+
+export type PdfClass = "vector_born_digital" | "flattened_raster_synthetic_fonts";
+
+export type PublisherPreset = "elsevier" | "lww" | "mcgraw_hill" | "oxford" | "custom";
+
+export type LanguageVariant = "us" | "uk";
+
+export type Deliverable = "pdf_1to1" | "pdf_reflow_a4" | "epub3" | "epub3_lite";
+
+export type StyleRole =
+  | "chapter_banner"
+  | "chapter_title"
+  | "chapter_authors"
+  | "section_h1"
+  | "section_h2"
+  | "section_h3"
+  | "paragraph"
+  | "table_title"
+  | "table_body"
+  | "callout_title"
+  | "figure_caption"
+  | "ignore";
+
+export interface StyleRule {
+  role: StyleRole;
+  min_size?: number;
+  max_size?: number;
+  color_hex?: HexColor;
+  non_black_color?: boolean;
+  bold?: boolean;
+  italic?: boolean;
+  all_caps?: boolean;
+  first_page_only?: boolean;
+}
+
+export type FontClassifierMode = "prefix" | "style_attributes" | "hybrid";
+
+export interface FontClassifier {
+  mode?: FontClassifierMode;
+  body_prefixes?: string[];
+  heading_prefixes?: string[];
+  artwork_prefixes?: string[];
+  italic_prefixes?: string[];
+  bold_prefixes?: string[];
+  symbol_prefixes?: string[];
+  style_rules?: StyleRule[];
+  [key: string]: unknown;
+}
+
+export interface CalloutRule {
+  kind: string;
+  title_patterns?: string[];
+  fill_hex?: HexColor;
+  border_hex?: HexColor;
+  style?: string;
+  [key: string]: unknown;
+}
+
+export interface PageGeometry {
+  page_size_pt: [number, number];
+  columns: 1 | 2;
+  recto_verso_offset_pt: number;
+  page_number_offset: number;
+  margins_pt?: [number, number, number, number];
+  gutter_pt?: number;
+  header_y_pt?: number;
+  footer_y_pt?: number;
+}
+
+export interface Tier1Policy {
+  vector_fill_false: boolean;
+  raster_default_dpi: number;
+  force_srgb: boolean;
+  transcode_jpx: boolean;
+}
+
+export type PaletteValue = HexColor | HexColor[] | Record<string, HexColor>;
+
+export type ExcludeRange =
+  | PageRange1Based
+  | {
+      start: number;
+      end: number;
+      reason?: string;
+    };
+
+export interface ReflowTheme {
+  font_family?: string;
+  font_size_pt?: number;
+  page_size?: string;
+  primary_color?: HexColor;
+  gutter_badges?: boolean;
+  css_overrides?: string;
+  [key: string]: unknown;
+}
+
+export type BlankPageMode = "keep" | "drop_in_reflow" | "drop_all";
+
+export type BlankPagePolicy =
+  | BlankPageMode
+  | {
+      mode: BlankPageMode;
+      min_text_chars?: number;
+      ignore_headers_footers?: boolean;
+    };
+
+export interface BookProfileV1 {
+  schema_version: "1.0";
+  book_id: string;
+  title_en: string;
+  title_vi: string;
+  source_pdf: string;
+  pdf_class: PdfClass;
+  publisher_preset: PublisherPreset;
+  language_variant: LanguageVariant;
+  geometry: PageGeometry;
+  deliverables: Deliverable[];
+  tier1_policy: Tier1Policy;
+  profile_hooks_path?: string | null;
+  glossary_override_path?: string | null;
+  font_classifier?: FontClassifier;
+  palette?: Record<string, PaletteValue>;
+  callout_rules?: CalloutRule[];
+  char_cleanup_map?: Record<string, string>;
+  keep_english_sections?: string[];
+  ignore_text_patterns?: string[];
+  exclude_ranges?: ExcludeRange[];
+  reflow_theme?: ReflowTheme;
+  blank_page_policy?: BlankPagePolicy;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: PDF Inspector & Profile Wizard (`inspect_pdf.py`, Screen 4)
+// ---------------------------------------------------------------------------
+
+export interface InspectFontSample {
+  font: string;
+  char_count: number;
+  char_share_pct: number;
+  median_size: number;
+  sample_text: string;
+}
+
+export interface InspectStyleCluster {
+  cluster_id: string;
+  size: number;
+  is_bold: boolean;
+  is_italic: boolean;
+  color_hex: HexColor;
+  char_count: number;
+  char_share_pct: number;
+  sample_text: string;
+  suggested_role: string;
+}
+
+export interface InspectFillSample {
+  rgb: [number, number, number];
+  hex: HexColor;
+  count: number;
+  sample_texts: string[];
+  source?: "vector" | "raster";
+}
+
+export interface InspectWatermark {
+  text: string;
+  pattern: string;
+  page_count: number;
+  page_share_pct: number;
+  color_hex?: HexColor | null;
+  position?: string;
+}
+
+export interface InspectCharAnomaly {
+  code: string;
+  label: string;
+  count: number;
+  sample?: string;
+}
+
+export interface InspectTocChapter {
+  chapter: number;
+  title: string;
+  start_page_1based: number;
+  end_page_1based: number;
+  page_count: number;
+}
+
+export interface InspectTocSummary {
+  total_entries: number;
+  counts_by_level: Record<string, number>;
+  detected_chapter_level: number | null;
+  chapters_count: number;
+  chapters: InspectTocChapter[];
+  sample_entries: Array<{
+    level: number;
+    title: string;
+    page_1based: number;
+  }>;
+}
+
+export interface InspectPdfReport {
+  pdf_path: string;
+  pdf_class: PdfClass;
+  page_count: number;
+  sampled_pages_count: number;
+  sample_pages_1based: number[];
+  page_size_pt: [number, number];
+  columns_guess: 1 | 2;
+  recto_verso_offset_pt: number;
+  top_fonts: InspectFontSample[];
+  style_clusters: InspectStyleCluster[];
+  top_fills: InspectFillSample[];
+  detected_watermarks: InspectWatermark[];
+  char_anomalies: InspectCharAnomaly[];
+  tables_estimate: number;
+  flowcharts_estimate: number;
+  toc: InspectTocSummary;
+  unique_images_count: number;
+  cmyk_count: number;
+  jpx_count: number;
+  jbig2_count: number;
+  vector_drawings_avg: number;
+  draft_profile: BookProfileV1;
+}
+
+export interface WizardPilotResult {
+  book_id: string;
+  slug: string;
+  units_count: number;
+  tables_count: number;
+  assets_count: number;
+  batches_count: number;
+  callout_containers_count?: number;
+  references_count?: number;
+  unit_dir?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: 3-Layer Glossary Master (`medbook_core::glossary`, Screen 5)
+// ---------------------------------------------------------------------------
+
+export type GlossaryLayer = "global" | "variant" | "book";
+
+export type GlossaryEntryKind =
+  | "core_term"
+  | "dict_entry"
+  | "trap"
+  | "book_label"
+  | "drug_convention"
+  | "abbreviation";
+
+export type GlossaryLockLevel = "locked" | "preferred" | "context" | "dict";
+
+export interface GlossaryTerm {
+  id: string;
+  layer: GlossaryLayer;
+  scope_key: string;
+  entry_kind: GlossaryEntryKind;
+  en: string;
+  vi: string;
+  specialty: string | null;
+  lock_level: GlossaryLockLevel;
+  forbidden: string[];
+  context_warn: string[];
+  note: string | null;
+  source_ref: string | null;
+  updated_at: string;
+}
+
+export interface GlossaryQueryFilter {
+  query?: string | null;
+  layer?: GlossaryLayer | null;
+  scope_key?: string | null;
+  entry_kind?: GlossaryEntryKind | null;
+  lock_level?: GlossaryLockLevel | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface GlossaryPageResult {
+  total: number;
+  items: GlossaryTerm[];
+}
+
+export interface GlossaryImportSummary {
+  core_terms: number;
+  traps: number;
+  dict_entries: number;
+  variant_entries: number;
+  book_entries: number;
+  conflicts_detected: number;
+  books_imported: string[];
+}
+
+export type ConflictResolution = "unresolved" | "regional_valid" | "resolved";
+
+export interface GlossaryConflict {
+  id: string;
+  en_norm: string;
+  term_a_id: string;
+  term_b_id: string;
+  layer_a: GlossaryLayer;
+  scope_a: string;
+  vi_a: string;
+  layer_b: GlossaryLayer;
+  scope_b: string;
+  vi_b: string;
+  resolution: ConflictResolution;
+  note: string | null;
+  updated_at: string;
+}
+
+export interface GlossaryPublishResult {
+  backup_files: string[];
+  written_files: string[];
+  override_files: string[];
+  core_terms_count: number;
+  traps_count: number;
+  dict_entries_count: number;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Text-Only External API (`medbook_core::ai::external_api`)
+// ---------------------------------------------------------------------------
+
+export type ExternalApiProviderKind =
+  | "openai_compatible"
+  | "gemini"
+  | "anthropic"
+  | "ollama";
+
+export type ExternalApiMode = "translate" | "blind_review";
+
+export interface ExternalApiConfig {
+  provider: ExternalApiProviderKind;
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  input_cost_per_1m_usd: number;
+  output_cost_per_1m_usd: number;
+  timeout_secs: number;
+  max_retries: number;
+}
+
+export interface ExternalApiJobSpec {
+  book_id: string;
+  unit_slugs: string[];
+  concurrency: number;
+  mode: ExternalApiMode;
+  overwrite_existing: boolean;
+}
+
+export interface DryRunEstimate {
+  book_id: string;
+  total_batches: number;
+  pending_batches: number;
+  skipped_existing_batches: number;
+  text_units_count: number;
+  skipped_visual_units: string[];
+  estimated_input_tokens: number;
+  estimated_output_tokens: number;
+  estimated_cost_usd: number;
+  confirmation_hash: string;
+}
+
+export interface ExternalApiBatchFailure {
+  slug: string;
+  batch_file: string;
+  error: string;
+}
+
+export interface ExternalApiRunResult {
+  completed_batches: number;
+  skipped_batches: number;
+  failed_batches: ExternalApiBatchFailure[];
+  skipped_visual_units: string[];
+  actual_input_tokens: number;
+  actual_output_tokens: number;
+  cancelled: boolean;
 }
 
 export interface TauriApi {
