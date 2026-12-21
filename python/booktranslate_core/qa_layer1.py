@@ -127,6 +127,7 @@ def _parse_base_traps(
     global_traps: list[tuple[str, str]] = list(qa_mod.HARD_BANNED_PHRASES)
     context_traps: list[tuple[str, list[str], str]] = []
     global_seen = {t[0] for t in global_traps}
+    context_seen: set[tuple[str, tuple[str, ...]]] = set()
 
     for item in trap_items:
         if not isinstance(item, dict):
@@ -140,24 +141,44 @@ def _parse_base_traps(
         forbidden = item.get("forbidden_raw") or item.get("forbidden", "")
         reason = f"Glossary trap ({en_raw} -> {item.get('required', '')})"
 
-        raw_phrases: list[str] = []
         if isinstance(forbidden, str) and forbidden.strip():
-            raw_phrases.extend(re.split(r"[,;/]", forbidden))
+            # Legacy forbidden_raw path: strictly identical to shared/engine/qa_check.py
+            for phrase in re.split(r"[,;/]", forbidden):
+                p = re.sub(r"\(.*?\)", "", phrase).strip().lower()
+                if len(p) < 6 or p in global_seen:
+                    continue
+                if p in _CONTEXT_ONLY_VI and en_tokens:
+                    context_traps.append((p, en_tokens, reason))
+                    context_seen.add((p, tuple(en_tokens)))
+                else:
+                    global_traps.append((p, reason))
+                    global_seen.add(p)
         else:
-            if isinstance(item.get("hard_forbidden"), list):
-                raw_phrases.extend(str(p) for p in item["hard_forbidden"])
-            if isinstance(item.get("context_warn"), list):
-                raw_phrases.extend(str(p) for p in item["context_warn"])
-
-        for phrase in raw_phrases:
-            p = re.sub(r"\(.*?\)", "", phrase).strip().lower()
-            if len(p) < 6 or p in global_seen:
-                continue
-            if p in _CONTEXT_ONLY_VI and en_tokens:
-                context_traps.append((p, en_tokens, reason))
-            else:
-                global_traps.append((p, reason))
-                global_seen.add(p)
+            # Structured hard_forbidden / context_warn fallback when forbidden_raw is absent/empty
+            raw_hard = item.get("hard_forbidden")
+            if isinstance(raw_hard, list):
+                for phrase in raw_hard:
+                    p = re.sub(r"\(.*?\)", "", str(phrase)).strip().lower()
+                    if len(p) < 2 or p in global_seen:
+                        continue
+                    if p in _CONTEXT_ONLY_VI and en_tokens:
+                        ctx_key = (p, tuple(en_tokens))
+                        if ctx_key not in context_seen:
+                            context_traps.append((p, en_tokens, reason))
+                            context_seen.add(ctx_key)
+                    else:
+                        global_traps.append((p, reason))
+                        global_seen.add(p)
+            raw_ctx = item.get("context_warn")
+            if isinstance(raw_ctx, list) and en_tokens:
+                for phrase in raw_ctx:
+                    p = re.sub(r"\(.*?\)", "", str(phrase)).strip().lower()
+                    if len(p) < 2:
+                        continue
+                    ctx_key = (p, tuple(en_tokens))
+                    if ctx_key not in context_seen:
+                        context_traps.append((p, en_tokens, reason))
+                        context_seen.add(ctx_key)
 
     return global_traps, context_traps
 

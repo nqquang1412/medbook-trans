@@ -572,6 +572,8 @@ export interface InspectStyleCluster {
   char_share_pct: number;
   sample_text: string;
   suggested_role: string;
+  all_caps_ratio?: number;
+  is_all_caps?: boolean;
 }
 
 export interface InspectFillSample {

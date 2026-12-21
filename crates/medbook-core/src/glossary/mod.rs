@@ -1030,8 +1030,12 @@ pub fn build_effective_snapshot(
 
     // Track phrases already covered by active global traps so extra_* doesn't duplicate them.
     let mut active_global_hard: HashSet<String> = HashSet::new();
-    let mut active_global_ctx: HashSet<String> = HashSet::new();
+    let mut active_global_ctx: HashSet<(String, Vec<String>)> = HashSet::new();
     let mut traps_json: Vec<Value> = Vec::new();
+    let mut extra_global_traps: Vec<ExtraGlobalTrap> = Vec::new();
+    let mut extra_context_traps: Vec<ExtraContextTrap> = Vec::new();
+    let mut seen_extra_global: HashSet<String> = HashSet::new();
+    let mut seen_extra_ctx: HashSet<(String, Vec<String>)> = HashSet::new();
 
     for (idx, g_rec) in global_traps.iter().enumerate() {
         let g = &g_rec.term;
@@ -1121,48 +1125,81 @@ pub fn build_effective_snapshot(
             continue;
         }
 
-        let forbidden_raw = if drop_from_hard.is_empty() && drop_from_ctx.is_empty() {
-            resolve_trap_forbidden_raw(g, orig_meta)
+        let is_unmodified_legacy_trap = orig_meta.is_some_and(|meta| {
+            meta.hard_forbidden == g.forbidden && meta.context_warn == g.context_warn
+        });
+        let en_tokens = split_en_tokens(&g.en);
+
+        if is_unmodified_legacy_trap && drop_from_hard.is_empty() && drop_from_ctx.is_empty() {
+            // Unmodified imported legacy trap: preserve exact legacy `forbidden_raw` in
+            // `snapshot.traps` for 100% Gate 2 parity with `shared/engine/qa_check.py`.
+            let forbidden_raw = resolve_trap_forbidden_raw(g, orig_meta);
+
+            for p in &remaining_hard {
+                active_global_hard.insert(p.trim().to_lowercase());
+            }
+            for p in &remaining_ctx {
+                active_global_ctx.insert((p.trim().to_lowercase(), en_tokens.clone()));
+            }
+
+            let stt = if g_rec.sort_order > 0 {
+                g_rec.sort_order.to_string()
+            } else {
+                (idx + 1).to_string()
+            };
+
+            traps_json.push(json!({
+                "stt": stt,
+                "en": g.en,
+                "forbidden_raw": forbidden_raw,
+                "required": g.vi,
+                "specialty": g.specialty.clone().unwrap_or_default(),
+                "ref": g.source_ref.clone().unwrap_or_default(),
+                "hard_forbidden": remaining_hard,
+                "context_warn": remaining_ctx,
+            }));
         } else {
-            remaining_hard
-                .iter()
-                .chain(remaining_ctx.iter())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+            // User-created, user-edited, or higher-layer-filtered Global trap: route
+            // hard_forbidden -> extra_global_traps and context_warn -> extra_context_traps
+            // so short (>=2 chars) phrases are never dropped and context_warn phrases are
+            // never misclassified as unconditional hard bans.
+            let reason = format!("global glossary trap ({} -> {})", g.en, g.vi);
 
-        for p in &remaining_hard {
-            active_global_hard.insert(p.trim().to_lowercase());
+            for phrase in &remaining_hard {
+                let lp = phrase.trim().to_lowercase();
+                if lp.chars().count() < 2 {
+                    continue;
+                }
+                active_global_hard.insert(lp.clone());
+                if seen_extra_global.insert(lp.clone()) {
+                    extra_global_traps.push(ExtraGlobalTrap {
+                        phrase: lp,
+                        reason: reason.clone(),
+                    });
+                }
+            }
+
+            if !en_tokens.is_empty() {
+                for phrase in &remaining_ctx {
+                    let lp = phrase.trim().to_lowercase();
+                    if lp.chars().count() < 2 {
+                        continue;
+                    }
+                    let key = (lp.clone(), en_tokens.clone());
+                    active_global_ctx.insert(key.clone());
+                    if seen_extra_ctx.insert(key) {
+                        extra_context_traps.push(ExtraContextTrap {
+                            phrase: lp,
+                            en_tokens: en_tokens.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+            }
         }
-        for p in &remaining_ctx {
-            active_global_ctx.insert(p.trim().to_lowercase());
-        }
-
-        let stt = if g_rec.sort_order > 0 {
-            g_rec.sort_order.to_string()
-        } else {
-            (idx + 1).to_string()
-        };
-
-        traps_json.push(json!({
-            "stt": stt,
-            "en": g.en,
-            "forbidden_raw": forbidden_raw,
-            "required": g.vi,
-            "specialty": g.specialty.clone().unwrap_or_default(),
-            "ref": g.source_ref.clone().unwrap_or_default(),
-            "hard_forbidden": remaining_hard,
-            "context_warn": remaining_ctx,
-        }));
     }
 
     // 3. Emit Variant/Book extra traps (Book already took precedence over Variant per en_norm).
-    let mut extra_global_traps: Vec<ExtraGlobalTrap> = Vec::new();
-    let mut extra_context_traps: Vec<ExtraContextTrap> = Vec::new();
-    let mut seen_extra_global: HashSet<String> = HashSet::new();
-    let mut seen_extra_ctx: HashSet<(String, Vec<String>)> = HashSet::new();
-
     for (en_norm, rec) in &higher_traps_by_en {
         let t = &rec.term;
         let t_rank = t.layer.precedence_rank();
@@ -1187,7 +1224,7 @@ pub fn build_effective_snapshot(
 
         for phrase in &t.forbidden {
             let lp = phrase.trim().to_lowercase();
-            if lp.is_empty() {
+            if lp.chars().count() < 2 {
                 continue;
             }
             if book_allowed_vi_lowers.iter().any(|vi| vi.contains(&lp)) {
@@ -1213,32 +1250,34 @@ pub fn build_effective_snapshot(
             }
         }
 
-        for phrase in &t.context_warn {
-            let lp = phrase.trim().to_lowercase();
-            if lp.is_empty() {
-                continue;
-            }
-            if book_allowed_vi_lowers.iter().any(|vi| vi.contains(&lp)) {
-                record_disabled_phrase(
-                    &lp,
-                    GlossaryLayer::Book.precedence_rank(),
-                    &mut disabled_by_rank,
-                );
-                continue;
-            }
-            if disabled_by_rank.get(&lp).is_some_and(|&r| r >= t_rank)
-                || active_global_ctx.contains(&lp)
-            {
-                continue;
-            }
-            disabled_by_rank.remove(&lp);
-            let key = (lp.clone(), en_tokens.clone());
-            if seen_extra_ctx.insert(key) {
-                extra_context_traps.push(ExtraContextTrap {
-                    phrase: lp,
-                    en_tokens: en_tokens.clone(),
-                    reason: reason.clone(),
-                });
+        if !en_tokens.is_empty() {
+            for phrase in &t.context_warn {
+                let lp = phrase.trim().to_lowercase();
+                if lp.chars().count() < 2 {
+                    continue;
+                }
+                if book_allowed_vi_lowers.iter().any(|vi| vi.contains(&lp)) {
+                    record_disabled_phrase(
+                        &lp,
+                        GlossaryLayer::Book.precedence_rank(),
+                        &mut disabled_by_rank,
+                    );
+                    continue;
+                }
+                let key = (lp.clone(), en_tokens.clone());
+                if disabled_by_rank.get(&lp).is_some_and(|&r| r >= t_rank)
+                    || active_global_ctx.contains(&key)
+                {
+                    continue;
+                }
+                disabled_by_rank.remove(&lp);
+                if seen_extra_ctx.insert(key) {
+                    extra_context_traps.push(ExtraContextTrap {
+                        phrase: lp,
+                        en_tokens: en_tokens.clone(),
+                        reason: reason.clone(),
+                    });
+                }
             }
         }
     }

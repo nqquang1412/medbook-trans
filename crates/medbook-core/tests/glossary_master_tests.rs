@@ -533,9 +533,18 @@ fn crud_and_layered_snapshot_inheritance_order() {
     assert_eq!(epi_us.layer, GlossaryLayer::Variant);
     assert_eq!(epi_us.scope_key, "us");
     assert_eq!(epi_us.vi, "epinephrine");
-    // Ordinary dict & non-trap terms must NOT emit spurious QA traps
-    assert_eq!(snap_us_global.traps.len(), 1);
-    assert!(snap_us_global.extra_global_traps.is_empty());
+    // Ordinary dict & non-trap terms must NOT emit spurious QA traps; user-created global trap
+    // routes faithfully into extra_global_traps (2 phrases) rather than legacy traps[].
+    assert!(snap_us_global.traps.is_empty());
+    let us_extra_phrases: HashSet<&str> = snap_us_global
+        .extra_global_traps
+        .iter()
+        .map(|t| t.phrase.as_str())
+        .collect();
+    assert_eq!(
+        us_extra_phrases,
+        HashSet::from(["gây mê vùng", "vô cảm vùng"])
+    );
     assert!(snap_us_global.extra_context_traps.is_empty());
 
     let snap_uk_global =
@@ -572,8 +581,16 @@ fn crud_and_layered_snapshot_inheritance_order() {
         .iter()
         .any(|t| t.en == "KEY POINTS" && t.vi == "ĐIỂM CỐT LÕI"));
     // Still ZERO spurious traps from KEY POINTS or abdomen!
-    assert_eq!(snap_barash.traps.len(), 1);
-    assert!(snap_barash.extra_global_traps.is_empty());
+    assert!(snap_barash.traps.is_empty());
+    let barash_extra_phrases: HashSet<&str> = snap_barash
+        .extra_global_traps
+        .iter()
+        .map(|t| t.phrase.as_str())
+        .collect();
+    assert_eq!(
+        barash_extra_phrases,
+        HashSet::from(["gây mê vùng", "vô cảm vùng"])
+    );
     assert!(snap_barash.extra_context_traps.is_empty());
 
     // 5. Higher-precedence book trap disabling a global trap phrase
@@ -611,6 +628,13 @@ fn crud_and_layered_snapshot_inheritance_order() {
         .extra_global_traps
         .iter()
         .any(|t| t.phrase == "tê vùng sai"));
+    assert!(
+        !snap_barash_override
+            .extra_global_traps
+            .iter()
+            .any(|t| t.phrase == "vô cảm vùng"),
+        "disabled global phrase must not remain in extra_global_traps"
+    );
 
     // 6. Delete works and refreshes snapshots/conflicts cleanly
     assert!(delete_term(&mut db, &override_trap.id).expect("delete override trap"));
@@ -621,7 +645,15 @@ fn crud_and_layered_snapshot_inheritance_order() {
         build_effective_snapshot(&db, LanguageVariant::Us, Some("barash_9th"))
             .expect("barash snapshot after delete");
     assert!(snap_after_delete.disabled_traps.is_empty());
-    assert!(snap_after_delete.extra_global_traps.is_empty());
+    let after_delete_phrases: HashSet<&str> = snap_after_delete
+        .extra_global_traps
+        .iter()
+        .map(|t| t.phrase.as_str())
+        .collect();
+    assert_eq!(
+        after_delete_phrases,
+        HashSet::from(["gây mê vùng", "vô cảm vùng"])
+    );
     assert!(!snap_after_delete
         .locked_terms
         .iter()
@@ -1023,16 +1055,41 @@ fn editing_global_trap_note_preserves_forbidden_raw_in_snapshot_and_publish() {
         "ung thư gan (lỗi OCR từ hepatoma)"
     );
 
-    // Now modify `context_warn`: `forbidden_raw` must synthesize strictly from phrase arrays, never `note`.
+    // Now modify `context_warn`: edited global trap routes faithfully into `extra_context_traps`
+    // (NOT into legacy `traps` where non-hardcoded context_warn would become a hard ban),
+    // while published `glossary_rules.json` still synthesizes `forbidden_raw` strictly from phrase arrays.
     hematoma.context_warn.push("u gan ác tính".to_string());
     upsert_term(&mut db, &hematoma).expect("update hematoma context_warn");
     let snap2 = build_effective_snapshot(&db, LanguageVariant::Us, None).expect("build snapshot 2");
-    let snap2_hematoma = snap2
-        .traps
+    assert!(
+        !snap2.traps.iter().any(|t| t["en"] == "hematoma"),
+        "edited global trap should route via extra_context_traps rather than legacy traps"
+    );
+    assert!(
+        !snap2
+            .extra_global_traps
+            .iter()
+            .any(|t| t.phrase == "u gan ác tính"),
+        "context_warn must never be promoted into extra_global_traps"
+    );
+    assert!(snap2.extra_context_traps.iter().any(|t| {
+        t.phrase == "ung thư gan" && t.en_tokens.contains(&"hematoma".to_string())
+    }));
+    assert!(snap2.extra_context_traps.iter().any(|t| {
+        t.phrase == "u gan ác tính" && t.en_tokens.contains(&"hematoma".to_string())
+    }));
+
+    publish_glossaries(tmp.path(), &db, false).expect("re-publish after context_warn edit");
+    let rules_val2: Value =
+        serde_json::from_str(&fs::read_to_string(&rules_path).expect("read re-published rules"))
+            .expect("parse re-published rules");
+    let pub_hematoma2 = rules_val2["traps"]
+        .as_array()
+        .expect("traps array")
         .iter()
         .find(|t| t["en"] == "hematoma")
-        .expect("hematoma in snapshot 2");
-    assert_eq!(snap2_hematoma["forbidden_raw"], "ung thư gan, u gan ác tính");
+        .expect("hematoma in re-published rules");
+    assert_eq!(pub_hematoma2["forbidden_raw"], "ung thư gan, u gan ác tính");
 }
 
 #[test]
@@ -1255,23 +1312,14 @@ fn variant_non_trap_does_not_suppress_book_trap_and_parenthetical_warning_keeps_
         "lower-precedence Variant non-trap must not override Book trap: disabled={:?}",
         snap.disabled_traps
     );
-    let regional_trap = snap
-        .traps
-        .iter()
-        .find(|t| t["en"] == "regional anesthesia")
-        .expect("regional anesthesia global trap still active");
-    let regional_hard: Vec<&str> = regional_trap["hard_forbidden"]
-        .as_array()
-        .expect("hard_forbidden array")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    assert!(regional_hard.contains(&"vô cảm vùng"));
-    assert!(regional_hard.contains(&"gây mê vùng"));
-    assert!(snap
+    let extra_hard: HashSet<&str> = snap
         .extra_global_traps
         .iter()
-        .any(|t| t.phrase == "tê cục bộ sai"));
+        .map(|t| t.phrase.as_str())
+        .collect();
+    assert!(extra_hard.contains("vô cảm vùng"));
+    assert!(extra_hard.contains("gây mê vùng"));
+    assert!(extra_hard.contains("tê cục bộ sai"));
 
     // 2. Parenthetical warning `(cấm gây mê tủy sống)` MUST NOT disable the global spinal trap.
     assert!(
@@ -1280,9 +1328,245 @@ fn variant_non_trap_does_not_suppress_book_trap_and_parenthetical_warning_keeps_
         snap.disabled_traps
     );
     assert!(
-        snap.traps.iter().any(|t| t["en"] == "spinal anesthesia"),
+        extra_hard.contains("gây mê tủy sống"),
         "global spinal anesthesia trap must remain active"
     );
+}
+
+#[test]
+fn user_created_global_context_warn_and_short_forbidden_route_faithfully() {
+    let mut db = StudioDb::open_in_memory().expect("open in-memory db");
+
+    // 1. User creates Global term with short (4-char) & multi-word context_warn phrases
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: String::new(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "block".to_string(),
+            vi: "phong bế".to_string(),
+            specialty: Some("GMHS".to_string()),
+            lock_level: GlossaryLockLevel::Context,
+            forbidden: vec![],
+            context_warn: vec!["mạch".to_string(), "cản trở".to_string()],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert global context_warn trap");
+
+    // 2. User creates Global term with short 4-char hard forbidden phrase ("mạch")
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: String::new(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "vessel".to_string(),
+            vi: "mạch máu".to_string(),
+            specialty: Some("Giải phẫu".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec!["mạch".to_string()],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert global short forbidden trap");
+
+    let snap = build_effective_snapshot(&db, LanguageVariant::Us, None).expect("build snapshot");
+    assert!(
+        snap.traps.is_empty(),
+        "user-created global traps must route via extra_* rather than legacy traps"
+    );
+    // "cản trở" must ONLY appear in extra_context_traps (never unconditional extra_global_traps!)
+    assert!(
+        !snap.extra_global_traps.iter().any(|t| t.phrase == "cản trở"),
+        "context_warn phrase 'cản trở' must never become an unconditional hard ban"
+    );
+    assert!(
+        snap.extra_global_traps.iter().any(|t| t.phrase == "mạch"),
+        "short 4-char forbidden phrase 'mạch' must be preserved in extra_global_traps"
+    );
+    assert!(snap.extra_context_traps.iter().any(|t| {
+        t.phrase == "mạch" && t.en_tokens == vec!["block".to_string()]
+    }));
+    assert!(snap.extra_context_traps.iter().any(|t| {
+        t.phrase == "cản trở" && t.en_tokens == vec!["block".to_string()]
+    }));
+
+    // 3. Higher-precedence Book override dropping "cản trở" honors Book > Variant > Global
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "book:barash_9th:block_override".to_string(),
+            layer: GlossaryLayer::Book,
+            scope_key: "barash_9th".to_string(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "block".to_string(),
+            vi: "phong bế".to_string(),
+            specialty: None,
+            lock_level: GlossaryLockLevel::Context,
+            forbidden: vec![],
+            context_warn: vec!["mạch".to_string()],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert book override");
+
+    let snap_book = build_effective_snapshot(&db, LanguageVariant::Us, Some("barash_9th"))
+        .expect("build barash snapshot");
+    assert!(snap_book.disabled_traps.contains(&"cản trở".to_string()));
+    assert!(!snap_book
+        .extra_context_traps
+        .iter()
+        .any(|t| t.phrase == "cản trở"));
+    assert!(snap_book.extra_context_traps.iter().any(|t| {
+        t.phrase == "mạch" && t.en_tokens == vec!["block".to_string()]
+    }));
+}
+
+#[test]
+fn same_region_us_uk_drug_pair_conflict_stays_unresolved_while_cross_region_is_regional_valid() {
+    let mut db = StudioDb::open_in_memory().expect("open in-memory db");
+
+    // Global baseline epinephrine
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "global:core:epi".to_string(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::CoreTerm,
+            en: "epinephrine".to_string(),
+            vi: "epinephrine (global)".to_string(),
+            specialty: Some("Dược lý".to_string()),
+            lock_level: GlossaryLockLevel::Preferred,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert global epinephrine");
+
+    // US variant defines epinephrine -> epinephrine
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "variant:us:epinephrine".to_string(),
+            layer: GlossaryLayer::Variant,
+            scope_key: "us".to_string(),
+            entry_kind: GlossaryEntryKind::DrugConvention,
+            en: "epinephrine".to_string(),
+            vi: "epinephrine".to_string(),
+            specialty: Some("USAN".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert us variant epinephrine");
+
+    // UK variant defines adrenaline -> adrenaline
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "variant:uk:adrenaline".to_string(),
+            layer: GlossaryLayer::Variant,
+            scope_key: "uk".to_string(),
+            entry_kind: GlossaryEntryKind::DrugConvention,
+            en: "adrenaline".to_string(),
+            vi: "adrenaline".to_string(),
+            specialty: Some("BAN".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert uk variant adrenaline");
+
+    // US book barash_9th mistakenly defines adrenaline -> adrenaline (same-region US vs US!)
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "book:barash_9th:adrenaline".to_string(),
+            layer: GlossaryLayer::Book,
+            scope_key: "barash_9th".to_string(),
+            entry_kind: GlossaryEntryKind::DrugConvention,
+            en: "adrenaline".to_string(),
+            vi: "adrenaline".to_string(),
+            specialty: Some("Barash".to_string()),
+            lock_level: GlossaryLockLevel::Preferred,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert us book adrenaline");
+
+    // UK book oxford_5th mistakenly defines epinephrine -> epinephrine (same-region UK vs UK!)
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "book:oxford_5th:epinephrine".to_string(),
+            layer: GlossaryLayer::Book,
+            scope_key: "oxford_5th".to_string(),
+            entry_kind: GlossaryEntryKind::DrugConvention,
+            en: "epinephrine".to_string(),
+            vi: "epinephrine".to_string(),
+            specialty: Some("Oxford".to_string()),
+            lock_level: GlossaryLockLevel::Preferred,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert uk book epinephrine");
+
+    let all = list_conflicts(&db, false).expect("list all conflicts");
+    let find_pair = |id1: &str, id2: &str| {
+        all.iter()
+            .find(|c| {
+                (c.term_a_id == id1 && c.term_b_id == id2)
+                    || (c.term_a_id == id2 && c.term_b_id == id1)
+            })
+            .unwrap_or_else(|| panic!("expected conflict between {id1} and {id2}, got: {all:#?}"))
+    };
+
+    // Same-region US book (barash_9th) vs US variant MUST stay Unresolved
+    let us_same_region = find_pair("book:barash_9th:adrenaline", "variant:us:epinephrine");
+    assert_eq!(us_same_region.resolution, ConflictResolution::Unresolved);
+
+    // Same-region UK book (oxford_5th) vs UK variant MUST stay Unresolved
+    let uk_same_region = find_pair("book:oxford_5th:epinephrine", "variant:uk:adrenaline");
+    assert_eq!(uk_same_region.resolution, ConflictResolution::Unresolved);
+
+    // Cross-region US variant vs UK variant MUST be RegionalValid
+    let us_vs_uk = find_pair("variant:us:epinephrine", "variant:uk:adrenaline");
+    assert_eq!(us_vs_uk.resolution, ConflictResolution::RegionalValid);
+
+    // Global (None) vs UK variant (Some(Uk)) drug pair MUST be RegionalValid
+    let global_vs_uk = find_pair("global:core:epi", "variant:uk:adrenaline");
+    assert_eq!(global_vs_uk.resolution, ConflictResolution::RegionalValid);
 }
 
 

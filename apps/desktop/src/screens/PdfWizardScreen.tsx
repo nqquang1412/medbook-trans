@@ -193,7 +193,51 @@ function normalizeStyleRole(role: string | undefined): StyleRole {
   return "paragraph";
 }
 
-function ruleMatchesClusterAttrs(rule: StyleRule, other: InspectStyleCluster): boolean {
+const PRESET_FONT_PREFIX_KEYS = [
+  "body_prefixes",
+  "heading_prefixes",
+  "artwork_prefixes",
+  "italic_prefixes",
+  "bold_prefixes",
+  "symbol_prefixes",
+] as const;
+
+function isClusterAllCaps(cluster: InspectStyleCluster): boolean {
+  if (cluster.is_all_caps === true) {
+    return true;
+  }
+  if (cluster.is_all_caps === false) {
+    return false;
+  }
+  return typeof cluster.all_caps_ratio === "number" && cluster.all_caps_ratio >= 0.75;
+}
+
+function draftRuleMatchesClusterAllCaps(
+  cl: InspectStyleCluster,
+  role: StyleRole,
+  draftStyleRules?: StyleRule[]
+): boolean {
+  if (!draftStyleRules || draftStyleRules.length === 0) return false;
+  if (role !== normalizeStyleRole(cl.suggested_role)) return false;
+  const sz = Number(cl.size);
+  const clColor = cl.color_hex.toLowerCase();
+  return draftStyleRules.some((dr) => {
+    if (dr.all_caps !== true || dr.role !== role) return false;
+    if (typeof dr.min_size === "number" && sz < dr.min_size) return false;
+    if (typeof dr.max_size === "number" && sz > dr.max_size) return false;
+    if (dr.color_hex && dr.color_hex.toLowerCase() !== clColor) return false;
+    if (dr.non_black_color === true && isNearBlackHex(cl.color_hex)) return false;
+    if (Boolean(dr.bold) !== cl.is_bold) return false;
+    if (Boolean(dr.italic) !== cl.is_italic) return false;
+    return true;
+  });
+}
+
+function ruleMatchesClusterAttrs(
+  rule: StyleRule,
+  other: InspectStyleCluster,
+  otherAllCaps: boolean
+): boolean {
   if (rule.color_hex && rule.color_hex.toLowerCase() !== other.color_hex.toLowerCase()) {
     return false;
   }
@@ -206,18 +250,23 @@ function ruleMatchesClusterAttrs(rule: StyleRule, other: InspectStyleCluster): b
   if (rule.italic === true && !other.is_italic) {
     return false;
   }
+  if (rule.all_caps === true && !otherAllCaps) {
+    return false;
+  }
   return true;
 }
 
 function deriveStyleRulesFromClusters(
   clusters: InspectStyleCluster[],
-  clusterRoles: Record<string, StyleRole>
+  clusterRoles: Record<string, StyleRole>,
+  draftStyleRules?: StyleRule[]
 ): StyleRule[] {
   interface ProvisionalEntry {
     rule: StyleRule;
     size: number;
     role: StyleRole;
     cluster: InspectStyleCluster;
+    allCaps: boolean;
   }
 
   const provisional: ProvisionalEntry[] = [];
@@ -249,6 +298,8 @@ function deriveStyleRulesFromClusters(
 
     const col = cl.color_hex;
     const hasHex = isValidHexColor(col);
+    const allCaps =
+      isClusterAllCaps(cl) || draftRuleMatchesClusterAllCaps(cl, role, draftStyleRules);
 
     if (role === "ignore") {
       if (hasHex) rule.color_hex = col;
@@ -270,6 +321,9 @@ function deriveStyleRulesFromClusters(
         rule.color_hex = col;
         rule.non_black_color = true;
       }
+      if (allCaps) {
+        rule.all_caps = true;
+      }
     } else if (role === "table_body" || role === "figure_caption") {
       if (hasHex && isColoredHex(col)) {
         rule.color_hex = col;
@@ -283,7 +337,7 @@ function deriveStyleRulesFromClusters(
       rule.italic = true;
     }
 
-    provisional.push({ rule, size: sz, role, cluster: cl });
+    provisional.push({ rule, size: sz, role, cluster: cl, allCaps });
   }
 
   // Clamp bounds against competing different-role clusters so higher-priority rules stay strictly disjoint
@@ -296,7 +350,7 @@ function deriveStyleRulesFromClusters(
 
     for (const other of provisional) {
       if (other.role === item.role || other.size === item.size) continue;
-      if (!ruleMatchesClusterAttrs(item.rule, other.cluster)) continue;
+      if (!ruleMatchesClusterAttrs(item.rule, other.cluster, other.allCaps)) continue;
 
       const mid = (item.size + other.size) / 2.0;
       if (other.size > item.size) {
@@ -518,13 +572,25 @@ export function buildProfileFromWizardState(
     transcode_jpx: draft.tier1_policy?.transcode_jpx ?? true,
   };
 
+  const presetChanged = state.publisherPreset !== draft.publisher_preset;
+
   const derivedStyleRules = deriveStyleRulesFromClusters(
     report.style_clusters,
-    state.clusterRoles
+    state.clusterRoles,
+    draft.font_classifier?.style_rules
   );
 
-  const fontClassifier: FontClassifier = {
+  const baseFontClassifier: FontClassifier = {
     ...(draft.font_classifier ?? {}),
+  };
+  if (presetChanged) {
+    for (const prefixKey of PRESET_FONT_PREFIX_KEYS) {
+      delete baseFontClassifier[prefixKey];
+    }
+  }
+
+  const fontClassifier: FontClassifier = {
+    ...baseFontClassifier,
     mode:
       report.pdf_class === "flattened_raster_synthetic_fonts"
         ? "style_attributes"
@@ -532,7 +598,6 @@ export function buildProfileFromWizardState(
     ...(derivedStyleRules.length > 0 ? { style_rules: derivedStyleRules } : {}),
   };
 
-  const presetChanged = state.publisherPreset !== draft.publisher_preset;
   const calloutRules = mergeCalloutRules(
     presetChanged ? [] : draft.callout_rules,
     state.fillRoles
@@ -567,7 +632,7 @@ export function buildProfileFromWizardState(
     deliverables,
     tier1_policy: tier1Policy,
     font_classifier: fontClassifier,
-    callout_rules: calloutRules,
+    ...(!presetChanged || calloutRules.length > 0 ? { callout_rules: calloutRules } : {}),
     ignore_text_patterns: ignorePatterns,
   };
 

@@ -1788,3 +1788,127 @@ async fn split_validation_matches_qa_check_for_legacy_empty_target_uids_and_empt
         Some("Phần một đầy đủ. ||SPLIT|| Phần hai đầy đủ.")
     );
 }
+
+#[tokio::test]
+async fn gemini_thinking_response_skips_thought_parts_and_writes_batch_cleanly() {
+    let tmp = TempDirGuard::new("medbook_extapi_gemini_thinking");
+    let ws = tmp.path();
+
+    let batch = make_batch(
+        "pilot_book",
+        "ch01",
+        1,
+        vec![make_text_unit(
+            "u_think_01",
+            "Administer regional anesthesia carefully for the surgical patient.",
+            None,
+        )],
+    );
+    write_canonical_batch(ws, "pilot_book", "ch01", "batch_01_en.json", &batch);
+
+    let translations_json = json!({
+        "translations": [
+            {
+                "uid": "u_think_01",
+                "vi": "Thực hiện gây tê vùng thận trọng cho bệnh nhân phẫu thuật."
+            }
+        ]
+    })
+    .to_string();
+
+    let server = MockHttpServer::start(move |_, _| {
+        MockResponse::ok_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {
+                            "thought": true,
+                            "text": "Let me think carefully about the PNT glossary: regional anesthesia -> gây tê vùng, patient -> bệnh nhân."
+                        },
+                        {
+                            "text": translations_json
+                        }
+                    ]
+                }
+            }],
+            "usageMetadata": { "promptTokenCount": 88, "candidatesTokenCount": 42 }
+        }))
+    })
+    .await;
+
+    let mut cfg = base_config(ExternalApiProviderKind::Gemini, server.base_url.clone());
+    cfg.model = "gemini-2.5-flash".into();
+    let provider = ExternalApiProvider::new(cfg).unwrap();
+
+    let spec = ExternalApiJobSpec {
+        book_id: "pilot_book".into(),
+        unit_slugs: vec!["ch01".into()],
+        concurrency: 1,
+        mode: ExternalApiMode::Translate,
+        overwrite_existing: false,
+    };
+
+    let estimate = provider
+        .estimate_dry_run(ws, &spec, "regional anesthesia = gây tê vùng")
+        .unwrap();
+    let res = provider
+        .execute_job(
+            ws,
+            &spec,
+            &estimate.confirmation_hash,
+            "regional anesthesia = gây tê vùng",
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.completed_batches, 1);
+    assert!(res.failed_batches.is_empty(), "{:?}", res.failed_batches);
+    assert_eq!(res.actual_input_tokens, 88);
+    assert_eq!(res.actual_output_tokens, 42);
+
+    let vi_path = ws
+        .join("books")
+        .join("pilot_book")
+        .join("output")
+        .join("ch01")
+        .join("batches")
+        .join("batch_01_vi.json");
+    assert!(vi_path.is_file(), "expected batch_01_vi.json to be written");
+    let written = read_batch_ir(&vi_path, LegacyDialect::CanonicalV1).unwrap();
+    assert_eq!(
+        written.units[0].vi.as_deref(),
+        Some("Thực hiện gây tê vùng thận trọng cho bệnh nhân phẫu thuật.")
+    );
+
+    // Thought-only Gemini response with no non-thought answer part must fail validation cleanly
+    let thought_only_server = MockHttpServer::start(|_, _| {
+        MockResponse::ok_json(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "Only internal reasoning, no JSON answer." }
+                    ]
+                }
+            }],
+            "usageMetadata": { "promptTokenCount": 20, "candidatesTokenCount": 10 }
+        }))
+    })
+    .await;
+
+    let mut cfg_only = base_config(
+        ExternalApiProviderKind::Gemini,
+        thought_only_server.base_url.clone(),
+    );
+    cfg_only.model = "gemini-2.5-flash".into();
+    let provider_only = ExternalApiProvider::new(cfg_only).unwrap();
+    let err = provider_only
+        .translate_batch(&batch, "", &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Validation(ref msg) if msg.contains("no text parts")),
+        "expected validation error for thought-only Gemini response, got {err:?}"
+    );
+}

@@ -683,6 +683,8 @@ def _build_style_clusters(
             "char_share_pct": round(100.0 * cnt / total_chars, 2),
             "sample_text": sample_text,
             "suggested_role": role,
+            "all_caps_ratio": round(float(all_caps_ratio), 3),
+            "is_all_caps": bool(alpha_n >= 6 and all_caps_ratio >= 0.75),
         })
         cluster_meta[cid] = {
             "alpha_chars": int(alpha_n),

@@ -297,6 +297,30 @@ def test_presets_profile_loader_and_dynamic_hooks(tmp_path: Path):
     assert merged["char_cleanup_map"]["@@"] == "μ"
     assert merged["char_cleanup_map"]["\ufb01"] == "fi"
     assert merged["palette"]["primary"] == get_preset("oxford")["palette"]["primary"]
+    assert merged["callout_rules"] == get_preset("oxford")["callout_rules"]
+
+    # Wizard preset switch: profile omitting callout_rules & preset font prefixes inherits new preset cleanly
+    lww_switched = _base_profile(
+        "sample.pdf",
+        publisher_preset="lww",
+        font_classifier={
+            "mode": "hybrid",
+            "style_rules": [
+                {
+                    "role": "section_h1",
+                    "min_size": 10.26,
+                    "max_size": 10.74,
+                    "color_hex": "#80144a",
+                    "non_black_color": True,
+                    "all_caps": True,
+                }
+            ],
+        },
+    )
+    lww_merged = merge_profile_with_preset(lww_switched)
+    assert lww_merged["callout_rules"] == get_preset("lww")["callout_rules"]
+    assert lww_merged["font_classifier"]["body_prefixes"] == get_preset("lww")["font_classifier"]["body_prefixes"]
+    assert lww_merged["font_classifier"]["style_rules"][0]["all_caps"] is True
 
     # Reject invalid profile
     bad_path = tmp_path / "bad_profile.json"
@@ -930,16 +954,27 @@ def test_inspect_flattened_raster_synthetic_fonts_report(tmp_path: Path):
         "char_share_pct",
         "sample_text",
         "suggested_role",
+        "all_caps_ratio",
+        "is_all_caps",
     }
     for cl in clusters:
         assert set(cl.keys()) == required_cluster_keys
         assert "\ufeff" not in cl["sample_text"]
+        assert isinstance(cl["all_caps_ratio"], float) and 0.0 <= cl["all_caps_ratio"] <= 1.0
+        assert isinstance(cl["is_all_caps"], bool)
 
     roles_found = {cl["suggested_role"] for cl in clusters}
     assert "paragraph" in roles_found
     assert "section_h1" in roles_found
     assert "chapter_title" in roles_found
     assert "ignore" in roles_found
+
+    h1_cluster = next(cl for cl in clusters if cl["suggested_role"] == "section_h1")
+    para_cluster = next(cl for cl in clusters if cl["suggested_role"] == "paragraph")
+    assert h1_cluster["is_all_caps"] is True
+    assert h1_cluster["all_caps_ratio"] >= 0.75
+    assert para_cluster["is_all_caps"] is False
+    assert para_cluster["all_caps_ratio"] < 0.75
 
     # Raster background fills detected with source == "raster" (both dark green header & pale blue box)
     fills = report["top_fills"]
@@ -973,6 +1008,8 @@ def test_inspect_flattened_raster_synthetic_fonts_report(tmp_path: Path):
     validate_profile(draft)
     assert draft["font_classifier"]["mode"] == "style_attributes"
     assert len(draft["font_classifier"].get("style_rules", [])) >= 2
+    h1_rules = [r for r in draft["font_classifier"]["style_rules"] if r["role"] == "section_h1"]
+    assert h1_rules and h1_rules[0].get("all_caps") is True
     assert len(draft.get("ignore_text_patterns", [])) >= 1
     assert any("booksmedicos" in pat for pat in draft["ignore_text_patterns"])
 

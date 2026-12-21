@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::db::StudioDb;
 use crate::error::{CoreError, Result};
@@ -315,8 +316,8 @@ fn atomic_write_with_backup(
         backup_files.push(bak_path.to_string_lossy().into_owned());
     }
 
-    let tmp_path = append_suffix(target_path, ".tmp");
-    {
+    let tmp_path = append_suffix(target_path, &format!(".{}.tmp", Uuid::new_v4()));
+    let write_res = (|| -> Result<()> {
         let mut file = File::create(&tmp_path).map_err(|source| CoreError::IoPath {
             path: tmp_path.clone(),
             source,
@@ -330,31 +331,14 @@ fn atomic_write_with_backup(
             path: tmp_path.clone(),
             source,
         })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    if let Err(first_err) = fs::rename(&tmp_path, target_path) {
-        // Fallback for older Windows filesystems where rename over an existing file
-        // may fail; the `.bak` copy is already durably on disk.
-        if target_path.exists() {
-            fs::remove_file(target_path).map_err(|source| CoreError::IoPath {
-                path: target_path.to_path_buf(),
-                source,
-            })?;
-            fs::rename(&tmp_path, target_path).map_err(|source| {
-                let _ = fs::remove_file(&tmp_path);
-                CoreError::IoPath {
-                    path: target_path.to_path_buf(),
-                    source,
-                }
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(CoreError::IoPath {
-                path: target_path.to_path_buf(),
-                source: first_err,
-            });
-        }
-    }
+    crate::fs_util::atomic_rename(&tmp_path, target_path)?;
 
     Ok(())
 }

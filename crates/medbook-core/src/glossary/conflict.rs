@@ -231,7 +231,7 @@ pub fn refresh_conflicts(db: &mut StudioDb) -> Result<u32> {
                     (reg_a, reg_b),
                     (Some(LanguageVariant::Us), Some(LanguageVariant::Uk))
                         | (Some(LanguageVariant::Uk), Some(LanguageVariant::Us))
-                ) || is_us_uk_drug_pair(&a.en_norm, &b.en_norm);
+                ) || (reg_a != reg_b && is_us_uk_drug_pair(&a.en_norm, &b.en_norm));
 
                 let (default_res, default_note) = if is_regional_pair {
                     (

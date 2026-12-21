@@ -1150,9 +1150,13 @@ impl ExternalApiProvider {
         match self.config.provider {
             ExternalApiProviderKind::OpenAiCompatible => {
                 let api_key = self.required_api_key()?;
-                let auth_val = HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|_| {
-                    CoreError::Validation("api_key contains invalid HTTP header characters".into())
-                })?;
+                let mut auth_val =
+                    HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|_| {
+                        CoreError::Validation(
+                            "api_key contains invalid HTTP header characters".into(),
+                        )
+                    })?;
+                auth_val.set_sensitive(true);
                 headers.insert(AUTHORIZATION, auth_val);
 
                 let url = format!("{base}/chat/completions");
@@ -1169,9 +1173,10 @@ impl ExternalApiProvider {
             }
             ExternalApiProviderKind::Gemini => {
                 let api_key = self.required_api_key()?;
-                let key_val = HeaderValue::from_str(api_key).map_err(|_| {
+                let mut key_val = HeaderValue::from_str(api_key).map_err(|_| {
                     CoreError::Validation("api_key contains invalid HTTP header characters".into())
                 })?;
+                key_val.set_sensitive(true);
                 // Security: Gemini key goes strictly in x-goog-api-key header, NEVER ?key= in URL.
                 headers.insert("x-goog-api-key", key_val);
 
@@ -1196,9 +1201,10 @@ impl ExternalApiProvider {
             }
             ExternalApiProviderKind::Anthropic => {
                 let api_key = self.required_api_key()?;
-                let key_val = HeaderValue::from_str(api_key).map_err(|_| {
+                let mut key_val = HeaderValue::from_str(api_key).map_err(|_| {
                     CoreError::Validation("api_key contains invalid HTTP header characters".into())
                 })?;
+                key_val.set_sensitive(true);
                 headers.insert("x-api-key", key_val);
                 headers.insert(
                     "anthropic-version",
@@ -1225,12 +1231,13 @@ impl ExternalApiProvider {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let auth_val =
+                    let mut auth_val =
                         HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
                             CoreError::Validation(
                                 "api_key contains invalid HTTP header characters".into(),
                             )
                         })?;
+                    auth_val.set_sensitive(true);
                     headers.insert(AUTHORIZATION, auth_val);
                 }
 
@@ -1301,6 +1308,9 @@ impl ExternalApiProvider {
                     })?;
                 let mut combined = String::new();
                 for part in parts {
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
                     if let Some(txt) = part.get("text").and_then(Value::as_str) {
                         combined.push_str(txt);
                     }
@@ -2049,29 +2059,5 @@ fn atomic_write_utf8(target_path: &Path, content: &str) -> Result<()> {
 }
 
 fn atomic_rename(tmp_path: &Path, target_path: &Path) -> Result<()> {
-    if let Err(first_err) = fs::rename(tmp_path, target_path) {
-        if target_path.exists() {
-            fs::remove_file(target_path).map_err(|source| {
-                let _ = fs::remove_file(tmp_path);
-                CoreError::IoPath {
-                    path: target_path.to_path_buf(),
-                    source,
-                }
-            })?;
-            fs::rename(tmp_path, target_path).map_err(|source| {
-                let _ = fs::remove_file(tmp_path);
-                CoreError::IoPath {
-                    path: target_path.to_path_buf(),
-                    source,
-                }
-            })?;
-        } else {
-            let _ = fs::remove_file(tmp_path);
-            return Err(CoreError::IoPath {
-                path: target_path.to_path_buf(),
-                source: first_err,
-            });
-        }
-    }
-    Ok(())
+    crate::fs_util::atomic_rename(tmp_path, target_path)
 }

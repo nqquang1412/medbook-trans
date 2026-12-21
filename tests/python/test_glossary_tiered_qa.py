@@ -385,3 +385,124 @@ def test_qa_layer1_backward_compat_parity_with_default_shared_glossary(tmp_path:
         assert leg_snapshot["errors_count"] == leg_default["errors_count"] == 0
         assert leg_snapshot["warnings_count"] == leg_default["warnings_count"] == 0
         assert leg_snapshot["findings"] == leg_default["findings"] == []
+
+
+def test_global_context_warn_and_short_forbidden_phrases_via_extra_and_structured_traps():
+    # 1. User-created Global term via extra_context_traps ("block" -> context_warn ["mạch", "cản trở"])
+    ctx_snapshot: dict[str, Any] = {
+        "schema_version": "1.0",
+        "language_variant": "us",
+        "book_id": None,
+        "traps": [],
+        "extra_global_traps": [],
+        "extra_context_traps": [
+            {
+                "phrase": "mạch",
+                "en_tokens": ["block"],
+                "reason": "global glossary trap (block -> phong bế)",
+            },
+            {
+                "phrase": "cản trở",
+                "en_tokens": ["block"],
+                "reason": "global glossary trap (block -> phong bế)",
+            },
+        ],
+        "disabled_traps": [],
+        "locked_terms": [],
+    }
+
+    # Triggers CONTEXT_BANNED_TERM when EN contains "block" and VI contains "mạch" or "cản trở"
+    rep_ctx_hit = test_qa_sample(
+        en_text="Perform a brachial plexus block for the patient.",
+        vi_text="Thực hiện cản trở đám rối cánh tay gần mạch cho bệnh nhân.",
+        glossary_rules_snapshot=ctx_snapshot,
+    )
+    _validate_qa_report(rep_ctx_hit)
+    assert rep_ctx_hit["status"] == "FAIL"
+    ctx_msgs = [f["message"] for f in rep_ctx_hit["findings"] if f["code"] == "CONTEXT_BANNED_TERM"]
+    assert any("mạch" in m for m in ctx_msgs)
+    assert any("cản trở" in m for m in ctx_msgs)
+
+    # Produces 0 errors when EN does NOT contain "block" (NOT an unconditional hard ban!)
+    rep_ctx_clean = test_qa_sample(
+        en_text="Airway obstruction increases resistance in the patient.",
+        vi_text="Tình trạng cản trở đường thở làm tăng sức cản và thay đổi mạch ở bệnh nhân.",
+        glossary_rules_snapshot=ctx_snapshot,
+    )
+    _validate_qa_report(rep_ctx_clean)
+    assert rep_ctx_clean["status"] == "PASS"
+    assert rep_ctx_clean["errors_count"] == 0
+
+    # 2. Short 4-char hard forbidden phrase ("mạch") via extra_global_traps triggers BANNED_TERM
+    short_hard_snapshot: dict[str, Any] = {
+        "schema_version": "1.0",
+        "language_variant": "us",
+        "book_id": None,
+        "traps": [],
+        "extra_global_traps": [
+            {
+                "phrase": "mạch",
+                "reason": "global glossary trap (vessel -> mạch máu)",
+            }
+        ],
+        "extra_context_traps": [],
+        "disabled_traps": [],
+        "locked_terms": [],
+    }
+    rep_short_hard = test_qa_sample(
+        en_text="Inspect the vessel carefully.",
+        vi_text="Kiểm tra mạch cẩn thận cho bệnh nhân.",
+        glossary_rules_snapshot=short_hard_snapshot,
+    )
+    _validate_qa_report(rep_short_hard)
+    assert rep_short_hard["status"] == "FAIL"
+    assert any(
+        f["code"] == "BANNED_TERM" and "mạch" in f["message"]
+        for f in rep_short_hard["findings"]
+    )
+
+    # 3. Hand-crafted snapshot.traps with empty forbidden_raw & explicit hard_forbidden / context_warn
+    structured_base_snapshot: dict[str, Any] = {
+        "schema_version": "1.0",
+        "language_variant": "us",
+        "book_id": None,
+        "traps": [
+            {
+                "en": "block",
+                "forbidden_raw": "",
+                "required": "phong bế",
+                "hard_forbidden": ["tắc"],
+                "context_warn": ["mạch", "cản trở"],
+            }
+        ],
+        "extra_global_traps": [],
+        "extra_context_traps": [],
+        "disabled_traps": [],
+        "locked_terms": [],
+    }
+    rep_struct_hit = test_qa_sample(
+        en_text="Peripheral nerve block procedure.",
+        vi_text="Thủ thuật cản trở dây thần kinh làm tắc mạch bệnh nhân.",
+        glossary_rules_snapshot=structured_base_snapshot,
+    )
+    _validate_qa_report(rep_struct_hit)
+    assert rep_struct_hit["status"] == "FAIL"
+    assert any(
+        f["code"] == "BANNED_TERM" and "tắc" in f["message"]
+        for f in rep_struct_hit["findings"]
+    )
+    struct_ctx_msgs = [
+        f["message"] for f in rep_struct_hit["findings"] if f["code"] == "CONTEXT_BANNED_TERM"
+    ]
+    assert any("mạch" in m for m in struct_ctx_msgs)
+    assert any("cản trở" in m for m in struct_ctx_msgs)
+
+    # Without "block" in EN, context_warn ("mạch", "cản trở") produces 0 errors!
+    rep_struct_clean = test_qa_sample(
+        en_text="Assess airway resistance and pulse in the patient.",
+        vi_text="Đánh giá cản trở đường thở và mạch ở bệnh nhân.",
+        glossary_rules_snapshot=structured_base_snapshot,
+    )
+    _validate_qa_report(rep_struct_clean)
+    assert rep_struct_clean["status"] == "PASS"
+    assert rep_struct_clean["errors_count"] == 0

@@ -232,8 +232,8 @@ fn read_callout_containers_count(unit_dir: &Path) -> u32 {
 }
 
 fn atomic_write_profile_json(profile_path: &Path, content: &str) -> Result<(), String> {
-    let tmp_path = profile_path.with_file_name("book_profile.json.tmp");
-    {
+    let tmp_path = profile_path.with_file_name(format!("book_profile.json.{}.tmp", Uuid::new_v4()));
+    let write_res = (|| -> Result<(), String> {
         let mut file = File::create(&tmp_path).map_err(|err| {
             format!(
                 "Failed to create temporary profile {}: {err}",
@@ -252,33 +252,19 @@ fn atomic_write_profile_json(profile_path: &Path, content: &str) -> Result<(), S
                 tmp_path.display()
             )
         })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    if let Err(first_err) = fs::rename(&tmp_path, profile_path) {
-        if profile_path.exists() {
-            fs::remove_file(profile_path).map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to replace existing {}: {err}",
-                    profile_path.display()
-                )
-            })?;
-            fs::rename(&tmp_path, profile_path).map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to move temporary profile into {}: {err}",
-                    profile_path.display()
-                )
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Failed to commit profile {}: {first_err}",
-                profile_path.display()
-            ));
-        }
-    }
-    Ok(())
+    medbook_core::fs_util::atomic_rename(&tmp_path, profile_path).map_err(|err| {
+        format!(
+            "Failed to commit profile {}: {err}",
+            profile_path.display()
+        )
+    })
 }
 
 fn redact_api_key(text: &str, api_key: Option<&str>) -> String {
@@ -1480,5 +1466,23 @@ mod tests {
             "ch02"
         );
         assert_eq!(derive_pilot_slug_from_inspect(&json!({})), "ch01");
+    }
+
+    #[test]
+    fn atomic_write_profile_json_overwrites_cleanly_without_leftover_siblings() {
+        let tmp = TempDir::new().unwrap();
+        let profile_path = tmp.path().join("book_profile.json");
+
+        atomic_write_profile_json(&profile_path, "{\"v\":1}\n").unwrap();
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), "{\"v\":1}\n");
+
+        atomic_write_profile_json(&profile_path, "{\"v\":2}\n").unwrap();
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), "{\"v\":2}\n");
+
+        let files: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["book_profile.json".to_string()]);
     }
 }

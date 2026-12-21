@@ -729,4 +729,191 @@ describe("PdfWizardScreen & WizardStyleMapper", () => {
     const previewAlert = await screen.findByRole("alert");
     expect(previewAlert.textContent).toContain("PyMuPDF failed to open page 1");
   });
+
+  it("preserves all_caps on heading style_rules and omits empty callout_rules & old font prefixes on preset switch", () => {
+    const baseReport = createMockInspectReport();
+    const reportWithAllCapsAndPrefixes: InspectPdfReport = {
+      ...baseReport,
+      pdf_class: "vector_born_digital",
+      draft_profile: {
+        ...baseReport.draft_profile,
+        pdf_class: "vector_born_digital",
+        publisher_preset: "elsevier",
+        font_classifier: {
+          mode: "hybrid",
+          body_prefixes: ["TimesNewRoman", "MinionPro"],
+          heading_prefixes: ["ElsevierSans"],
+          artwork_prefixes: ["Helvetica"],
+          italic_prefixes: ["Italic"],
+          bold_prefixes: ["Bold"],
+          symbol_prefixes: ["Symbol"],
+          style_rules: [
+            {
+              role: "section_h3",
+              min_size: 9.76,
+              max_size: 10.24,
+              color_hex: "#8ba826",
+              non_black_color: true,
+              all_caps: true,
+            },
+          ],
+        },
+        callout_rules: [
+          {
+            kind: "key_points",
+            fill_hex: "#f3e9d5",
+            style: "elsevier_cream",
+          },
+        ],
+      },
+      style_clusters: [
+        {
+          cluster_id: "sc_body",
+          size: 9.5,
+          is_bold: false,
+          is_italic: false,
+          color_hex: "#000000",
+          char_count: 25000,
+          char_share_pct: 70,
+          sample_text: "Body paragraph text.",
+          suggested_role: "paragraph",
+          all_caps_ratio: 0.04,
+          is_all_caps: false,
+        },
+        {
+          cluster_id: "sc_h1_caps",
+          size: 10.5,
+          is_bold: false,
+          is_italic: false,
+          color_hex: "#80144a",
+          char_count: 800,
+          char_share_pct: 3.2,
+          sample_text: "PERIOPERATIVE PATIENT CARE",
+          suggested_role: "section_h1",
+          all_caps_ratio: 1.0,
+          is_all_caps: true,
+        },
+        {
+          cluster_id: "sc_h2_title",
+          size: 10.2,
+          is_bold: false,
+          is_italic: false,
+          color_hex: "#80144a",
+          char_count: 600,
+          char_share_pct: 2.1,
+          sample_text: "Preoperative Evaluation",
+          suggested_role: "section_h2",
+          all_caps_ratio: 0.1,
+          is_all_caps: false,
+        },
+        {
+          // Older report fixture lacking is_all_caps/all_caps_ratio -> preserves all_caps from draft_profile
+          cluster_id: "sc_h3_draft_caps",
+          size: 10.0,
+          is_bold: false,
+          is_italic: false,
+          color_hex: "#8ba826",
+          char_count: 400,
+          char_share_pct: 1.5,
+          sample_text: "CLINICAL CONSIDERATIONS",
+          suggested_role: "section_h3",
+        },
+      ],
+    };
+
+    // 1. Switch publisher_preset elsevier -> lww with no manually mapped fills
+    const switched = buildProfileFromWizardState(reportWithAllCapsAndPrefixes, {
+      bookId: "millers_basics_8e",
+      titleEn: "Miller's Basics",
+      titleVi: "Cơ bản Miller",
+      sourcePdf: baseReport.pdf_path,
+      publisherPreset: "lww",
+      languageVariant: "us",
+      columns: 2,
+      pageNumberOffset: 0,
+      deliverables: ["pdf_reflow_a4", "epub3"],
+      clusterRoles: {
+        sc_body: "paragraph",
+        sc_h1_caps: "section_h1",
+        sc_h2_title: "section_h2",
+        sc_h3_draft_caps: "section_h3",
+      },
+      fillRoles: {},
+      enabledWatermarks: {},
+      excludeRanges: [],
+    });
+
+    const rules = switched.font_classifier?.style_rules ?? [];
+    const h1 = rules.find((r) => r.role === "section_h1");
+    const h2 = rules.find((r) => r.role === "section_h2");
+    const h3 = rules.find((r) => r.role === "section_h3");
+    expect(h1).toBeTruthy();
+    expect(h1!.all_caps).toBe(true);
+    // H1 (all_caps: true) and H2 (Title Case) must NOT falsely clamp H1's min_size!
+    expect(h1!.min_size).toBe(10.26);
+    expect(h2).toBeTruthy();
+    expect(h2!.all_caps).toBeUndefined();
+    // H3 inherits all_caps: true from unmodified draft_profile style_rules fallback
+    expect(h3).toBeTruthy();
+    expect(h3!.all_caps).toBe(true);
+
+    // Preset switch with no manual fill mappings MUST omit callout_rules (not set [])
+    expect(switched.callout_rules).toBeUndefined();
+    expect("callout_rules" in switched).toBe(false);
+
+    // Old Elsevier font_classifier prefix arrays MUST be stripped on preset switch
+    expect(switched.font_classifier?.body_prefixes).toBeUndefined();
+    expect(switched.font_classifier?.heading_prefixes).toBeUndefined();
+    expect(switched.font_classifier?.artwork_prefixes).toBeUndefined();
+    expect(switched.font_classifier?.italic_prefixes).toBeUndefined();
+    expect(switched.font_classifier?.bold_prefixes).toBeUndefined();
+    expect(switched.font_classifier?.symbol_prefixes).toBeUndefined();
+
+    // 2. Preset switch WITH a manually mapped fill color DOES emit that callout_rule
+    const switchedWithFill = buildProfileFromWizardState(reportWithAllCapsAndPrefixes, {
+      bookId: "millers_basics_8e",
+      titleEn: "Miller's Basics",
+      titleVi: "Cơ bản Miller",
+      sourcePdf: baseReport.pdf_path,
+      publisherPreset: "lww",
+      languageVariant: "us",
+      columns: 2,
+      pageNumberOffset: 0,
+      deliverables: ["pdf_reflow_a4", "epub3"],
+      clusterRoles: {
+        sc_body: "paragraph",
+        sc_h1_caps: "section_h1",
+      },
+      fillRoles: { "#edf1fa": "clinical_box" },
+      enabledWatermarks: {},
+      excludeRanges: [],
+    });
+    expect(switchedWithFill.callout_rules).toEqual([
+      expect.objectContaining({ kind: "clinical_box", fill_hex: "#edf1fa" }),
+    ]);
+
+    // 3. Keeping the SAME preset preserves draft font_classifier prefixes & callout_rules
+    const unchangedPreset = buildProfileFromWizardState(reportWithAllCapsAndPrefixes, {
+      bookId: "millers_basics_8e",
+      titleEn: "Miller's Basics",
+      titleVi: "Cơ bản Miller",
+      sourcePdf: baseReport.pdf_path,
+      publisherPreset: "elsevier",
+      languageVariant: "us",
+      columns: 2,
+      pageNumberOffset: 0,
+      deliverables: ["pdf_reflow_a4", "epub3"],
+      clusterRoles: {
+        sc_body: "paragraph",
+        sc_h1_caps: "section_h1",
+      },
+      fillRoles: {},
+      enabledWatermarks: {},
+      excludeRanges: [],
+    });
+    expect(unchangedPreset.font_classifier?.body_prefixes).toEqual(["TimesNewRoman", "MinionPro"]);
+    expect(unchangedPreset.callout_rules).toEqual([
+      expect.objectContaining({ kind: "key_points", fill_hex: "#f3e9d5" }),
+    ]);
+  });
 });
