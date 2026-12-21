@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
 import { DashboardScreen } from "./screens/DashboardScreen";
+import { Tier1EditorScreen } from "./screens/Tier1EditorScreen";
 import type { TauriApi } from "./types/contracts";
 
 export type StudioRoute = "dashboard" | "tier1" | "workbench";
@@ -49,6 +50,10 @@ export function App({ api }: AppProps) {
     setRoute("tier1");
   }, []);
 
+  const handleBackToDashboard = useCallback(() => {
+    setRoute("dashboard");
+  }, []);
+
   return (
     <div className="studio-shell" data-api-ready={Boolean(studioApi)}>
       <header className="studio-header">
@@ -87,6 +92,34 @@ export function App({ api }: AppProps) {
             onOpenWorkbench={handleOpenWorkbench}
             onOpenTier1={handleOpenTier1}
           />
+        ) : route === "tier1" ? (
+          selectedUnit ? (
+            <Tier1EditorScreen
+              api={studioApi}
+              bookId={selectedUnit.bookId}
+              slug={selectedUnit.slug}
+              onBack={handleBackToDashboard}
+            />
+          ) : (
+            <section className="studio-placeholder-card">
+              <div className="studio-placeholder-header">
+                <h2>{activeRouteMeta.label}</h2>
+              </div>
+              <p className="studio-placeholder-desc">
+                Chưa chọn chương để chỉnh sửa hình Tầng 1. Hãy chọn một chương từ Dashboard và
+                nhấn <strong>Hình T1</strong>.
+              </p>
+              <div className="studio-placeholder-meta">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handleBackToDashboard}
+                >
+                  Quay lại Dashboard
+                </button>
+              </div>
+            </section>
+          )
         ) : (
           <section className="studio-placeholder-card">
             <div className="studio-placeholder-header">
