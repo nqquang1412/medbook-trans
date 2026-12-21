@@ -422,14 +422,9 @@ pub(crate) fn resolve_trap_forbidden_raw(
 ) -> String {
     if let Some(meta) = orig {
         if meta.hard_forbidden == term.forbidden && meta.context_warn == term.context_warn {
-            if let Some(note) = term.note.as_deref() {
-                let trimmed = note.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-            if !meta.forbidden_raw.trim().is_empty() {
-                return meta.forbidden_raw.clone();
+            let raw = meta.forbidden_raw.trim();
+            if !raw.is_empty() {
+                return raw.to_string();
             }
         }
     }
@@ -441,14 +436,7 @@ pub(crate) fn resolve_trap_forbidden_raw(
             combined.push(p.to_string());
         }
     }
-    if !combined.is_empty() {
-        return combined.join(", ");
-    }
-    term.note
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
+    combined.join(", ")
 }
 
 pub(crate) fn load_book_variants_map(conn: &Connection) -> HashMap<String, LanguageVariant> {
@@ -1034,9 +1022,11 @@ pub fn build_effective_snapshot(
         }
     }
 
-    // 2. Determine disabled trap phrases from higher-precedence overrides.
-    let mut disabled_set: HashSet<String> = HashSet::new();
-    let mut disabled_traps: Vec<String> = Vec::new();
+    // 2. Determine disabled trap phrases from higher-precedence overrides,
+    // tracking the highest layer precedence rank that disabled each phrase so a
+    // lower-precedence layer (e.g. Variant) can never suppress a higher-precedence
+    // Book trap.
+    let mut disabled_by_rank: HashMap<String, u8> = HashMap::new();
 
     // Track phrases already covered by active global traps so extra_* doesn't duplicate them.
     let mut active_global_hard: HashSet<String> = HashSet::new();
@@ -1050,16 +1040,18 @@ pub fn build_effective_snapshot(
         // Determine if a higher-precedence layer overrides or explicitly allows phrases of this global trap.
         let mut drop_from_hard: HashSet<String> = HashSet::new();
         let mut drop_from_ctx: HashSet<String> = HashSet::new();
+        let over_rec = higher_traps_by_en.get(&g_rec.en_norm).copied();
 
-        if let Some(over_rec) = higher_traps_by_en.get(&g_rec.en_norm) {
-            let over_hard: HashSet<String> = over_rec
+        if let Some(ov) = over_rec {
+            let ov_rank = ov.term.layer.precedence_rank();
+            let over_hard: HashSet<String> = ov
                 .term
                 .forbidden
                 .iter()
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let over_ctx: HashSet<String> = over_rec
+            let over_ctx: HashSet<String> = ov
                 .term
                 .context_warn
                 .iter()
@@ -1072,7 +1064,7 @@ pub fn build_effective_snapshot(
                 if !lp.is_empty() && !over_hard.contains(&lp) {
                     drop_from_hard.insert(lp.clone());
                     if !over_ctx.contains(&lp) {
-                        push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                        record_disabled_phrase(&lp, ov_rank, &mut disabled_by_rank);
                     }
                 }
             }
@@ -1081,7 +1073,7 @@ pub fn build_effective_snapshot(
                 if !lp.is_empty() && !over_ctx.contains(&lp) {
                     drop_from_ctx.insert(lp.clone());
                     if !over_hard.contains(&lp) {
-                        push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                        record_disabled_phrase(&lp, ov_rank, &mut disabled_by_rank);
                     }
                 }
             }
@@ -1089,19 +1081,23 @@ pub fn build_effective_snapshot(
 
         if let Some(non_traps) = higher_non_traps_by_en.get(&g_rec.en_norm) {
             for nt in non_traps {
-                let nt_vi_lower = nt.term.vi.to_lowercase();
+                let nt_rank = nt.term.layer.precedence_rank();
+                if over_rec.is_some_and(|ov| nt_rank < ov.term.layer.precedence_rank()) {
+                    continue;
+                }
+                let nt_vi_lower = strip_parentheticals(&nt.term.vi).to_lowercase();
                 for p in &g.forbidden {
                     let lp = p.trim().to_lowercase();
                     if !lp.is_empty() && nt_vi_lower.contains(&lp) {
                         drop_from_hard.insert(lp.clone());
-                        push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                        record_disabled_phrase(&lp, nt_rank, &mut disabled_by_rank);
                     }
                 }
                 for p in &g.context_warn {
                     let lp = p.trim().to_lowercase();
                     if !lp.is_empty() && nt_vi_lower.contains(&lp) {
                         drop_from_ctx.insert(lp.clone());
-                        push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                        record_disabled_phrase(&lp, nt_rank, &mut disabled_by_rank);
                     }
                 }
             }
@@ -1169,6 +1165,7 @@ pub fn build_effective_snapshot(
 
     for (en_norm, rec) in &higher_traps_by_en {
         let t = &rec.term;
+        let t_rank = t.layer.precedence_rank();
 
         // If a higher-precedence Book non-trap explicitly allows a phrase from a Variant trap,
         // suppress it and add it to disabled_traps.
@@ -1177,7 +1174,8 @@ pub fn build_effective_snapshot(
             if let Some(non_traps) = higher_non_traps_by_en.get(en_norm) {
                 for nt in non_traps {
                     if nt.term.layer == GlossaryLayer::Book {
-                        book_allowed_vi_lowers.push(nt.term.vi.to_lowercase());
+                        book_allowed_vi_lowers
+                            .push(strip_parentheticals(&nt.term.vi).to_lowercase());
                     }
                 }
             }
@@ -1193,12 +1191,20 @@ pub fn build_effective_snapshot(
                 continue;
             }
             if book_allowed_vi_lowers.iter().any(|vi| vi.contains(&lp)) {
-                push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                record_disabled_phrase(
+                    &lp,
+                    GlossaryLayer::Book.precedence_rank(),
+                    &mut disabled_by_rank,
+                );
                 continue;
             }
-            if disabled_set.contains(&lp) || active_global_hard.contains(&lp) {
+            if disabled_by_rank.get(&lp).is_some_and(|&r| r >= t_rank)
+                || active_global_hard.contains(&lp)
+            {
                 continue;
             }
+            // A higher-precedence trap (e.g. Book) re-enables a phrase disabled only by a lower layer.
+            disabled_by_rank.remove(&lp);
             if seen_extra_global.insert(lp.clone()) {
                 extra_global_traps.push(ExtraGlobalTrap {
                     phrase: lp,
@@ -1213,12 +1219,19 @@ pub fn build_effective_snapshot(
                 continue;
             }
             if book_allowed_vi_lowers.iter().any(|vi| vi.contains(&lp)) {
-                push_disabled_phrase(&lp, &mut disabled_set, &mut disabled_traps);
+                record_disabled_phrase(
+                    &lp,
+                    GlossaryLayer::Book.precedence_rank(),
+                    &mut disabled_by_rank,
+                );
                 continue;
             }
-            if disabled_set.contains(&lp) || active_global_ctx.contains(&lp) {
+            if disabled_by_rank.get(&lp).is_some_and(|&r| r >= t_rank)
+                || active_global_ctx.contains(&lp)
+            {
                 continue;
             }
+            disabled_by_rank.remove(&lp);
             let key = (lp.clone(), en_tokens.clone());
             if seen_extra_ctx.insert(key) {
                 extra_context_traps.push(ExtraContextTrap {
@@ -1230,6 +1243,7 @@ pub fn build_effective_snapshot(
         }
     }
 
+    let mut disabled_traps: Vec<String> = disabled_by_rank.into_keys().collect();
     disabled_traps.sort();
 
     let locked_terms: Vec<LockedTermEntry> = locked_by_en
@@ -1255,10 +1269,12 @@ pub fn build_effective_snapshot(
     })
 }
 
-fn push_disabled_phrase(phrase: &str, set: &mut HashSet<String>, list: &mut Vec<String>) {
+fn record_disabled_phrase(phrase: &str, rank: u8, map: &mut HashMap<String, u8>) {
     let p = phrase.trim().to_lowercase();
-    if !p.is_empty() && set.insert(p.clone()) {
-        list.push(p);
+    if !p.is_empty() {
+        map.entry(p)
+            .and_modify(|existing| *existing = (*existing).max(rank))
+            .or_insert(rank);
     }
 }
 

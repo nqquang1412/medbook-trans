@@ -961,3 +961,328 @@ fn legacy_seven_book_snapshots_emit_zero_spurious_traps_and_same_region_conflict
     );
 }
 
+#[test]
+fn editing_global_trap_note_preserves_forbidden_raw_in_snapshot_and_publish() {
+    let tmp = TempDirGuard::new("medbook_trap_note_preserve");
+    mirror_workspace_glossaries(tmp.path());
+
+    let mut db = StudioDb::open_in_memory().expect("open in-memory db");
+    import_workspace_glossaries(tmp.path(), &mut db).expect("initial import");
+
+    // Fetch trap #3 (`hematoma`), edit ONLY its editorial `note`, leaving `forbidden` & `context_warn` intact.
+    let traps_page = query_terms(
+        &db,
+        &GlossaryQueryFilter {
+            layer: Some(GlossaryLayer::Global),
+            entry_kind: Some(GlossaryEntryKind::Trap),
+            query: Some("hematoma".to_string()),
+            limit: Some(10),
+            offset: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("query hematoma trap");
+    let mut hematoma = traps_page
+        .items
+        .into_iter()
+        .find(|t| t.id == "global:trap:3")
+        .expect("global:trap:3 hematoma");
+    hematoma.note = Some("Ghi chú biên tập nội bộ — không dùng làm cụm từ cấm".to_string());
+    upsert_term(&mut db, &hematoma).expect("update hematoma editorial note");
+
+    // Snapshot must preserve original `forbidden_raw`, NOT the editorial `note`.
+    let snap = build_effective_snapshot(&db, LanguageVariant::Us, None).expect("build snapshot");
+    let snap_hematoma = snap
+        .traps
+        .iter()
+        .find(|t| t["en"] == "hematoma")
+        .expect("hematoma in snapshot traps");
+    assert_eq!(
+        snap_hematoma["forbidden_raw"],
+        "ung thư gan (lỗi OCR từ hepatoma)"
+    );
+
+    // Published glossary_rules.json must also preserve original `forbidden_raw`.
+    publish_glossaries(tmp.path(), &db, false).expect("publish rules");
+    let rules_path = tmp
+        .path()
+        .join("shared")
+        .join("glossary")
+        .join("glossary_rules.json");
+    let rules_val: Value =
+        serde_json::from_str(&fs::read_to_string(&rules_path).expect("read published rules"))
+            .expect("parse published rules");
+    let pub_hematoma = rules_val["traps"]
+        .as_array()
+        .expect("traps array")
+        .iter()
+        .find(|t| t["en"] == "hematoma")
+        .expect("hematoma in published rules");
+    assert_eq!(
+        pub_hematoma["forbidden_raw"],
+        "ung thư gan (lỗi OCR từ hepatoma)"
+    );
+
+    // Now modify `context_warn`: `forbidden_raw` must synthesize strictly from phrase arrays, never `note`.
+    hematoma.context_warn.push("u gan ác tính".to_string());
+    upsert_term(&mut db, &hematoma).expect("update hematoma context_warn");
+    let snap2 = build_effective_snapshot(&db, LanguageVariant::Us, None).expect("build snapshot 2");
+    let snap2_hematoma = snap2
+        .traps
+        .iter()
+        .find(|t| t["en"] == "hematoma")
+        .expect("hematoma in snapshot 2");
+    assert_eq!(snap2_hematoma["forbidden_raw"], "ung thư gan, u gan ác tính");
+}
+
+#[test]
+fn global_upsert_delete_publish_reimport_roundtrip_has_zero_duplicates_or_orphans() {
+    let tmp = TempDirGuard::new("medbook_global_roundtrip");
+    mirror_workspace_glossaries(tmp.path());
+
+    let mut db = StudioDb::open_in_memory().expect("open in-memory db");
+    let initial = import_workspace_glossaries(tmp.path(), &mut db).expect("initial import");
+    assert_eq!(initial.core_terms, 77);
+
+    // Add 1 brand-new global CoreTerm (auto-assigned UUID id) and delete `global:core:1`.
+    let added = upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: String::new(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::CoreTerm,
+            en: "High-flow nasal oxygenation probe".to_string(),
+            vi: "Oxy hóa mũi lưu lượng cao thử nghiệm".to_string(),
+            specialty: Some("Đường thở".to_string()),
+            lock_level: GlossaryLockLevel::Preferred,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: Some("Kiểm thử vòng lặp xuất-nhập".to_string()),
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert new global core term");
+    assert!(!added.id.is_empty());
+    assert!(delete_term(&mut db, "global:core:1").expect("delete global:core:1"));
+
+    // First publish -> renumbers 1..77 (General anesthesia removed, new term appended).
+    let pub1 = publish_glossaries(tmp.path(), &db, false).expect("first publish");
+    assert_eq!(pub1.core_terms_count, 77);
+
+    // Re-import -> must reconcile global CoreTerms cleanly with 0 duplicates and 0 stale UUIDs.
+    let reimport = import_workspace_glossaries(tmp.path(), &mut db).expect("re-import");
+    assert_eq!(reimport.core_terms, 77);
+    assert_eq!(reimport.traps, 36);
+    assert_eq!(reimport.dict_entries, 7845);
+
+    let all_core = query_terms(
+        &db,
+        &GlossaryQueryFilter {
+            layer: Some(GlossaryLayer::Global),
+            entry_kind: Some(GlossaryEntryKind::CoreTerm),
+            limit: Some(500),
+            offset: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("query all global core terms");
+    assert_eq!(
+        all_core.total, 77,
+        "expected exactly 77 global core terms after roundtrip, got {}",
+        all_core.total
+    );
+    assert_eq!(
+        all_core
+            .items
+            .iter()
+            .filter(|t| normalize_en_key(&t.en) == "high-flow nasal oxygenation probe")
+            .count(),
+        1,
+        "newly added core term must appear exactly once without duplicate UUID row"
+    );
+    assert!(
+        !all_core
+            .items
+            .iter()
+            .any(|t| normalize_en_key(&t.en) == "general anesthesia"),
+        "deleted global:core:1 must not reappear as a stale orphan"
+    );
+
+    // Delete 1 more row, publish (76), re-import -> stale `global:core:77` must also be pruned.
+    assert!(delete_term(&mut db, "global:core:2").expect("delete global:core:2"));
+    let pub2 = publish_glossaries(tmp.path(), &db, false).expect("second publish");
+    assert_eq!(pub2.core_terms_count, 76);
+
+    let reimport2 = import_workspace_glossaries(tmp.path(), &mut db).expect("second re-import");
+    assert_eq!(reimport2.core_terms, 76);
+    let after_shrink = query_terms(
+        &db,
+        &GlossaryQueryFilter {
+            layer: Some(GlossaryLayer::Global),
+            entry_kind: Some(GlossaryEntryKind::CoreTerm),
+            limit: Some(500),
+            offset: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect("query shrunk global core terms");
+    assert_eq!(after_shrink.total, 76);
+
+    let pub3 = publish_glossaries(tmp.path(), &db, false).expect("third publish");
+    assert_eq!(pub3.core_terms_count, 76);
+}
+
+#[test]
+fn variant_non_trap_does_not_suppress_book_trap_and_parenthetical_warning_keeps_global_trap() {
+    let mut db = StudioDb::open_in_memory().expect("open in-memory db");
+
+    // Global traps
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "global:trap:1".to_string(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "regional anesthesia".to_string(),
+            vi: "gây tê vùng".to_string(),
+            specialty: Some("GMHS".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec!["gây mê vùng".to_string(), "vô cảm vùng".to_string()],
+            context_warn: vec![],
+            note: None,
+            source_ref: Some("QA-01".to_string()),
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert regional trap");
+
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "global:trap:2".to_string(),
+            layer: GlossaryLayer::Global,
+            scope_key: String::new(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "spinal anesthesia".to_string(),
+            vi: "gây tê tủy sống".to_string(),
+            specialty: Some("GMHS".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec!["gây mê tủy sống".to_string()],
+            context_warn: vec![],
+            note: None,
+            source_ref: Some("QA-27".to_string()),
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert spinal trap");
+
+    // Variant non-trap attempting to allow "vô cảm vùng" on the same en_norm as a higher-precedence Book trap.
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "variant:us:regional_non_trap".to_string(),
+            layer: GlossaryLayer::Variant,
+            scope_key: "us".to_string(),
+            entry_kind: GlossaryEntryKind::BookLabel,
+            en: "regional anesthesia".to_string(),
+            vi: "vô cảm vùng".to_string(),
+            specialty: None,
+            lock_level: GlossaryLockLevel::Preferred,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert variant non-trap");
+
+    // Higher-precedence Book trap explicitly banning "vô cảm vùng" + adding "tê cục bộ sai".
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "book:barash_9th:regional_trap".to_string(),
+            layer: GlossaryLayer::Book,
+            scope_key: "barash_9th".to_string(),
+            entry_kind: GlossaryEntryKind::Trap,
+            en: "regional anesthesia".to_string(),
+            vi: "gây tê vùng".to_string(),
+            specialty: Some("GMHS".to_string()),
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec![
+                "gây mê vùng".to_string(),
+                "vô cảm vùng".to_string(),
+                "tê cục bộ sai".to_string(),
+            ],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert book trap");
+
+    // Book non-trap mentioning the banned phrase ONLY inside a parenthetical prohibition note.
+    upsert_term(
+        &mut db,
+        &GlossaryTerm {
+            id: "book:barash_9th:spinal_note".to_string(),
+            layer: GlossaryLayer::Book,
+            scope_key: "barash_9th".to_string(),
+            entry_kind: GlossaryEntryKind::BookLabel,
+            en: "spinal anesthesia".to_string(),
+            vi: "gây tê tủy sống (cấm gây mê tủy sống)".to_string(),
+            specialty: None,
+            lock_level: GlossaryLockLevel::Locked,
+            forbidden: vec![],
+            context_warn: vec![],
+            note: None,
+            source_ref: None,
+            updated_at: String::new(),
+        },
+    )
+    .expect("upsert book non-trap with parenthetical warning");
+
+    let snap = build_effective_snapshot(&db, LanguageVariant::Us, Some("barash_9th"))
+        .expect("build barash snapshot");
+
+    // 1. Variant non-trap MUST NOT disable "vô cảm vùng" or suppress Book trap phrases.
+    assert!(
+        !snap.disabled_traps.contains(&"vô cảm vùng".to_string()),
+        "lower-precedence Variant non-trap must not override Book trap: disabled={:?}",
+        snap.disabled_traps
+    );
+    let regional_trap = snap
+        .traps
+        .iter()
+        .find(|t| t["en"] == "regional anesthesia")
+        .expect("regional anesthesia global trap still active");
+    let regional_hard: Vec<&str> = regional_trap["hard_forbidden"]
+        .as_array()
+        .expect("hard_forbidden array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(regional_hard.contains(&"vô cảm vùng"));
+    assert!(regional_hard.contains(&"gây mê vùng"));
+    assert!(snap
+        .extra_global_traps
+        .iter()
+        .any(|t| t.phrase == "tê cục bộ sai"));
+
+    // 2. Parenthetical warning `(cấm gây mê tủy sống)` MUST NOT disable the global spinal trap.
+    assert!(
+        !snap.disabled_traps.contains(&"gây mê tủy sống".to_string()),
+        "parenthetical warning inside vi must not disable global trap: disabled={:?}",
+        snap.disabled_traps
+    );
+    assert!(
+        snap.traps.iter().any(|t| t["en"] == "spinal anesthesia"),
+        "global spinal anesthesia trap must remain active"
+    );
+}
+
+

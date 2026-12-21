@@ -246,7 +246,8 @@ pub fn import_workspace_glossaries(
             source,
         })?;
 
-    let dict_entries_raw: Vec<RawDictEntry> = if dict_path.is_file() {
+    let has_dict_file = dict_path.is_file();
+    let dict_entries_raw: Vec<RawDictEntry> = if has_dict_file {
         let raw = fs::read_to_string(&dict_path).map_err(|source| CoreError::IoPath {
             path: dict_path.clone(),
             source,
@@ -345,6 +346,21 @@ pub fn import_workspace_glossaries(
             save_meta_json(&tx, META_KEY_HEADER_MD, &Value::String(hdr.clone()), &now)?;
         }
         save_meta_json(&tx, META_KEY_BOOK_VARIANTS, &json!(book_variants_map), &now)?;
+
+        // Reconcile global rows against the parsed source files so prior UUID-id upserts
+        // or deletions published with renumbered `stt` do not leave duplicates or stale orphans.
+        tx.execute(
+            "DELETE FROM glossary_terms
+             WHERE layer = 'global' AND scope_key = '' AND entry_kind IN ('core_term', 'trap')",
+            [],
+        )?;
+        if has_dict_file {
+            tx.execute(
+                "DELETE FROM glossary_terms
+                 WHERE layer = 'global' AND scope_key = '' AND entry_kind = 'dict_entry'",
+                [],
+            )?;
+        }
 
         // Bulk upsert all glossary_terms with a single prepared statement.
         {
