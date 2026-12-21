@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { createTauriApi } from "./lib/tauriApi";
+import { DashboardScreen } from "./screens/DashboardScreen";
 import type { TauriApi } from "./types/contracts";
 
 export type StudioRoute = "dashboard" | "tier1" | "workbench";
@@ -38,6 +39,16 @@ export function App({ api }: AppProps) {
 
   const activeRouteMeta = ROUTE_ITEMS.find((item) => item.id === route) ?? ROUTE_ITEMS[0];
 
+  const handleOpenWorkbench = useCallback((bookId: string, slug: string) => {
+    setSelectedUnit({ bookId, slug });
+    setRoute("workbench");
+  }, []);
+
+  const handleOpenTier1 = useCallback((bookId: string, slug: string) => {
+    setSelectedUnit({ bookId, slug });
+    setRoute("tier1");
+  }, []);
+
   return (
     <div className="studio-shell" data-api-ready={Boolean(studioApi)}>
       <header className="studio-header">
@@ -70,30 +81,38 @@ export function App({ api }: AppProps) {
       </header>
 
       <main className="studio-main">
-        <section className="studio-placeholder-card">
-          <div className="studio-placeholder-header">
-            <h2>{activeRouteMeta.label}</h2>
-            {selectedUnit && (
-              <span className="studio-chip">
-                {selectedUnit.bookId} / {selectedUnit.slug}
-              </span>
-            )}
-          </div>
-          <p className="studio-placeholder-desc">{activeRouteMeta.description}</p>
-          <div className="studio-placeholder-meta">
-            <span>Giao thức xem trước: <code>medbook-img://localhost/...</code></span>
-            <span>Cầu nối IPC: 12 lệnh Tauri v2 đã sẵn sàng</span>
-            {selectedUnit && (
-              <button
-                type="button"
-                className="studio-secondary-btn"
-                onClick={() => setSelectedUnit(null)}
-              >
-                Bỏ chọn chương
-              </button>
-            )}
-          </div>
-        </section>
+        {route === "dashboard" ? (
+          <DashboardScreen
+            api={studioApi}
+            onOpenWorkbench={handleOpenWorkbench}
+            onOpenTier1={handleOpenTier1}
+          />
+        ) : (
+          <section className="studio-placeholder-card">
+            <div className="studio-placeholder-header">
+              <h2>{activeRouteMeta.label}</h2>
+              {selectedUnit && (
+                <span className="studio-chip">
+                  {selectedUnit.bookId} / {selectedUnit.slug}
+                </span>
+              )}
+            </div>
+            <p className="studio-placeholder-desc">{activeRouteMeta.description}</p>
+            <div className="studio-placeholder-meta">
+              <span>Giao thức xem trước: <code>medbook-img://localhost/...</code></span>
+              <span>Cầu nối IPC: 12 lệnh Tauri v2 đã sẵn sàng</span>
+              {selectedUnit && (
+                <button
+                  type="button"
+                  className="studio-secondary-btn"
+                  onClick={() => setSelectedUnit(null)}
+                >
+                  Bỏ chọn chương
+                </button>
+              )}
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );
