@@ -226,6 +226,12 @@ function createMockApi(): TauriApi {
     publishGlossary: vi.fn().mockResolvedValue(publishResult),
     estimateExternalApiJob: vi.fn(),
     runExternalApiJob: vi.fn(),
+    getMigrationOverview: vi.fn().mockResolvedValue([]),
+    stageLegacyMigration: vi.fn(),
+    buildMigratedBook: vi.fn(),
+    runGoldenParityAudit: vi.fn(),
+    cutoverLegacyBook: vi.fn(),
+    rollbackLegacyBook: vi.fn(),
     onWorkspaceEvent: vi.fn().mockResolvedValue(vi.fn()),
     onJobProgress: vi.fn().mockResolvedValue(vi.fn()),
   };

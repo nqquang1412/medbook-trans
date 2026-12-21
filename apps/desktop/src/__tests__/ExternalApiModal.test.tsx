@@ -116,6 +116,12 @@ function createMockApiHarness() {
       .mockResolvedValueOnce(estimate1)
       .mockResolvedValueOnce(estimate2),
     runExternalApiJob: vi.fn().mockResolvedValue(runResult),
+    getMigrationOverview: vi.fn().mockResolvedValue([]),
+    stageLegacyMigration: vi.fn(),
+    buildMigratedBook: vi.fn(),
+    runGoldenParityAudit: vi.fn(),
+    cutoverLegacyBook: vi.fn(),
+    rollbackLegacyBook: vi.fn(),
     onWorkspaceEvent: vi.fn().mockResolvedValue(vi.fn()),
     onJobProgress: vi.fn().mockImplementation(async (handler) => {
       jobHandler = handler;
