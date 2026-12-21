@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::db::scanner::refresh_book_in_db;
+use crate::db::scanner::scan_book_snapshot;
 use crate::db::{BookMigrationRow, BookRow, StudioDb};
 use crate::error::{CoreError, Result};
 use crate::ir::profile::{BookProfileV1, Deliverable};
@@ -508,8 +508,11 @@ pub fn execute_book_cutover(
     let report_json = match serde_json::to_string(&report) {
         Ok(json) => json,
         Err(err) => {
-            let _ = rollback_completed_moves(&moves, rename_with_windows_retry);
-            return Err(CoreError::Json(err));
+            return Err(fail_with_rollback(
+                CoreError::Json(err),
+                &moves,
+                rename_with_windows_retry,
+            ));
         }
     };
 
@@ -524,12 +527,9 @@ pub fn execute_book_cutover(
         cutover_at: Some(cutover_at.clone()),
         updated_at: cutover_at.clone(),
     };
-    if let Err(err) = db
-        .upsert_book_migration(&row)
-        .and_then(|()| refresh_book_in_db(workspace_root, book_id, db).map(|_| ()))
-    {
-        let _ = rollback_completed_moves(&moves, rename_with_windows_retry);
-        return Err(err);
+    let (book_row, units) = scan_book_snapshot(workspace_root, book_id);
+    if let Err(err) = db.commit_book_migration_and_scan(&row, book_row.as_ref(), &units) {
+        return Err(fail_with_rollback(err, &moves, rename_with_windows_retry));
     }
 
     Ok(CutoverResult {
@@ -644,10 +644,10 @@ pub fn rollback_book_cutover(
         });
     }
 
+    let existing = db.get_book_migration(book_id)?;
     let restored_paths = execute_reversible_moves(&moves, rename_with_windows_retry)?;
 
     let rolled_back_at = Utc::now().to_rfc3339();
-    let existing = db.get_book_migration(book_id)?;
     let row = BookMigrationRow {
         book_id: book_id.to_string(),
         migration_order,
@@ -669,12 +669,9 @@ pub fn rollback_book_cutover(
         cutover_at: None,
         updated_at: rolled_back_at.clone(),
     };
-    if let Err(err) = db
-        .upsert_book_migration(&row)
-        .and_then(|()| refresh_book_in_db(workspace_root, book_id, db).map(|_| ()))
-    {
-        let _ = rollback_completed_moves(&moves, rename_with_windows_retry);
-        return Err(err);
+    let (book_row, units) = scan_book_snapshot(workspace_root, book_id);
+    if let Err(err) = db.commit_book_migration_and_scan(&row, book_row.as_ref(), &units) {
+        return Err(fail_with_rollback(err, &moves, rename_with_windows_retry));
     }
 
     Ok(RollbackResult {
@@ -713,6 +710,21 @@ where
         completed.push(mv);
     }
     Ok(completed.into_iter().map(|m| m.label.clone()).collect())
+}
+
+fn fail_with_rollback<F>(err: CoreError, moves: &[PlannedMove], rename_fn: F) -> CoreError
+where
+    F: FnMut(&Path, &Path) -> Result<()>,
+{
+    let rollback_errs = rollback_completed_moves(moves, rename_fn);
+    if rollback_errs.is_empty() {
+        err
+    } else {
+        CoreError::Validation(format!(
+            "{err}; partial rollback errors: {}",
+            rollback_errs.join("; ")
+        ))
+    }
 }
 
 fn rollback_completed_moves<F>(moves: &[PlannedMove], mut rename_fn: F) -> Vec<String>
@@ -1023,5 +1035,36 @@ mod tests {
         assert!(!legacy_tools.exists());
         assert!(!archive.exists());
         assert!(!profile.exists());
+    }
+
+    #[test]
+    fn fail_with_rollback_reports_both_db_error_and_reverse_rename_errors() {
+        let moves = vec![
+            PlannedMove {
+                src: PathBuf::from("tools"),
+                dst: PathBuf::from("legacy_tools"),
+                label: "tools -> legacy_tools".into(),
+            },
+            PlannedMove {
+                src: PathBuf::from("output"),
+                dst: PathBuf::from("output_legacy_archive"),
+                label: "output -> output_legacy_archive".into(),
+            },
+        ];
+
+        let primary = CoreError::Validation("simulated db commit abort".into());
+        let combined = fail_with_rollback(primary, &moves, |src, dst| {
+            Err(CoreError::Validation(format!(
+                "lock error moving {} to {}",
+                src.display(),
+                dst.display()
+            )))
+        });
+
+        let msg = combined.to_string();
+        assert!(msg.contains("simulated db commit abort"), "got: {msg}");
+        assert!(msg.contains("partial rollback errors:"), "got: {msg}");
+        assert!(msg.contains("output_legacy_archive -> output"), "got: {msg}");
+        assert!(msg.contains("legacy_tools -> tools"), "got: {msg}");
     }
 }

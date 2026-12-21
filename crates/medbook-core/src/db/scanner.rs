@@ -126,15 +126,14 @@ pub fn refresh_unit_in_db(
     Ok(Some(unit_row))
 }
 
-/// Re-scans a single book row and replaces its indexed units in SQLite (used after cutover/rollback).
-pub fn refresh_book_in_db(
+/// Scans a single book row and its units without modifying SQLite.
+pub(crate) fn scan_book_snapshot(
     workspace_root: &Path,
     book_id: &str,
-    db: &mut StudioDb,
-) -> Result<Option<BookRow>> {
+) -> (Option<BookRow>, Vec<UnitRow>) {
     let book_dir = workspace_root.join("books").join(book_id);
     if !book_dir.is_dir() {
-        return Ok(None);
+        return (None, Vec::new());
     }
 
     let now = Utc::now().to_rfc3339();
@@ -143,6 +142,19 @@ pub fn refresh_book_in_db(
     let output_dir = book_dir.join("output");
     if output_dir.is_dir() {
         scan_book_units(book_id, &output_dir, &mut units);
+    }
+    (book_row, units)
+}
+
+/// Re-scans a single book row and replaces its indexed units in SQLite (used after cutover/rollback).
+pub fn refresh_book_in_db(
+    workspace_root: &Path,
+    book_id: &str,
+    db: &mut StudioDb,
+) -> Result<Option<BookRow>> {
+    let (book_row, units) = scan_book_snapshot(workspace_root, book_id);
+    if book_row.is_none() && !workspace_root.join("books").join(book_id).is_dir() {
+        return Ok(None);
     }
 
     db.replace_book_scan_results(book_id, book_row.as_ref(), &units)?;

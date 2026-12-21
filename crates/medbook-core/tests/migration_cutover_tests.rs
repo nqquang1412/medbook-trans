@@ -769,3 +769,127 @@ fn build_migration_overview_orders_all_seven_legacy_books_and_infers_disk_state(
         r#""staged""#
     );
 }
+
+#[test]
+fn cutover_rolls_back_disk_and_leaves_db_unchanged_when_single_tx_commit_aborts() {
+    let tmp = TempDirGuard::new("medbook_cutover_db_abort");
+    let ws = tmp.path();
+    let (book_dir, approval_hash) = setup_staged_book(ws, "barash_9th", true, true);
+
+    let orig_tool_bytes = fs::read(book_dir.join("tools").join("legacy.py")).unwrap();
+    let orig_batch_bytes = fs::read(
+        book_dir
+            .join("output")
+            .join("ch01")
+            .join("batches")
+            .join("batch_01_en.json"),
+    )
+    .unwrap();
+    let orig_pdf_bytes = fs::read(book_dir.join("output").join("ch01").join("ch01_old.pdf")).unwrap();
+    let orig_staged_profile_bytes =
+        fs::read(book_dir.join("output_migrated").join("book_profile.staged.json")).unwrap();
+    let orig_hook_bytes = fs::read(
+        book_dir
+            .join("output_migrated")
+            .join("profile_hooks")
+            .join("barash_custom_renderers")
+            .join("hook.py"),
+    )
+    .unwrap();
+
+    let db_path = ws.join("state").join("studio.db");
+    let mut db = StudioDb::open(&db_path).expect("open disk db");
+    scan_workspace(ws, &mut db).expect("initial scan");
+
+    let prior_row = BookMigrationRow {
+        book_id: "barash_9th".into(),
+        migration_order: 4,
+        status: "audited_pass".into(),
+        staged_dir: Some("books/barash_9th/output_migrated".into()),
+        vi_hash_sha256: Some("b".repeat(64)),
+        approval_hash: Some(approval_hash.clone()),
+        golden_report_json: None,
+        cutover_at: None,
+        updated_at: "2026-12-21T15:00:00Z".into(),
+    };
+    db.upsert_book_migration(&prior_row).unwrap();
+    let prior_units = db.list_units("barash_9th").unwrap();
+    assert_eq!(prior_units.len(), 1);
+
+    // Abort on units INSERT — after book_migrations and books upserts already ran inside the tx.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open trigger conn");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_units_insert
+                 BEFORE INSERT ON units
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated units write failure');
+                 END;",
+            )
+            .expect("install abort trigger");
+    }
+
+    let err = execute_book_cutover(ws, "barash_9th", &approval_hash, true, &mut db)
+        .expect_err("cutover must fail when single-tx DB commit aborts");
+    assert!(
+        err.to_string().contains("simulated units write failure"),
+        "unexpected error: {err}"
+    );
+
+    // Disk layout must be rolled back byte-identically to pre-cutover state.
+    assert!(!book_dir.join("legacy_tools").exists());
+    assert!(!book_dir.join("output_legacy_archive").exists());
+    assert!(!book_dir.join("book_profile.json").exists());
+    assert!(!book_dir.join("profile_hooks").exists());
+    assert_eq!(
+        fs::read(book_dir.join("tools").join("legacy.py")).unwrap(),
+        orig_tool_bytes
+    );
+    assert_eq!(
+        fs::read(
+            book_dir
+                .join("output")
+                .join("ch01")
+                .join("batches")
+                .join("batch_01_en.json")
+        )
+        .unwrap(),
+        orig_batch_bytes
+    );
+    assert_eq!(
+        fs::read(book_dir.join("output").join("ch01").join("ch01_old.pdf")).unwrap(),
+        orig_pdf_bytes
+    );
+    assert_eq!(
+        fs::read(book_dir.join("output_migrated").join("book_profile.staged.json")).unwrap(),
+        orig_staged_profile_bytes
+    );
+    assert_eq!(
+        fs::read(
+            book_dir
+                .join("output_migrated")
+                .join("profile_hooks")
+                .join("barash_custom_renderers")
+                .join("hook.py")
+        )
+        .unwrap(),
+        orig_hook_bytes
+    );
+    assert!(book_dir
+        .join("output_migrated")
+        .join("golden_audit_report.json")
+        .is_file());
+
+    // Single transaction rolled back: book_migrations, books.is_migrated, and units are unchanged.
+    assert_eq!(db.get_book_migration("barash_9th").unwrap(), Some(prior_row));
+    let barash = db
+        .list_books()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.book_id == "barash_9th")
+        .unwrap();
+    assert!(!barash.is_migrated);
+    assert!(barash.profile_path.is_none());
+    assert_eq!(db.list_units("barash_9th").unwrap(), prior_units);
+}

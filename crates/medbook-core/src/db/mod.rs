@@ -602,54 +602,21 @@ impl StudioDb {
         units: &[UnitRow],
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        if let Some(book_row) = book {
-            tx.execute(
-                "INSERT INTO books (book_id, title_vi, dialect, is_migrated, profile_path, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(book_id) DO UPDATE SET
-                     title_vi     = excluded.title_vi,
-                     dialect      = excluded.dialect,
-                     is_migrated  = excluded.is_migrated,
-                     profile_path = excluded.profile_path,
-                     updated_at   = excluded.updated_at",
-                params![
-                    book_row.book_id,
-                    book_row.title_vi,
-                    book_row.dialect,
-                    i64::from(book_row.is_migrated),
-                    book_row.profile_path,
-                    book_row.updated_at,
-                ],
-            )?;
-        }
-        tx.execute("DELETE FROM units WHERE book_id = ?1", params![book_id])?;
-        {
-            let mut unit_stmt = tx.prepare(
-                "INSERT INTO units (
-                     book_id, slug, title_en, title_vi, status,
-                     batches_total, batches_vi, qa_errors, qa_warnings, tier1_count,
-                     has_1to1, has_reflow, has_epub
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?;
-            for unit in units {
-                unit_stmt.execute(params![
-                    unit.book_id,
-                    unit.slug,
-                    unit.title_en,
-                    unit.title_vi,
-                    unit.status,
-                    i64::from(unit.batches_total),
-                    i64::from(unit.batches_vi),
-                    i64::from(unit.qa_errors),
-                    i64::from(unit.qa_warnings),
-                    i64::from(unit.tier1_count),
-                    i64::from(unit.has_1to1),
-                    i64::from(unit.has_reflow),
-                    i64::from(unit.has_epub),
-                ])?;
-            }
-        }
+        replace_book_scan_results_tx(&tx, book_id, book, units)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically upserts `book_migrations` and replaces the book's catalog/unit snapshot in one tx.
+    pub(crate) fn commit_book_migration_and_scan(
+        &mut self,
+        row: &BookMigrationRow,
+        book: Option<&BookRow>,
+        units: &[UnitRow],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        upsert_book_migration_tx(&tx, row)?;
+        replace_book_scan_results_tx(&tx, &row.book_id, book, units)?;
         tx.commit()?;
         Ok(())
     }
@@ -739,6 +706,94 @@ fn map_book_migration_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookMigra
         cutover_at: row.get(7)?,
         updated_at: row.get(8)?,
     })
+}
+
+fn upsert_book_migration_tx(tx: &rusqlite::Transaction<'_>, row: &BookMigrationRow) -> Result<()> {
+    tx.execute(
+        "INSERT INTO book_migrations (
+             book_id, migration_order, status, staged_dir, vi_hash_sha256,
+             approval_hash, golden_report_json, cutover_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(book_id) DO UPDATE SET
+             migration_order    = excluded.migration_order,
+             status             = excluded.status,
+             staged_dir         = excluded.staged_dir,
+             vi_hash_sha256     = excluded.vi_hash_sha256,
+             approval_hash      = excluded.approval_hash,
+             golden_report_json = excluded.golden_report_json,
+             cutover_at         = excluded.cutover_at,
+             updated_at         = excluded.updated_at",
+        params![
+            row.book_id,
+            i64::from(row.migration_order),
+            row.status,
+            row.staged_dir,
+            row.vi_hash_sha256,
+            row.approval_hash,
+            row.golden_report_json,
+            row.cutover_at,
+            row.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn replace_book_scan_results_tx(
+    tx: &rusqlite::Transaction<'_>,
+    book_id: &str,
+    book: Option<&BookRow>,
+    units: &[UnitRow],
+) -> Result<()> {
+    if let Some(book_row) = book {
+        tx.execute(
+            "INSERT INTO books (book_id, title_vi, dialect, is_migrated, profile_path, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(book_id) DO UPDATE SET
+                 title_vi     = excluded.title_vi,
+                 dialect      = excluded.dialect,
+                 is_migrated  = excluded.is_migrated,
+                 profile_path = excluded.profile_path,
+                 updated_at   = excluded.updated_at",
+            params![
+                book_row.book_id,
+                book_row.title_vi,
+                book_row.dialect,
+                i64::from(book_row.is_migrated),
+                book_row.profile_path,
+                book_row.updated_at,
+            ],
+        )?;
+    }
+    tx.execute("DELETE FROM units WHERE book_id = ?1", params![book_id])?;
+    {
+        let mut unit_stmt = tx.prepare(
+            "INSERT INTO units (
+                 book_id, slug, title_en, title_vi, status,
+                 batches_total, batches_vi, qa_errors, qa_warnings, tier1_count,
+                 has_1to1, has_reflow, has_epub
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        for unit in units {
+            unit_stmt.execute(params![
+                unit.book_id,
+                unit.slug,
+                unit.title_en,
+                unit.title_vi,
+                unit.status,
+                i64::from(unit.batches_total),
+                i64::from(unit.batches_vi),
+                i64::from(unit.qa_errors),
+                i64::from(unit.qa_warnings),
+                i64::from(unit.tier1_count),
+                i64::from(unit.has_1to1),
+                i64::from(unit.has_reflow),
+                i64::from(unit.has_epub),
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 fn map_qa_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QaRunRow> {
