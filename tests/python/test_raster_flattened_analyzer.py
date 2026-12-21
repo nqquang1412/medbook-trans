@@ -1035,3 +1035,126 @@ def test_ignore_text_patterns_fullmatch_exceeds_80_chars_while_prose_protected(t
     assert "This clinical paragraph discusses unauthorized redistribution of blood volume" in joined
 
 
+def test_wrapped_shaded_header_and_darker_zebra_rows_stay_merged(tmp_path: Path) -> None:
+    """Round-2 Finding 1: wrapped lines inside #B0C8B2 header & #C8D8CA zebra rows (v_gap >= 2pt) must stay merged."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Dark green banner (y=66..86)
+    d.rectangle((54, 66, 558, 86), fill=(0x23, 0x54, 0x27))
+    # 2-line wrapped shaded header row (y=86..126, #B0C8B2)
+    d.rectangle((54, 86, 558, 126), fill=(0xB0, 0xC8, 0xB2))
+    # Darker zebra body row 1 (y=126..166, #C8D8CA)
+    d.rectangle((54, 126, 558, 166), fill=(0xC8, 0xD8, 0xCA))
+    # Lighter zebra body row 2 (y=166..206, #EBF0EA)
+    d.rectangle((54, 166, 558, 206), fill=(0xEB, 0xF0, 0xEA))
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "zebra_wrapped_table.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        p.insert_text((60, 80), "Table 4.7 Zebra Striped Table", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        # 2-line wrapped shaded header row (#B0C8B2) with intra-cell v_gap ~ 2.2pt (line_h ~ 10.6 -> dy=13)
+        p.insert_text((62, 100), "Volatile", fontsize=8.8, fontname="helv")
+        p.insert_text((62, 113), "Anesthetic", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 100), "Hemodynamic", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 113), "Profile", fontsize=8.8, fontname="helv")
+        # Darker zebra body row 1 (#C8D8CA) with wrapped lines (v_gap ~ 2.2pt)
+        p.insert_text((62, 140), "Isoflurane", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 140), "Decreases systemic vascular", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 153), "resistance with mild tachycardia.", fontsize=8.8, fontname="helv")
+        # Lighter zebra body row 2 (#EBF0EA) with wrapped lines (v_gap ~ 2.2pt)
+        p.insert_text((62, 180), "Sevoflurane", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 180), "Preserves heart rate with", fontsize=8.8, fontname="helv")
+        p.insert_text((220, 193), "minimal airway irritation.", fontsize=8.8, fontname="helv")
+        p.insert_text((54, 240), "Body prose continuing cleanly below zebra table.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "zebra_wrapped_table", columns=1)
+    out_dir = tmp_path / "out"
+    analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(batch)
+
+    tbl_units = [u for u in batch["units"] if u["kind"] == "table_rows"]
+    assert len(tbl_units) == 1
+    rows = tbl_units[0]["table"]["rows_en"]
+    assert len(rows) == 3, f"Expected 3 merged logical rows (header + 2 zebra body rows), got {rows}"
+    assert rows[0] == ["Volatile Anesthetic", "Hemodynamic Profile"]
+    assert rows[1] == ["Isoflurane", "Decreases systemic vascular resistance with mild tachycardia."]
+    assert rows[2] == ["Sevoflurane", "Preserves heart rate with minimal airway irritation."]
+
+
+def test_table_and_callout_stop_before_nearby_tinted_figure_across_8pt_white_gap(tmp_path: Path) -> None:
+    """Round-2 Finding 2: table/callout must NOT jump an 8pt white gap to swallow an adjacent tinted figure."""
+    pw, ph = 612, 765
+    bg = tmp_path / "bg.jpg"
+    im = Image.new("RGB", (pw, ph), color=(255, 255, 255))
+    d = ImageDraw.Draw(im)
+    # Left column Table 4.8 (y=70..170) followed 8pt below (y=178..288) by uniformly tinted figure (#E6D9E2)
+    d.rectangle((54, 70, 294, 90), fill=(0x23, 0x54, 0x27))
+    d.rectangle((54, 90, 294, 170), fill=(0xEB, 0xF0, 0xEA))
+    d.rectangle((54, 178, 294, 288), fill=(0xE6, 0xD9, 0xE2), outline=(0x55, 0x55, 0x55), width=2)
+    d.line([(74, 268), (150, 220), (274, 198)], fill=(0xB0, 0x20, 0x20), width=3)
+
+    # Right column Box 4.8 (y=70..170) followed 8pt below (y=178..288) by closely-tinted figure (#F2ECE6)
+    d.rectangle((320, 70, 558, 90), fill=(0x1F, 0x44, 0x8A))
+    d.rectangle((320, 90, 558, 170), fill=(0xED, 0xF1, 0xFA))
+    d.rectangle((320, 178, 558, 288), fill=(0xF2, 0xEC, 0xE6), outline=(0x40, 0x40, 0x40), width=2)
+    d.line([(340, 268), (430, 210), (538, 198)], fill=(0x20, 0x44, 0x89), width=3)
+    im.save(bg, format="JPEG", quality=92)
+
+    pdf_path = tmp_path / "table_box_above_tinted_figs.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=pw, height=ph)
+        p.insert_image(pymupdf.Rect(0, 0, pw, ph), filename=str(bg))
+        # Left table
+        p.insert_text((58, 84), "Table 4.8 Drug Half-Lives", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((60, 110), "Drug", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((175, 110), "Half-Life", fontsize=8.8, fontname="helv", color=(0x23 / 255, 0x52 / 255, 0x2B / 255))
+        p.insert_text((60, 134), "Esmolol", fontsize=8.8, fontname="helv")
+        p.insert_text((175, 134), "9 min", fontsize=8.8, fontname="helv")
+        p.insert_text((60, 156), "Remifentanil", fontsize=8.8, fontname="helv")
+        p.insert_text((175, 156), "4 min", fontsize=8.8, fontname="helv")
+        # Left figure caption directly below the #E6D9E2 figure
+        p.insert_text((58, 304), "Fig. 4.8 Tinted figure 8pt below table.", fontsize=8.5, fontname="helv")
+
+        # Right callout box
+        p.insert_text((324, 84), "Box 4.8 Rapid-Acting Agents", fontsize=9.0, fontname="helv", color=(1, 1, 1))
+        p.insert_text((324, 114), "Esterase metabolism ensures predictable", fontsize=8.5, fontname="helv")
+        p.insert_text((324, 128), "offset independent of organ dysfunction.", fontsize=8.5, fontname="helv")
+        # Right figure caption directly below the #F2ECE6 figure
+        p.insert_text((324, 304), "Fig. 4.9 Tinted figure 8pt below callout.", fontsize=8.5, fontname="helv")
+
+        p.insert_text((54, 360), "Left column body prose below figure.", fontsize=10.1, fontname="helv")
+        p.insert_text((320, 360), "Right column body prose below figure.", fontsize=10.1, fontname="helv")
+        doc.save(pdf_path)
+
+    prof = _flat_profile(pdf_path, "table_box_above_tinted_figs", columns=2)
+    out_dir = tmp_path / "out"
+    res = analyze_unit(pdf_path, "ch04", prof, out_dir, batch_size=5)
+    manifest = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    batch = json.loads((out_dir / "batches" / "batch_01_en.json").read_text(encoding="utf-8"))
+    validate_book_ir(manifest)
+    validate_book_ir(batch)
+
+    tbl_u = next(u for u in batch["units"] if u["kind"] == "table_rows")
+    assert tbl_u["bbox_pt"][3] <= 176.0, f"Table swallowed figure across 8pt gap: {tbl_u['bbox_pt']}"
+    box_meta = manifest["callout_containers"][0]
+    assert box_meta["bbox_pt"][3] <= 176.0, f"Callout swallowed figure across 8pt gap: {box_meta['bbox_pt']}"
+
+    assert res["assets_count"] == 2
+    caps = [u for u in batch["units"] if u["kind"] == "figure_caption"]
+    assert len(caps) == 2
+    for cap in caps:
+        ref = cap.get("figure_ref")
+        assert ref is not None, f"Missing figure_ref on {cap['en']}"
+        assert ref["bbox_pt"][1] >= 172.0 and ref["bbox_pt"][3] <= 295.0
+        with Image.open(out_dir / ref["asset_relpath"]) as im_fig:
+            assert im_fig.mode == "RGB"
+            assert im_fig.height >= 200
+
+
+

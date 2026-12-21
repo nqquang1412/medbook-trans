@@ -785,6 +785,20 @@ def _expand_banner_region(
     scan_end = int(round(stop_y))
     tinted_row_rgbs: list[tuple[int, tuple[int, int, int]]] = []
 
+    # Pre-collect small table-sized text y-intervals inside [band_x0, band_x1] so we can distinguish
+    # genuine alternating white table rows (which contain text) from blank inter-element whitespace gaps.
+    interior_text_y_ranges: list[tuple[float, float]] = [
+        (float(ln["rect"].y0), float(ln["rect"].y1))
+        for idx, ln in enumerate(content_lines)
+        if idx not in banner_ids
+        and b_rect.y1 <= ln["rect"].y0 < stop_y
+        and ln["size"] <= body_size - 0.5
+        and (min(ln["rect"].x1, band_x1) - max(ln["rect"].x0, band_x0)) > max(4.0, ln["rect"].width * 0.50)
+    ]
+
+    def _white_gap_has_table_text(gap_y0: float, gap_y1: float) -> bool:
+        return any(ty1 >= gap_y0 + 1.0 and ty0 <= gap_y1 - 1.0 for ty0, ty1 in interior_text_y_ranges)
+
     for y in range(scan_start, scan_end + 1):
         frac, avg_rgb, is_rule = _row_tinted_stats(
             buf, iw, ih, sx, sy, float(y), band_x0, band_x1, ref_rgb=body_fill_rgb if seen_tint else None
@@ -803,6 +817,18 @@ def _expand_banner_region(
                     break
         else:
             if frac >= 0.45:
+                # Across an inter-element gap > 3pt, only bridge genuine alternating white table rows
+                # (containing text and resuming the exact same body_fill_rgb), never blank whitespace.
+                if white_run > 3:
+                    can_bridge_white_row = (
+                        banner["kind"] == "table"
+                        and body_fill_rgb is not None
+                        and avg_rgb is not None
+                        and rgb_distance(avg_rgb, body_fill_rgb) <= 14.0
+                        and _white_gap_has_table_text(last_tinted_y, float(y))
+                    )
+                    if not can_bridge_white_row:
+                        break
                 last_tinted_y = float(y)
                 white_run = 0
                 if avg_rgb is not None:
@@ -810,8 +836,8 @@ def _expand_banner_region(
             elif is_rule and white_run <= 3:
                 last_tinted_y = float(y)
                 white_run = 0
-            else:
-                # Allow transitioning from a shaded header row into a uniform lighter tinted body band
+            elif white_run <= 3 and banner["kind"] == "table":
+                # Allow contiguous transition between a shaded table header / zebra row and another table row tint
                 is_band, band_rgb = _row_is_uniform_tint_band(
                     buf, iw, ih, sx, sy, float(y), band_x0, band_x1
                 )
@@ -822,8 +848,18 @@ def _expand_banner_region(
                     tinted_row_rgbs.append((y, band_rgb))
                 else:
                     white_run += 1
+                    if white_run > 3 and not _white_gap_has_table_text(last_tinted_y, float(y)):
+                        break
                     if white_run > 16:
                         break
+            else:
+                white_run += 1
+                if white_run > 3 and (
+                    banner["kind"] != "table" or not _white_gap_has_table_text(last_tinted_y, float(y))
+                ):
+                    break
+                if white_run > 16:
+                    break
 
     # Update body_fill_rgb to the dominant interior tint across the table/box body rows
     if tinted_row_rgbs:
@@ -1007,9 +1043,17 @@ def _reconstruct_flattened_table(
             1 for ln in band if is_non_black_color(str(ln.get("color_hex", "#000000")))
         )
         is_colored_header = non_black_cnt > 0 and non_black_cnt >= (len(band) * 0.5)
-        _, band_bg_rgb, _ = _row_tinted_stats(
-            buf, iw, ih, sx, sy, (band_y0 + band_y1) * 0.5, float(body_rect.x0), float(body_rect.x1)
+        band_rect = pymupdf.Rect(
+            float(body_rect.x0) + 3.0,
+            band_y0,
+            max(float(body_rect.x0) + 8.0, float(body_rect.x1) - 3.0),
+            band_y1,
         )
+        band_bg_rgb, _, _ = _sample_rect_bg(buf, iw, ih, sx, sy, band_rect, "#000000")
+        if band_bg_rgb is None:
+            _, band_bg_rgb, _ = _row_tinted_stats(
+                buf, iw, ih, sx, sy, (band_y0 + band_y1) * 0.5, float(body_rect.x0), float(body_rect.x1)
+            )
         band_metas.append({
             "col_map": col_map,
             "y0": band_y0,
@@ -1026,17 +1070,41 @@ def _reconstruct_flattened_table(
     small_gaps = [g for g in all_gaps if -1.0 <= g < 2.4]
     intra_gap_ref = statistics.median(small_gaps) if small_gaps else 0.5
 
-    def has_divider_rule(y_top: float, y_bot: float) -> bool:
-        if body_fill_rgb is None or y_bot - y_top < 1.5:
+    def has_divider_rule(
+        y_top: float,
+        y_bot: float,
+        prev_bg: tuple[int, int, int] | None,
+        cur_bg: tuple[int, int, int] | None,
+    ) -> bool:
+        if y_bot - y_top < 1.5:
             return False
-        mid_y = (y_top + y_bot) * 0.5
-        for probe in (mid_y, max(y_top + 0.5, mid_y - 1.0), min(y_bot - 0.5, mid_y + 1.0)):
-            _, _, is_rule = _row_tinted_stats(
-                buf, iw, ih, sx, sy, probe, float(body_rect.x0), float(body_rect.x1), ref_rgb=body_fill_rgb
+        if prev_bg is not None and cur_bg is not None and rgb_distance(prev_bg, cur_bg) <= 16.0:
+            local_bg: tuple[int, int, int] | None = (
+                (prev_bg[0] + cur_bg[0]) // 2,
+                (prev_bg[1] + cur_bg[1]) // 2,
+                (prev_bg[2] + cur_bg[2]) // 2,
             )
-            if is_rule:
-                return True
-        return False
+        else:
+            local_bg = prev_bg or cur_bg or body_fill_rgb
+        if local_bg is None:
+            return False
+
+        local_lum = _luminance(*local_bg)
+        y_start = int(round(y_top))
+        y_end = int(round(y_bot))
+        probe_ys = list(range(y_start, y_end + 1)) if y_end >= y_start else [y_start]
+        rule_rows = 0
+        for py in probe_ys:
+            _, row_rgb, is_rule = _row_tinted_stats(
+                buf, iw, ih, sx, sy, float(py), float(body_rect.x0), float(body_rect.x1), ref_rgb=local_bg
+            )
+            if is_rule and (
+                row_rgb is None
+                or (rgb_distance(row_rgb, local_bg) >= 24.0 and _luminance(*row_rgb) <= local_lum - 14.0)
+            ):
+                rule_rows += 1
+        # A genuine horizontal divider rule is a thin 1..3px dark line, not a uniform fill continuation
+        return 1 <= rule_rows <= 3 and (rule_rows < len(probe_ys) or len(probe_ys) <= 3)
 
     # 3. Group consecutive y_bands into logical rows, merging wrapped lines inside each cell
     logical_rows: list[list[list[dict[str, Any]]]] = []
@@ -1059,7 +1127,9 @@ def _reconstruct_flattened_table(
         )
         gap_break = v_gap >= max(2.6, intra_gap_ref + 2.0)
         wide_gap_break = v_gap >= 3.8
-        rule_break = v_gap >= 1.8 and has_divider_rule(prev_meta["y1"], meta["y0"])
+        rule_break = v_gap >= 1.8 and has_divider_rule(
+            prev_meta["y1"], meta["y0"], prev_meta["bg_rgb"], meta["bg_rgb"]
+        )
         col0_present = 0 in meta["col_map"]
         multi_col_present = len(meta["col_map"]) >= 2
 
