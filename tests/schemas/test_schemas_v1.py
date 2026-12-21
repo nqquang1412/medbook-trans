@@ -685,3 +685,125 @@ def test_book_ir_tier1_figure_spec_matches_tier1_schema_structurally():
         _normalize_schema_node(mutated_book_ir["$defs"]["Tier1FigureSpec"], mutated_book_ir)
         != norm_tier1
     )
+
+
+def test_book_profile_style_rules_and_ignore_patterns():
+    profile_schema = json.loads(
+        (SCHEMAS_DIR / "book_profile.v1.schema.json").read_text(encoding="utf-8")
+    )
+    assert "StyleRule" in profile_schema.get("$defs", {}), "Missing $defs.StyleRule"
+    v_profile = jsonschema.Draft202012Validator(profile_schema)
+
+    all_roles = [
+        "chapter_banner",
+        "chapter_title",
+        "chapter_authors",
+        "section_h1",
+        "section_h2",
+        "section_h3",
+        "paragraph",
+        "table_title",
+        "table_body",
+        "callout_title",
+        "figure_caption",
+        "ignore",
+    ]
+    raster_profile = {
+        "schema_version": "1.0",
+        "book_id": "millers_basics_8e",
+        "title_en": "Miller's Basics of Anesthesia, 8th Edition",
+        "title_vi": "Gây mê Cơ bản của Miller, Ấn bản thứ 8",
+        "source_pdf": "Millers Basics of Anesthesia 8th Edition.pdf",
+        "pdf_class": "flattened_raster_synthetic_fonts",
+        "publisher_preset": "elsevier",
+        "language_variant": "us",
+        "geometry": {
+            "page_size_pt": [576.0, 756.0],
+            "columns": 2,
+            "recto_verso_offset_pt": 0.0,
+            "page_number_offset": 12,
+        },
+        "deliverables": ["pdf_reflow_a4", "epub3", "epub3_lite"],
+        "tier1_policy": {
+            "vector_fill_false": False,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+        "font_classifier": {
+            "mode": "style_attributes",
+            "style_rules": [
+                {
+                    "role": "chapter_title",
+                    "min_size": 30.0,
+                    "max_size": 34.0,
+                    "first_page_only": True,
+                },
+                {
+                    "role": "section_h1",
+                    "min_size": 10.5,
+                    "max_size": 12.0,
+                    "color_hex": "#80144a",
+                    "non_black_color": True,
+                    "bold": False,
+                    "italic": False,
+                    "all_caps": True,
+                },
+                *[{"role": r} for r in all_roles],
+            ],
+        },
+        "ignore_text_patterns": ["booksmedicos\\.org"],
+    }
+    v_profile.validate(raster_profile)
+
+    # Reject invalid StyleRule.role
+    bad_role = copy.deepcopy(raster_profile)
+    bad_role["font_classifier"]["style_rules"] = [{"role": "invalid_role"}]
+    with pytest.raises(jsonschema.ValidationError):
+        v_profile.validate(bad_role)
+
+    # Reject invalid StyleRule.color_hex
+    bad_hex = copy.deepcopy(raster_profile)
+    bad_hex["font_classifier"]["style_rules"] = [
+        {"role": "section_h1", "color_hex": "red"}
+    ]
+    with pytest.raises(jsonschema.ValidationError):
+        v_profile.validate(bad_hex)
+
+    # Reject unknown property on StyleRule (additionalProperties: false)
+    bad_extra = copy.deepcopy(raster_profile)
+    bad_extra["font_classifier"]["style_rules"] = [
+        {"role": "paragraph", "unexpected": True}
+    ]
+    with pytest.raises(jsonschema.ValidationError):
+        v_profile.validate(bad_extra)
+
+    # Reject non-positive min_size / max_size
+    bad_size = copy.deepcopy(raster_profile)
+    bad_size["font_classifier"]["style_rules"] = [
+        {"role": "paragraph", "min_size": 0}
+    ]
+    with pytest.raises(jsonschema.ValidationError):
+        v_profile.validate(bad_size)
+
+    # Reject empty element in ignore_text_patterns
+    bad_ignore = copy.deepcopy(raster_profile)
+    bad_ignore["ignore_text_patterns"] = [""]
+    with pytest.raises(jsonschema.ValidationError):
+        v_profile.validate(bad_ignore)
+
+    # Verify worker_rpc.v1.schema.json includes "test_qa_sample" in Request.method.examples
+    rpc_schema = json.loads(
+        (SCHEMAS_DIR / "worker_rpc.v1.schema.json").read_text(encoding="utf-8")
+    )
+    examples = rpc_schema["$defs"]["Request"]["properties"]["method"]["examples"]
+    assert "test_qa_sample" in examples, "Missing 'test_qa_sample' in worker_rpc Request.method.examples"
+    v_rpc = jsonschema.Draft202012Validator(rpc_schema)
+    v_rpc.validate(
+        {
+            "type": "request",
+            "id": "req-qa-sample-01",
+            "method": "test_qa_sample",
+            "params": {"en_text": "Monitor patient.", "vi_text": "Theo dõi bệnh nhân."},
+        }
+    )

@@ -329,6 +329,7 @@ fn canonical_v1_batch_roundtrip_lossless() {
         callout_rules: None,
         char_cleanup_map: None,
         keep_english_sections: None,
+        ignore_text_patterns: None,
         exclude_ranges: None,
         reflow_theme: None,
         blank_page_policy: None,
@@ -1408,4 +1409,163 @@ fn detect_dialect_supports_book_profile_json_with_deterministic_legacy_precedenc
         detect_unit_dialect(&migrated_hadzic, "ch01").unwrap(),
         LegacyDialect::CanonicalV1
     );
+}
+
+#[test]
+fn book_profile_roundtrips_style_rules_and_rejects_inverted_size_bounds() {
+    use medbook_core::error::CoreError;
+    use medbook_core::ir::profile::{FontClassifierMode, StyleRole, StyleRule};
+
+    let raw = serde_json::json!({
+        "schema_version": "1.0",
+        "book_id": "millers_basics_8e",
+        "title_en": "Miller's Basics of Anesthesia, 8th Edition",
+        "title_vi": "Gây mê Cơ bản của Miller, Ấn bản thứ 8",
+        "source_pdf": "Millers Basics of Anesthesia 8th Edition.pdf",
+        "pdf_class": "flattened_raster_synthetic_fonts",
+        "publisher_preset": "elsevier",
+        "language_variant": "us",
+        "geometry": {
+            "page_size_pt": [576.0, 756.0],
+            "columns": 2,
+            "recto_verso_offset_pt": 0.0,
+            "page_number_offset": 12
+        },
+        "deliverables": ["pdf_reflow_a4", "epub3", "epub3_lite"],
+        "tier1_policy": {
+            "vector_fill_false": false,
+            "raster_default_dpi": 300,
+            "force_srgb": true,
+            "transcode_jpx": true
+        },
+        "font_classifier": {
+            "mode": "style_attributes",
+            "style_rules": [
+                {
+                    "role": "chapter_title",
+                    "min_size": 30.0,
+                    "max_size": 34.0,
+                    "first_page_only": true
+                },
+                {
+                    "role": "section_h1",
+                    "min_size": 10.5,
+                    "max_size": 12.0,
+                    "color_hex": "#80144a",
+                    "non_black_color": true,
+                    "bold": false,
+                    "italic": false,
+                    "all_caps": true
+                },
+                {
+                    "role": "ignore",
+                    "color_hex": "#0080ff"
+                }
+            ]
+        },
+        "ignore_text_patterns": ["booksmedicos\\.org"]
+    });
+
+    let profile: BookProfileV1 = serde_json::from_value(raw.clone()).unwrap();
+    assert!(profile.validate().is_ok());
+    assert_eq!(serde_json::to_value(&profile).unwrap(), raw);
+    let fc = profile.font_classifier.as_ref().unwrap();
+    assert_eq!(fc.mode, Some(FontClassifierMode::StyleAttributes));
+    let rules = fc.style_rules.as_ref().unwrap();
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules[0].role, StyleRole::ChapterTitle);
+    assert_eq!(rules[1].role, StyleRole::SectionH1);
+    assert_eq!(rules[2].role, StyleRole::Ignore);
+    assert_eq!(
+        profile.ignore_text_patterns.as_deref(),
+        Some(&["booksmedicos\\.org".to_string()][..])
+    );
+
+    // Verify all 12 StyleRole variants serialize to exact schema snake_case strings
+    let all_roles = [
+        (StyleRole::ChapterBanner, "chapter_banner"),
+        (StyleRole::ChapterTitle, "chapter_title"),
+        (StyleRole::ChapterAuthors, "chapter_authors"),
+        (StyleRole::SectionH1, "section_h1"),
+        (StyleRole::SectionH2, "section_h2"),
+        (StyleRole::SectionH3, "section_h3"),
+        (StyleRole::Paragraph, "paragraph"),
+        (StyleRole::TableTitle, "table_title"),
+        (StyleRole::TableBody, "table_body"),
+        (StyleRole::CalloutTitle, "callout_title"),
+        (StyleRole::FigureCaption, "figure_caption"),
+        (StyleRole::Ignore, "ignore"),
+    ];
+    for (role, expected) in all_roles {
+        let serialized = serde_json::to_value(role).unwrap();
+        assert_eq!(serialized, serde_json::json!(expected));
+        let roundtripped: StyleRole = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtripped, role);
+    }
+
+    // Reject unknown fields on StyleRule
+    let bad_unknown = serde_json::json!({
+        "role": "paragraph",
+        "unexpected_field": 1
+    });
+    assert!(serde_json::from_value::<StyleRule>(bad_unknown).is_err());
+
+    // Reject inverted min_size > max_size
+    let mut inverted = profile.clone();
+    inverted
+        .font_classifier
+        .as_mut()
+        .unwrap()
+        .style_rules
+        .as_mut()
+        .unwrap()[0]
+        .min_size = Some(36.0);
+    assert!(matches!(inverted.validate(), Err(CoreError::Validation(_))));
+
+    // Reject non-positive / non-finite min_size and max_size
+    for bad_val in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut bad_min = profile.clone();
+        bad_min
+            .font_classifier
+            .as_mut()
+            .unwrap()
+            .style_rules
+            .as_mut()
+            .unwrap()[0]
+            .min_size = Some(bad_val);
+        assert!(matches!(bad_min.validate(), Err(CoreError::Validation(_))));
+
+        let mut bad_max = profile.clone();
+        bad_max
+            .font_classifier
+            .as_mut()
+            .unwrap()
+            .style_rules
+            .as_mut()
+            .unwrap()[0]
+            .max_size = Some(bad_val);
+        assert!(matches!(bad_max.validate(), Err(CoreError::Validation(_))));
+    }
+
+    // Reject invalid color_hex
+    for bad_hex in ["red", "#12345", "#1234567", "#GGGGGG", "80144a"] {
+        let mut bad_color = profile.clone();
+        bad_color
+            .font_classifier
+            .as_mut()
+            .unwrap()
+            .style_rules
+            .as_mut()
+            .unwrap()[1]
+            .color_hex = Some(bad_hex.into());
+        assert!(
+            matches!(bad_color.validate(), Err(CoreError::Validation(_))),
+            "Expected Validation error for color_hex={bad_hex:?}"
+        );
+    }
+
+    // Reject empty ignore_text_patterns entry
+    let mut empty_pat = profile.clone();
+    empty_pat.ignore_text_patterns = Some(vec!["".into()]);
+    assert!(matches!(empty_pat.validate(), Err(CoreError::Validation(_))));
 }

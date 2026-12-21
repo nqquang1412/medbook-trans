@@ -9,7 +9,9 @@ import pymupdf
 
 from booktranslate_core._text_utils import (
     ends_complete_sentence,
+    hex_to_rgb255,
     merge_html_lines,
+    rgb_distance,
     spans_to_rich_html,
     starts_continuation,
     strip_tags,
@@ -19,6 +21,48 @@ FIG_CAPTION_RE = re.compile(r"^(?:FIGURE|FIG\.?)\s+(?:[A-Z]?\d+[-\u2013.]\d+)\b"
 TBL_TITLE_RE = re.compile(r"^TABLE\s+(?:[A-Z]?\d+[-\u2013.]\d+)\b", re.IGNORECASE)
 LIST_ITEM_RE = re.compile(r"^(?:[\u2022\u25e6\u25aa\u25cf\u2013\-]\s+|\d{1,2}[.)]\s+|[a-zA-Z]\)\s+)")
 PAGE_NUM_ONLY_RE = re.compile(r"^\d{1,5}$")
+
+_VALID_UNIT_KINDS = frozenset({
+    "chapter_banner",
+    "chapter_title",
+    "chapter_authors",
+    "section_h1",
+    "section_h2",
+    "section_h3",
+    "paragraph",
+    "list_item",
+    "outline_item",
+    "key_point",
+    "callout_box",
+    "table_title",
+    "table_rows",
+    "table_footnote",
+    "figure_caption",
+    "equation",
+    "flowchart_node",
+    "vector_label",
+    "reference_item",
+    "custom",
+})
+
+
+def is_near_black_hex(color_hex: str) -> bool:
+    rgb = hex_to_rgb255(color_hex)
+    if rgb is None:
+        return True
+    return rgb[0] <= 45 and rgb[1] <= 45 and rgb[2] <= 45
+
+
+def is_near_white_hex(color_hex: str) -> bool:
+    rgb = hex_to_rgb255(color_hex)
+    if rgb is None:
+        return False
+    return rgb[0] >= 240 and rgb[1] >= 240 and rgb[2] >= 240
+
+
+def is_non_black_color(color_hex: str) -> bool:
+    """Returns True for dark/saturated colored text (excludes near-black and near-white)."""
+    return not is_near_black_hex(color_hex) and not is_near_white_hex(color_hex)
 
 
 def build_keep_english_patterns(profile: dict[str, Any]) -> list[re.Pattern[str]]:
@@ -73,6 +117,7 @@ def extract_page_lines(
             fn_low = fn.lower()
             is_bold = bool((flags & 16) or any(k in fn_low for k in ("bold", "semibold", "hebo", "-bd")))
             is_italic = bool((flags & 2) or any(k in fn_low for k in ("italic", "oblique", "-it")))
+            color_hex = "#%06x" % (int(primary.get("color", 0)) & 0xFFFFFF)
 
             lines.append({
                 "rect": pymupdf.Rect(line["bbox"]),
@@ -82,6 +127,7 @@ def extract_page_lines(
                 "size": size,
                 "is_bold": is_bold,
                 "is_italic": is_italic,
+                "color_hex": color_hex,
             })
 
     lines.sort(key=lambda ln: (round(ln["rect"].y0, 1), round(ln["rect"].x0, 1)))
@@ -122,11 +168,70 @@ def estimate_column_mid_x(
     return base_mid
 
 
+def classify_line_by_style_rules(
+    ln: dict[str, Any],
+    body_size: float,
+    page_1based: int,
+    has_chapter_title: bool,
+    style_rules: list[dict[str, Any]] | None,
+) -> str | None:
+    """Evaluates declarative StyleRules in order and returns the matched role or None."""
+    if not style_rules:
+        return None
+    plain = str(ln.get("plain", "")).strip()
+    size = float(ln.get("size", body_size))
+    color_hex = str(ln.get("color_hex", "#000000"))
+    ln_rgb = hex_to_rgb255(color_hex)
+    is_bold = bool(ln.get("is_bold", False))
+    is_italic = bool(ln.get("is_italic", False))
+    has_alpha = any(ch.isalpha() for ch in plain)
+    is_all_caps = has_alpha and plain.isupper()
+    non_black = is_non_black_color(color_hex)
+
+    for rule in style_rules:
+        if not isinstance(rule, dict):
+            continue
+        role = rule.get("role")
+        if not isinstance(role, str) or not role:
+            continue
+        if role == "chapter_title" and has_chapter_title:
+            continue
+        if rule.get("first_page_only") is True and page_1based != 1:
+            continue
+        min_sz = rule.get("min_size")
+        if min_sz is not None and size < float(min_sz):
+            continue
+        max_sz = rule.get("max_size")
+        if max_sz is not None and size > float(max_sz):
+            continue
+        rule_col = rule.get("color_hex")
+        if isinstance(rule_col, str):
+            if color_hex.lower() != rule_col.lower():
+                target_rgb = hex_to_rgb255(rule_col)
+                if ln_rgb is None or target_rgb is None or rgb_distance(ln_rgb, target_rgb) > 18.0:
+                    continue
+        rule_non_black = rule.get("non_black_color")
+        if rule_non_black is not None and non_black != bool(rule_non_black):
+            continue
+        rule_bold = rule.get("bold")
+        if rule_bold is not None and is_bold != bool(rule_bold):
+            continue
+        rule_italic = rule.get("italic")
+        if rule_italic is not None and is_italic != bool(rule_italic):
+            continue
+        rule_all_caps = rule.get("all_caps")
+        if rule_all_caps is not None and is_all_caps != bool(rule_all_caps):
+            continue
+        return role
+    return None
+
+
 def classify_prose_line_kind(
     ln: dict[str, Any],
     body_size: float,
     page_1based: int,
     has_chapter_title: bool,
+    style_rules: list[dict[str, Any]] | None = None,
 ) -> str:
     plain = ln["plain"]
     if FIG_CAPTION_RE.match(plain):
@@ -135,13 +240,44 @@ def classify_prose_line_kind(
         return "table_title"
     if LIST_ITEM_RE.match(plain):
         return "list_item"
+
+    if style_rules:
+        matched = classify_line_by_style_rules(
+            ln, body_size, page_1based, has_chapter_title, style_rules
+        )
+        if matched is not None:
+            if matched == "table_body":
+                return "paragraph"
+            if matched == "callout_title":
+                return "section_h3" if len(plain) <= 120 else "paragraph"
+            if matched == "ignore":
+                return "paragraph"
+            if matched in _VALID_UNIT_KINDS:
+                return matched
+            return "paragraph"
+
     if page_1based == 1 and not has_chapter_title and ln["size"] >= body_size + 4.5 and len(plain) <= 180:
         return "chapter_title"
+    if (
+        page_1based == 1
+        and has_chapter_title
+        and not ln["is_bold"]
+        and ln["size"] >= body_size + 4.5
+        and len(plain) <= 180
+    ):
+        return "chapter_authors"
     if (ln["is_bold"] and ln["size"] >= body_size + 2.2) or ln["size"] >= body_size + 4.5:
         if len(plain) <= 140:
             return "section_h1"
     if (ln["size"] >= body_size + 1.5 or (ln["is_bold"] and ln["size"] >= body_size + 0.8)) and len(plain) <= 120:
         return "section_h2"
+    color_hex = str(ln.get("color_hex", "#000000"))
+    if is_non_black_color(color_hex) and ln["size"] >= body_size - 0.6 and len(plain) <= 140:
+        has_alpha = any(ch.isalpha() for ch in plain)
+        if has_alpha and not plain.endswith(".") and not plain.startswith("("):
+            if ln["size"] >= body_size + 0.3 and plain.isupper():
+                return "section_h1"
+            return "section_h2"
     if ln["is_bold"] and len(plain) <= 75 and not plain.endswith("."):
         return "section_h3"
     return "paragraph"
@@ -154,6 +290,7 @@ def group_column_lines(
     col_idx: int,
     has_chapter_title: bool,
     table_rects: list[pymupdf.Rect] | None = None,
+    style_rules: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Groups adjacent lines within one column into logical blocks."""
     if not lines:
@@ -201,7 +338,9 @@ def group_column_lines(
         if is_table_footnote_line(ln):
             ln_kind = "table_footnote"
         else:
-            ln_kind = classify_prose_line_kind(ln, body_size, page_1based, found_ch_title)
+            ln_kind = classify_prose_line_kind(
+                ln, body_size, page_1based, found_ch_title, style_rules=style_rules
+            )
 
         if not cur_lines:
             cur_lines = [ln]
@@ -222,10 +361,14 @@ def group_column_lines(
         is_new_indented_para = (x_indent_shift >= 7.0 or single_line_indented_para) and ends_complete_sentence(
             prev["plain"]
         )
-        same_style = abs(ln["size"] - prev["size"]) <= 1.0 and ln["is_bold"] == prev["is_bold"]
+        same_style = (
+            abs(ln["size"] - prev["size"]) <= 1.0
+            and ln["is_bold"] == prev["is_bold"]
+            and ln.get("color_hex", "#000000") == prev.get("color_hex", "#000000")
+        )
 
         same_heading = (
-            cur_kind in ("chapter_title", "section_h1", "section_h2", "section_h3")
+            cur_kind in ("chapter_banner", "chapter_title", "chapter_authors", "section_h1", "section_h2", "section_h3")
             and ln_kind == cur_kind
             and same_style
             and v_gap <= line_h * 0.9
@@ -266,11 +409,19 @@ def order_page_items_by_bands(
     page_1based: int,
     has_chapter_title: bool,
     table_rects: list[pymupdf.Rect] | None = None,
+    style_rules: list[dict[str, Any]] | None = None,
+    full_width_patterns: list[re.Pattern[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Orders full-width bands and 1/2-column prose in canonical reading order."""
     if columns == 1:
         prose_blocks = group_column_lines(
-            prose_lines, body_size, page_1based, 0, has_chapter_title, table_rects=table_rects
+            prose_lines,
+            body_size,
+            page_1based,
+            0,
+            has_chapter_title,
+            table_rects=table_rects,
+            style_rules=style_rules,
         )
         combined = prose_blocks + fixed_items
         combined.sort(key=lambda item: (item["rect"].y0, item["rect"].x0))
@@ -280,10 +431,75 @@ def order_page_items_by_bands(
     left_lines: list[dict[str, Any]] = []
     right_lines: list[dict[str, Any]] = []
 
-    for ln in prose_lines:
+    fw_pats = full_width_patterns or []
+
+    # On page 1 (flattened-raster / style-ruled mode), promote display title/author lines
+    # into full_lines even when a wrapped final line is short (does not span mid_x),
+    # provided no competing line exists in the opposite column at the same vertical band.
+    opener_display_ids: set[int] = set()
+    if style_rules is not None and page_1based == 1:
+        ordered_display = sorted(
+            [
+                (idx, ln)
+                for idx, ln in enumerate(prose_lines)
+                if ln["size"] >= body_size + 4.5
+            ],
+            key=lambda pair: (pair[1]["rect"].y0, pair[1]["rect"].x0),
+        )
+        promoted_rects: list[tuple[pymupdf.Rect, float]] = []
+        for idx, ln in ordered_display:
+            r = ln["rect"]
+            spans_center = (r.x0 < mid_x - 20.0) and (r.x1 > mid_x + 20.0)
+            on_left = (r.x0 + r.x1) * 0.5 <= mid_x
+            has_opposite_prose = any(
+                other is not ln
+                and (
+                    (other["rect"].x0 > mid_x - 8.0) if on_left else (other["rect"].x1 < mid_x + 8.0)
+                )
+                and other["rect"].y0 <= r.y1 + 4.0
+                and other["rect"].y1 >= r.y0 - 4.0
+                for other in prose_lines
+            )
+            has_opposite_fixed = any(
+                (
+                    (item["rect"].x0 > mid_x - 8.0) if on_left else (item["rect"].x1 < mid_x + 8.0)
+                )
+                and item["rect"].y0 <= r.y1 + 4.0
+                and item["rect"].y1 >= r.y0 - 4.0
+                for item in fixed_items
+            )
+            follows_promoted = any(
+                abs(ln["size"] - prev_sz) <= 1.5
+                and -4.0 <= (r.y0 - prev_r.y1) <= max(18.0, prev_r.height * 0.9)
+                and abs(r.x0 - prev_r.x0) <= 28.0
+                for prev_r, prev_sz in promoted_rects
+            )
+            if spans_center or (not has_opposite_prose and not has_opposite_fixed) or follows_promoted:
+                opener_display_ids.add(idx)
+                promoted_rects.append((r, float(ln["size"])))
+
+    for idx, ln in enumerate(prose_lines):
         r = ln["rect"]
         spans_center = (r.x0 < mid_x - 20.0) and (r.x1 > mid_x + 20.0)
-        if spans_center and r.width > page_width * 0.48:
+        is_opener_display = idx in opener_display_ids
+        is_section_band_heading = bool(
+            fw_pats
+            and r.x0 < mid_x
+            and any(pat.match(ln["plain"]) for pat in fw_pats)
+            and not any(
+                other is not ln
+                and other["rect"].x0 > mid_x - 8.0
+                and abs(other["rect"].y0 - r.y0) <= 14.0
+                for other in prose_lines
+            )
+            and not any(
+                item["rect"].x0 > mid_x - 8.0
+                and item["rect"].y0 <= r.y1 + 4.0
+                and item["rect"].y1 >= r.y0 - 4.0
+                for item in fixed_items
+            )
+        )
+        if (spans_center and r.width > page_width * 0.48) or is_opener_display or is_section_band_heading:
             full_lines.append(ln)
         elif (r.x0 + r.x1) * 0.5 <= mid_x:
             left_lines.append(ln)
@@ -291,7 +507,13 @@ def order_page_items_by_bands(
             right_lines.append(ln)
 
     full_prose = group_column_lines(
-        full_lines, body_size, page_1based, 0, has_chapter_title, table_rects=table_rects
+        full_lines,
+        body_size,
+        page_1based,
+        0,
+        has_chapter_title,
+        table_rects=table_rects,
+        style_rules=style_rules,
     )
     ch_title_seen = has_chapter_title or any(b["kind"] == "chapter_title" for b in full_prose)
 
@@ -324,9 +546,19 @@ def order_page_items_by_bands(
         l_fix = [it for it in left_fixed if band_top <= it["rect"].y0 < band_bottom]
         r_fix = [it for it in right_fixed if band_top <= it["rect"].y0 < band_bottom]
 
-        l_items = group_column_lines(l_sub, body_size, page_1based, 0, ch_title_seen, table_rects=table_rects) + l_fix
+        l_items = (
+            group_column_lines(
+                l_sub, body_size, page_1based, 0, ch_title_seen, table_rects=table_rects, style_rules=style_rules
+            )
+            + l_fix
+        )
         l_items.sort(key=lambda it: (it["rect"].y0, it["rect"].x0))
-        r_items = group_column_lines(r_sub, body_size, page_1based, 1, ch_title_seen, table_rects=table_rects) + r_fix
+        r_items = (
+            group_column_lines(
+                r_sub, body_size, page_1based, 1, ch_title_seen, table_rects=table_rects, style_rules=style_rules
+            )
+            + r_fix
+        )
         r_items.sort(key=lambda it: (it["rect"].y0, it["rect"].x0))
 
         ordered_out.extend(l_items)
@@ -339,9 +571,19 @@ def order_page_items_by_bands(
     l_fix_tail = [it for it in left_fixed if it["rect"].y0 >= band_top]
     r_fix_tail = [it for it in right_fixed if it["rect"].y0 >= band_top]
 
-    l_items = group_column_lines(l_tail, body_size, page_1based, 0, ch_title_seen, table_rects=table_rects) + l_fix_tail
+    l_items = (
+        group_column_lines(
+            l_tail, body_size, page_1based, 0, ch_title_seen, table_rects=table_rects, style_rules=style_rules
+        )
+        + l_fix_tail
+    )
     l_items.sort(key=lambda it: (it["rect"].y0, it["rect"].x0))
-    r_items = group_column_lines(r_tail, body_size, page_1based, 1, ch_title_seen, table_rects=table_rects) + r_fix_tail
+    r_items = (
+        group_column_lines(
+            r_tail, body_size, page_1based, 1, ch_title_seen, table_rects=table_rects, style_rules=style_rules
+        )
+        + r_fix_tail
+    )
     r_items.sort(key=lambda it: (it["rect"].y0, it["rect"].x0))
 
     ordered_out.extend(l_items)

@@ -1,6 +1,12 @@
 pub mod antigravity;
+pub mod external_api;
 
 pub use antigravity::AntigravityBridgeProvider;
+pub use external_api::{
+    is_text_only_translatable, DryRunEstimate, ExternalApiBatchFailure, ExternalApiConfig,
+    ExternalApiJobSpec, ExternalApiMode, ExternalApiProvider, ExternalApiProviderKind,
+    ExternalApiRunResult, TokenUsage,
+};
 
 use serde::{Deserialize, Serialize};
 

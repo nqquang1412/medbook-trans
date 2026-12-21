@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 from types import ModuleType
 from typing import Any
+import unicodedata
 
 import jsonschema
 
@@ -78,6 +79,20 @@ _CONTEXT_ONLY_VI: frozenset[str] = frozenset(
 )
 
 
+# Immutable core PNT hard locks that can NEVER be disabled via snapshot disabled_traps.
+_PROTECTED_HARD_LOCKS: frozenset[str] = frozenset(
+    {
+        "người bệnh",
+        "gây mê vùng",
+        "vô cảm vùng",
+        "gây mê tủy sống",
+        "ức chế thần kinh cơ",
+        "ức chế thần kinh–cơ",
+        "thần kinh-cơ",
+    }
+)
+
+
 @lru_cache(maxsize=2)
 def _get_qa_report_validator() -> jsonschema.Draft202012Validator:
     schema_path = SCHEMAS_DIR / QA_REPORT_SCHEMA
@@ -104,28 +119,20 @@ def _load_shared_qa_check() -> ModuleType:
     return mod
 
 
-def _load_traps_from_path(
+def _parse_base_traps(
     qa_mod: ModuleType,
-    rules_path: Path | None,
+    trap_items: list[Any],
 ) -> tuple[list[tuple[str, str]], list[tuple[str, list[str], str]]]:
-    """Loads global & context-dependent glossary traps without mutating module globals."""
+    """Parses base glossary traps identically to ``shared/engine/qa_check.py``."""
     global_traps: list[tuple[str, str]] = list(qa_mod.HARD_BANNED_PHRASES)
     context_traps: list[tuple[str, list[str], str]] = []
-
-    if rules_path is None:
-        resolved = DEFAULT_GLOSSARY_RULES_PATH
-        if not resolved.is_file():
-            return global_traps, context_traps
-    else:
-        resolved = Path(rules_path)
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Glossary rules file not found: {resolved}")
-
-    data = json.loads(resolved.read_text(encoding="utf-8"))
     global_seen = {t[0] for t in global_traps}
+    context_seen: set[tuple[str, tuple[str, ...]]] = set()
 
-    for item in data.get("traps", []):
-        en_raw = item.get("en", "")
+    for item in trap_items:
+        if not isinstance(item, dict):
+            raise ValueError("Each entry in glossary 'traps' must be a JSON object")
+        en_raw = str(item.get("en") or "")
         en_tokens = [
             re.sub(r"\(.*?\)", "", tok).strip().lower()
             for tok in re.split(r"[,;/]", en_raw)
@@ -134,23 +141,261 @@ def _load_traps_from_path(
         forbidden = item.get("forbidden_raw") or item.get("forbidden", "")
         reason = f"Glossary trap ({en_raw} -> {item.get('required', '')})"
 
-        raw_phrases: list[str] = []
         if isinstance(forbidden, str) and forbidden.strip():
-            raw_phrases.extend(re.split(r"[,;/]", forbidden))
-        elif isinstance(item.get("hard_forbidden"), list):
-            raw_phrases.extend(str(p) for p in item["hard_forbidden"])
-
-        for phrase in raw_phrases:
-            p = re.sub(r"\(.*?\)", "", phrase).strip().lower()
-            if len(p) < 6 or p in global_seen:
-                continue
-            if p in _CONTEXT_ONLY_VI and en_tokens:
-                context_traps.append((p, en_tokens, reason))
-            else:
-                global_traps.append((p, reason))
-                global_seen.add(p)
+            # Legacy forbidden_raw path: strictly identical to shared/engine/qa_check.py
+            for phrase in re.split(r"[,;/]", forbidden):
+                p = re.sub(r"\(.*?\)", "", phrase).strip().lower()
+                if len(p) < 6 or p in global_seen:
+                    continue
+                if p in _CONTEXT_ONLY_VI and en_tokens:
+                    context_traps.append((p, en_tokens, reason))
+                    context_seen.add((p, tuple(en_tokens)))
+                else:
+                    global_traps.append((p, reason))
+                    global_seen.add(p)
+        else:
+            # Structured hard_forbidden / context_warn fallback when forbidden_raw is absent/empty
+            raw_hard = item.get("hard_forbidden")
+            if isinstance(raw_hard, list):
+                for phrase in raw_hard:
+                    p = re.sub(r"\(.*?\)", "", str(phrase)).strip().lower()
+                    if len(p) < 2 or p in global_seen:
+                        continue
+                    if p in _CONTEXT_ONLY_VI and en_tokens:
+                        ctx_key = (p, tuple(en_tokens))
+                        if ctx_key not in context_seen:
+                            context_traps.append((p, en_tokens, reason))
+                            context_seen.add(ctx_key)
+                    else:
+                        global_traps.append((p, reason))
+                        global_seen.add(p)
+            raw_ctx = item.get("context_warn")
+            if isinstance(raw_ctx, list) and en_tokens:
+                for phrase in raw_ctx:
+                    p = re.sub(r"\(.*?\)", "", str(phrase)).strip().lower()
+                    if len(p) < 2:
+                        continue
+                    ctx_key = (p, tuple(en_tokens))
+                    if ctx_key not in context_seen:
+                        context_traps.append((p, en_tokens, reason))
+                        context_seen.add(ctx_key)
 
     return global_traps, context_traps
+
+
+def _load_traps_from_path(
+    qa_mod: ModuleType,
+    rules_path: Path | None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, list[str], str]]]:
+    """Loads global & context-dependent glossary traps without mutating module globals."""
+    if rules_path is None:
+        resolved = DEFAULT_GLOSSARY_RULES_PATH
+        if not resolved.is_file():
+            return list(qa_mod.HARD_BANNED_PHRASES), []
+    else:
+        resolved = Path(rules_path)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Glossary rules file not found: {resolved}")
+
+    data = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Glossary rules file must contain a JSON object: {resolved}")
+    raw_traps = data.get("traps", [])
+    if not isinstance(raw_traps, list):
+        raise ValueError(f"Glossary rules 'traps' must be a list: {resolved}")
+    return _parse_base_traps(qa_mod, raw_traps)
+
+
+def _load_traps_from_snapshot(
+    qa_mod: ModuleType,
+    snapshot: dict[str, Any],
+    fallback_rules_path: Path | None = None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, list[str], str]]]:
+    """Loads dynamic tiered QA traps from an ``EffectiveGlossarySnapshot`` dict.
+
+    Never mutates ``qa_mod`` module globals and unconditionally protects core
+    PNT hard locks in ``_PROTECTED_HARD_LOCKS`` from ``disabled_traps``.
+    """
+    if not isinstance(snapshot, dict):
+        raise ValueError("glossary_rules_snapshot must be a JSON object (dict)")
+
+    schema_ver = snapshot.get("schema_version")
+    if schema_ver is not None and schema_ver != "1.0":
+        raise ValueError(
+            f"Unsupported glossary_rules_snapshot schema_version: {schema_ver!r}"
+        )
+
+    raw_traps = snapshot.get("traps")
+    if raw_traps is None:
+        global_traps, context_traps = _load_traps_from_path(qa_mod, fallback_rules_path)
+    else:
+        if not isinstance(raw_traps, list):
+            raise ValueError("Snapshot field 'traps' must be a list or null")
+        global_traps, context_traps = _parse_base_traps(qa_mod, raw_traps)
+
+    raw_disabled = snapshot.get("disabled_traps")
+    if raw_disabled is not None:
+        if not isinstance(raw_disabled, list):
+            raise ValueError("Snapshot field 'disabled_traps' must be a list")
+        effective_disabled: set[str] = set()
+        for entry in raw_disabled:
+            if not isinstance(entry, str):
+                raise ValueError(
+                    "Each entry in snapshot 'disabled_traps' must be a string"
+                )
+            norm = unicodedata.normalize("NFC", entry.strip()).lower()
+            if norm and norm not in _PROTECTED_HARD_LOCKS:
+                effective_disabled.add(norm)
+        if effective_disabled:
+            global_traps = [
+                (phrase, reason)
+                for phrase, reason in global_traps
+                if unicodedata.normalize("NFC", phrase.strip()).lower()
+                not in effective_disabled
+            ]
+            context_traps = [
+                (phrase, en_tokens, reason)
+                for phrase, en_tokens, reason in context_traps
+                if unicodedata.normalize("NFC", phrase.strip()).lower()
+                not in effective_disabled
+            ]
+
+    raw_extra_global = snapshot.get("extra_global_traps")
+    if raw_extra_global is not None:
+        if not isinstance(raw_extra_global, list):
+            raise ValueError("Snapshot field 'extra_global_traps' must be a list")
+        global_seen = {
+            unicodedata.normalize("NFC", phrase.strip()).lower()
+            for phrase, _ in global_traps
+        }
+        for entry in raw_extra_global:
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    "Each entry in snapshot 'extra_global_traps' must be a JSON object"
+                )
+            raw_phrase = entry.get("phrase")
+            if raw_phrase is None:
+                continue
+            if not isinstance(raw_phrase, str):
+                raise ValueError("extra_global_traps entry 'phrase' must be a string")
+            phrase = unicodedata.normalize("NFC", raw_phrase.strip()).lower()
+            if len(phrase) < 2 or phrase in global_seen:
+                continue
+            raw_reason = entry.get("reason")
+            reason_str = str(raw_reason).strip() if raw_reason is not None else ""
+            reason = reason_str or f"Glossary override trap ('{phrase}')"
+            global_traps.append((phrase, reason))
+            global_seen.add(phrase)
+
+    raw_extra_context = snapshot.get("extra_context_traps")
+    if raw_extra_context is not None:
+        if not isinstance(raw_extra_context, list):
+            raise ValueError("Snapshot field 'extra_context_traps' must be a list")
+        context_seen = {
+            (unicodedata.normalize("NFC", phrase.strip()).lower(), tuple(en_tokens))
+            for phrase, en_tokens, _ in context_traps
+        }
+        for entry in raw_extra_context:
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    "Each entry in snapshot 'extra_context_traps' must be a JSON object"
+                )
+            raw_phrase = entry.get("phrase")
+            if raw_phrase is None:
+                continue
+            if not isinstance(raw_phrase, str):
+                raise ValueError("extra_context_traps entry 'phrase' must be a string")
+            phrase = unicodedata.normalize("NFC", raw_phrase.strip()).lower()
+            if len(phrase) < 2:
+                continue
+            raw_tokens = entry.get("en_tokens")
+            if raw_tokens is None:
+                continue
+            if not isinstance(raw_tokens, list) or not all(
+                isinstance(tok, str) for tok in raw_tokens
+            ):
+                raise ValueError(
+                    "extra_context_traps entry 'en_tokens' must be a list of strings"
+                )
+            en_tokens = list(
+                dict.fromkeys(tok.strip().lower() for tok in raw_tokens if tok.strip())
+            )
+            if not en_tokens:
+                continue
+            ctx_key = (phrase, tuple(en_tokens))
+            if ctx_key in context_seen:
+                continue
+            raw_reason = entry.get("reason")
+            reason_str = str(raw_reason).strip() if raw_reason is not None else ""
+            reason = reason_str or f"Context glossary trap ('{phrase}')"
+            context_traps.append((phrase, en_tokens, reason))
+            context_seen.add(ctx_key)
+
+    return global_traps, context_traps
+
+
+def _resolve_traps(
+    qa_mod: ModuleType,
+    glossary_rules_path: Path | str | None = None,
+    glossary_rules_snapshot: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, str]], list[tuple[str, list[str], str]]]:
+    fallback_path = (
+        Path(glossary_rules_path) if glossary_rules_path is not None else None
+    )
+    if glossary_rules_snapshot is not None:
+        return _load_traps_from_snapshot(
+            qa_mod,
+            glossary_rules_snapshot,
+            fallback_rules_path=fallback_path,
+        )
+    return _load_traps_from_path(qa_mod, fallback_path)
+
+
+def _build_qa_report(
+    *,
+    target_label: str,
+    scope: str,
+    findings: list[dict[str, Any]],
+    missing_vi: int,
+    units_total: int,
+    splits_verified: int,
+    en_words_total: int,
+    vi_words_total: int,
+    pages_count: int,
+) -> dict[str, Any]:
+    errors_count = sum(1 for f in findings if f["severity"] == "error")
+    warnings_count = sum(1 for f in findings if f["severity"] == "warning")
+    status = "PASS" if (errors_count == 0 and missing_vi == 0) else "FAIL"
+
+    report: dict[str, Any] = {
+        "schema_version": "1.0",
+        "target": target_label,
+        "scope": scope,
+        "status": status,
+        "errors_count": errors_count,
+        "warnings_count": warnings_count,
+        "missing_vi": missing_vi,
+        "findings": findings,
+        "stats": {
+            "units": units_total,
+            "splits_verified": splits_verified,
+            "en_words": en_words_total,
+            "vi_words": vi_words_total,
+            "vi_to_en_ratio": round(vi_words_total / max(en_words_total, 1), 3),
+            "pages": pages_count,
+        },
+        "gates": {
+            "qa_errors": errors_count,
+            "qa_warnings": warnings_count,
+            "missing_vi": missing_vi,
+        },
+        "checked_at": datetime.now(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+    }
+
+    _get_qa_report_validator().validate(report)
+    return report
 
 
 def _strip_uid_prefix(raw_msg: str, uid: str = "") -> str:
@@ -428,6 +673,7 @@ def _audit_sidecars_if_present(
 def run_qa_layer1(
     target: Path | str,
     glossary_rules_path: Path | str | None = None,
+    glossary_rules_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Runs structured Layer-1 medical translation QA on a batch file or ``batches/`` dir.
 
@@ -456,9 +702,10 @@ def run_qa_layer1(
         target_label = resolved_target.name or str(resolved_target)
 
     qa_mod = _load_shared_qa_check()
-    traps = _load_traps_from_path(
+    traps = _resolve_traps(
         qa_mod,
-        Path(glossary_rules_path) if glossary_rules_path is not None else None,
+        glossary_rules_path=glossary_rules_path,
+        glossary_rules_snapshot=glossary_rules_snapshot,
     )
 
     findings: list[dict[str, Any]] = []
@@ -721,36 +968,100 @@ def run_qa_layer1(
     if resolved_target.is_dir():
         _audit_sidecars_if_present(qa_mod, resolved_target, traps, findings)
 
-    errors_count = sum(1 for f in findings if f["severity"] == "error")
-    warnings_count = sum(1 for f in findings if f["severity"] == "warning")
-    status = "PASS" if (errors_count == 0 and missing_vi == 0) else "FAIL"
+    return _build_qa_report(
+        target_label=target_label,
+        scope=scope,
+        findings=findings,
+        missing_vi=missing_vi,
+        units_total=units_total,
+        splits_verified=splits_verified,
+        en_words_total=en_words_total,
+        vi_words_total=vi_words_total,
+        pages_count=len(pages_seen),
+    )
 
-    report: dict[str, Any] = {
-        "schema_version": "1.0",
-        "target": target_label,
-        "scope": scope,
-        "status": status,
-        "errors_count": errors_count,
-        "warnings_count": warnings_count,
-        "missing_vi": missing_vi,
-        "findings": findings,
-        "stats": {
-            "units": units_total,
-            "splits_verified": splits_verified,
-            "en_words": en_words_total,
-            "vi_words": vi_words_total,
-            "vi_to_en_ratio": round(vi_words_total / max(en_words_total, 1), 3),
-            "pages": len(pages_seen),
-        },
-        "gates": {
-            "qa_errors": errors_count,
-            "qa_warnings": warnings_count,
-            "missing_vi": missing_vi,
-        },
-        "checked_at": datetime.now(timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z"),
-    }
 
-    _get_qa_report_validator().validate(report)
-    return report
+def test_qa_sample(
+    en_text: str,
+    vi_text: str,
+    glossary_rules_path: Path | str | None = None,
+    glossary_rules_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Runs Layer-1 medical translation QA on an in-memory EN/VI sample pair.
+
+    Returns a dictionary strictly validated against ``qa_report.v1.schema.json``.
+    """
+    if not isinstance(en_text, str):
+        raise ValueError("Parameter 'en_text' must be a string")
+    if not isinstance(vi_text, str):
+        raise ValueError("Parameter 'vi_text' must be a string")
+
+    qa_mod = _load_shared_qa_check()
+    traps = _resolve_traps(
+        qa_mod,
+        glossary_rules_path=glossary_rules_path,
+        glossary_rules_snapshot=glossary_rules_snapshot,
+    )
+
+    findings: list[dict[str, Any]] = []
+    missing_vi = 0
+    en_words = 0
+    vi_words = 0
+
+    if not vi_text.strip():
+        missing_vi = 1
+        en_no_url = re.sub(r"(?:https?://|www\.)\S+", "", qa_mod.strip_html(en_text))
+        en_words = len(en_no_url.split())
+        _append_finding(
+            findings,
+            uid="sample",
+            severity="error",
+            code="MISSING_VI",
+            message="Empty Vietnamese translation",
+            field_path="vi",
+        )
+    else:
+        en_plain, vi_plain = _run_text_check(
+            qa_mod,
+            findings,
+            uid="sample",
+            en_raw=en_text,
+            vi_raw=vi_text,
+            traps=traps,
+            field_path="vi",
+            check_dose_parity=True,
+        )
+        en_no_url = re.sub(r"(?:https?://|www\.)\S+", "", en_plain)
+        vi_no_url = re.sub(r"(?:https?://|www\.)\S+", "", vi_plain)
+        en_words = len(en_no_url.split())
+        vi_words = len(vi_no_url.split())
+        if en_words >= 25:
+            ratio = vi_words / max(en_words, 1)
+            if ratio < 0.85 or ratio > 2.25:
+                _append_finding(
+                    findings,
+                    uid="sample",
+                    severity="warning",
+                    code="LENGTH_RATIO",
+                    message=(
+                        f"Length ratio={ratio:.2f} (en={en_words}, vi={vi_words}) — "
+                        "verify no omission/inflation"
+                    ),
+                    field_path="vi",
+                )
+
+    return _build_qa_report(
+        target_label="sample",
+        scope="batch",
+        findings=findings,
+        missing_vi=missing_vi,
+        units_total=1,
+        splits_verified=0,
+        en_words_total=en_words,
+        vi_words_total=vi_words,
+        pages_count=0,
+    )
+
+
+# Prevent pytest from collecting this domain API function when imported into test modules.
+test_qa_sample.__test__ = False  # type: ignore[attr-defined]

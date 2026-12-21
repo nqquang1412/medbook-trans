@@ -8,6 +8,7 @@ from typing import Any
 
 import pymupdf
 
+from booktranslate_core._text_utils import normalize_text
 from booktranslate_core.models import validate_book_ir, validate_profile, write_json_utf8
 
 PART_RE = re.compile(r"^(?:PART|SECTION)\s+(?:[IVXLCDM]+|\d+)\b", re.IGNORECASE)
@@ -20,13 +21,62 @@ ABBR_RE = re.compile(r"^(?:List\s+of\s+)?Abbreviations?\b", re.IGNORECASE)
 GLOSSARY_RE = re.compile(r"^Glossary\b", re.IGNORECASE)
 INDEX_RE = re.compile(r"^Index\b", re.IGNORECASE)
 FRONT_RE = re.compile(
-    r"^(?:Front\s*Matter|Preface|Foreword|Contributors?|Acknowledgments?|Contents|Table\s+of\s+Contents|Cover|Title\s+Page|Copyright|Dedication)\b",
+    r"^(?:(?:Front\s*Matter|Preface|Foreword|Contributors?|Acknowledgments?|Contents|Table\s+of\s+Contents|Cover|IFC|OFC|Inside\s+Front\s+Cover|Outside\s+Front\s+Cover|Half\s+Title|Title\s+Page|Copyright|Dedication)\b|Title$)",
     re.IGNORECASE,
 )
+BACK_COVER_RE = re.compile(
+    r"^(?:IBC|OBC|Inside\s+Back\s+Cover|Outside\s+Back\s+Cover|Back\s+Cover)\b",
+    re.IGNORECASE,
+)
+URL_DOMAIN_RE = re.compile(
+    r"(?:https?://|www\.|[a-z0-9-]+\.(?:org|com|net|io|edu|info))\b",
+    re.IGNORECASE,
+)
+_GENERIC_TOC_PROBES: tuple[str, ...] = ("Introduction", "Airway Management")
 
 
 def _clean_title(text: str) -> str:
-    return re.sub(r"\s+", " ", text.replace("\xad", "")).strip()
+    return normalize_text(text)
+
+
+def _compile_ignore_patterns(profile: dict[str, Any]) -> list[re.Pattern[str]]:
+    patterns: list[re.Pattern[str]] = []
+    for raw in profile.get("ignore_text_patterns") or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            patterns.append(re.compile(raw, re.IGNORECASE))
+        except re.error:
+            continue
+    return patterns
+
+
+def _is_generic_ignore_pattern(pat: re.Pattern[str]) -> bool:
+    return any(pat.search(probe) is not None for probe in _GENERIC_TOC_PROBES)
+
+
+def _is_ignored_toc_title(title: str, ignore_patterns: list[re.Pattern[str]]) -> bool:
+    if not ignore_patterns:
+        return False
+    if (
+        CHAPTER_NUM_RE.match(title)
+        or PART_RE.match(title)
+        or APPENDIX_RE.match(title)
+        or ABBR_RE.match(title)
+        or GLOSSARY_RE.match(title)
+        or INDEX_RE.match(title)
+    ):
+        return False
+    is_front = bool(FRONT_RE.match(title))
+    is_url_like = bool(URL_DOMAIN_RE.search(title))
+    for pat in ignore_patterns:
+        if _is_generic_ignore_pattern(pat):
+            continue
+        if not is_front and pat.fullmatch(title):
+            return True
+        if is_url_like and pat.search(title):
+            return True
+    return False
 
 
 def _parse_exclude_ranges(profile: dict[str, Any]) -> list[tuple[int, int]]:
@@ -45,9 +95,11 @@ def _is_page_excluded(page_1based: int, exclude_ranges: list[tuple[int, int]]) -
     return any(s <= page_1based <= e for s, e in exclude_ranges)
 
 
-def _classify_unit_kind(title: str) -> str:
+def _classify_unit_kind(title: str, *, before_first_chapter: bool = False) -> str:
     if FRONT_RE.match(title):
         return "front_matter"
+    if BACK_COVER_RE.match(title):
+        return "custom"
     if ABBR_RE.match(title):
         return "abbreviations"
     if APPENDIX_RE.match(title):
@@ -58,6 +110,8 @@ def _classify_unit_kind(title: str) -> str:
         return "index"
     if CHAPTER_NUM_RE.match(title):
         return "chapter"
+    if before_first_chapter:
+        return "front_matter"
     return "chapter"
 
 
@@ -130,15 +184,49 @@ def _build_manifest_structure(
     total_pages: int,
     profile: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    cleaned_toc: list[tuple[int, str, int]] = []
+    ignore_patterns = _compile_ignore_patterns(profile)
+    parsed_raw: list[tuple[int, str, int]] = []
     for entry in toc_raw:
-        if len(entry) < 3:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 3:
             continue
-        lvl = int(entry[0])
-        title = _clean_title(str(entry[1]))
-        p1 = max(1, min(total_pages, int(entry[2])))
-        if title:
-            cleaned_toc.append((lvl, title, p1))
+        raw_lvl, raw_title, raw_page = entry[0], entry[1], entry[2]
+        if isinstance(raw_lvl, bool) or isinstance(raw_page, bool) or raw_title is None:
+            continue
+        try:
+            lvl = int(raw_lvl)
+            raw_p1 = int(raw_page)
+        except (TypeError, ValueError):
+            continue
+        if lvl < 1:
+            continue
+        title = _clean_title(str(raw_title))
+        if not title:
+            continue
+        parsed_raw.append((lvl, title, raw_p1))
+
+    cleaned_toc: list[tuple[int, str, int]] = []
+    for idx, (lvl, title, raw_p1) in enumerate(parsed_raw):
+        if _is_ignored_toc_title(title, ignore_patterns):
+            continue
+        if raw_p1 >= 1:
+            cleaned_toc.append((lvl, title, min(total_pages, raw_p1)))
+            continue
+        # Preserve destination-less L1 Part bookmarks (raw_p1 < 1) by inheriting the first valid L2 child page
+        if lvl == 1 and not URL_DOMAIN_RE.search(title):
+            inherited_p1: int | None = None
+            if PART_RE.match(title):
+                for nxt_lvl, nxt_title, nxt_p1 in parsed_raw[idx + 1 :]:
+                    if nxt_lvl == 1:
+                        break
+                    if nxt_lvl == 2 and nxt_p1 >= 1 and not _is_ignored_toc_title(nxt_title, ignore_patterns):
+                        inherited_p1 = min(total_pages, nxt_p1)
+                        break
+            elif idx + 1 < len(parsed_raw):
+                nxt_lvl, nxt_title, nxt_p1 = parsed_raw[idx + 1]
+                if nxt_lvl == 2 and nxt_p1 >= 1 and not _is_ignored_toc_title(nxt_title, ignore_patterns):
+                    inherited_p1 = min(total_pages, nxt_p1)
+            if inherited_p1 is not None:
+                cleaned_toc.append((lvl, title, inherited_p1))
 
     exclude_ranges = _parse_exclude_ranges(profile)
     parts: list[dict[str, Any]] = []
@@ -159,6 +247,12 @@ def _build_manifest_structure(
         current_part_id: str | None = None
         part_index = 0
         l12 = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl in (1, 2)]
+        first_content_idx: int | None = None
+        for i, (lvl_i, title_i, _p1_i) in enumerate(l12):
+            next_is_l2_i = (i + 1 < len(l12)) and (l12[i + 1][0] == 2)
+            if (lvl_i == 1 and (PART_RE.match(title_i) or next_is_l2_i)) or CHAPTER_NUM_RE.match(title_i):
+                first_content_idx = i
+                break
 
         for idx, (lvl, title, p1) in enumerate(l12):
             if lvl == 1:
@@ -174,7 +268,8 @@ def _build_manifest_structure(
                         "unit_slugs": [],
                     })
                 else:
-                    kind = _classify_unit_kind(title)
+                    before_first = first_content_idx is not None and idx < first_content_idx
+                    kind = _classify_unit_kind(title, before_first_chapter=before_first)
                     slug = _slug_for_unit(kind, title, counters, used_slugs)
                     raw_units.append({
                         "slug": slug,
@@ -202,10 +297,16 @@ def _build_manifest_structure(
                             part["unit_slugs"].append(slug)
                             break
     else:
-        for lvl, title, p1 in cleaned_toc:
-            if lvl != 1:
-                continue
-            kind = _classify_unit_kind(title)
+        min_lvl = min(lvl for lvl, _, _ in cleaned_toc)
+        target_lvl = 1 if any(lvl == 1 for lvl, _, _ in cleaned_toc) else min_lvl
+        top_entries = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl == target_lvl]
+        first_numbered_idx = next(
+            (i for i, (_l, t, _p) in enumerate(top_entries) if CHAPTER_NUM_RE.match(t) or PART_RE.match(t)),
+            None,
+        )
+        for idx, (_lvl, title, p1) in enumerate(top_entries):
+            before_first = first_numbered_idx is not None and idx < first_numbered_idx
+            kind = _classify_unit_kind(title, before_first_chapter=before_first)
             slug = _slug_for_unit(kind, title, counters, used_slugs)
             raw_units.append({
                 "slug": slug,
@@ -270,15 +371,24 @@ def _build_manifest_structure(
     return parts, units
 
 
-def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | str) -> dict[str, Any]:
-    """Splits a source PDF into per-unit PDFs in ``raw/<slug>.pdf`` and ``raw/book_toc.json``."""
+def split_book(
+    pdf_path: Path | str,
+    profile: dict[str, Any],
+    out_dir: Path | str,
+    only_slugs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Splits a source PDF into per-unit PDFs in ``raw/<slug>.pdf`` and ``raw/book_toc.json``.
+
+    Always writes the full ``BookManifestIR`` to ``raw/book_toc.json``. When ``only_slugs``
+    is provided, validates every requested slug against the manifest (raising ``ValueError``
+    if any slug is unknown) and extracts only the matching ``raw/<slug>.pdf`` files.
+    """
     validate_profile(profile)
     src = Path(pdf_path)
     if not src.is_file():
         raise FileNotFoundError(f"Source PDF not found: {src}")
 
     raw_dir = Path(out_dir) / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
 
     with pymupdf.open(src) as doc:
         total_pages = len(doc)
@@ -287,8 +397,23 @@ def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | st
         toc_raw = doc.get_toc()
         parts, units = _build_manifest_structure(toc_raw, total_pages, profile)
 
+        available_slugs = {u["slug"] for u in units}
+        selected_slugs: set[str] | None = None
+        if only_slugs is not None:
+            requested = [str(s).strip() for s in only_slugs]
+            unknown = [s for s in requested if s not in available_slugs]
+            if unknown:
+                raise ValueError(
+                    f"Unknown unit slug(s) in only_slugs: {', '.join(unknown)}. "
+                    f"Available: {', '.join(u['slug'] for u in units)}"
+                )
+            selected_slugs = set(requested)
+
+        raw_dir.mkdir(parents=True, exist_ok=True)
         unit_pdfs: dict[str, str] = {}
         for unit in units:
+            if selected_slugs is not None and unit["slug"] not in selected_slugs:
+                continue
             start_p1, end_p1 = unit["pdf_pages_1based"]
             out_pdf = raw_dir / f"{unit['slug']}.pdf"
             with pymupdf.open() as out_doc:
@@ -314,6 +439,7 @@ def split_book(pdf_path: Path | str, profile: dict[str, Any], out_dir: Path | st
         "total_pages": total_pages,
         "parts_count": len(parts),
         "units_count": len(units),
+        "extracted_count": len(unit_pdfs),
         "unit_pdfs": unit_pdfs,
         "manifest": manifest,
     }

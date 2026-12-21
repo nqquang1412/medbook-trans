@@ -146,6 +146,19 @@ function createMockApiHarness(): MockApiHarness {
     mergeBook: vi.fn().mockResolvedValue({ status: "ok", book_id: "hadzic_3rd" }),
     cancelJob: vi.fn().mockResolvedValue(undefined),
     generateAntigravityPack: vi.fn().mockResolvedValue(launchPack),
+    inspectPdf: vi.fn(),
+    saveBookProfile: vi.fn(),
+    runWizardPilot: vi.fn(),
+    importGlossaryWorkspace: vi.fn(),
+    queryGlossaryTerms: vi.fn(),
+    upsertGlossaryTerm: vi.fn(),
+    deleteGlossaryTerm: vi.fn(),
+    listGlossaryConflicts: vi.fn(),
+    resolveGlossaryConflict: vi.fn(),
+    testGlossaryQaSample: vi.fn(),
+    publishGlossary: vi.fn(),
+    estimateExternalApiJob: vi.fn(),
+    runExternalApiJob: vi.fn(),
     onWorkspaceEvent: vi.fn().mockImplementation(async (handler) => {
       workspaceHandler = handler;
       return unlistenWorkspace;
@@ -677,5 +690,64 @@ describe("DashboardScreen", () => {
         delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>).close;
       }
     }
+  });
+
+  it("invokes onOpenWizard when clicking '+ Thêm PDF mới' and navigates to Wizard PDF inside App", async () => {
+    const { api } = createMockApiHarness();
+    const onOpenWizard = vi.fn();
+
+    const { unmount } = render(
+      <DashboardScreen
+        api={api}
+        onOpenWorkbench={vi.fn()}
+        onOpenTier1={vi.fn()}
+        onOpenWizard={onOpenWizard}
+      />
+    );
+
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /\+ Thêm PDF mới/i }));
+    expect(onOpenWizard).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Verify full App navigation wiring to Wizard PDF route
+    render(<App api={api} />);
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /\+ Thêm PDF mới/i }));
+    expect(
+      screen.getByRole("button", { name: "Wizard PDF" }).getAttribute("aria-current")
+    ).toBe("page");
+    expect(screen.getByLabelText("Đường dẫn tệp PDF nguồn")).toBeTruthy();
+  });
+
+  it("opens ExternalApiModal when clicking 'Dịch API (Text-only)' and navigates to GlossaryScreen in App", async () => {
+    const { api } = createMockApiHarness();
+    vi.mocked(api.queryGlossaryTerms).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(api.listGlossaryConflicts).mockResolvedValue([]);
+
+    render(<App api={api} />);
+    expect(await screen.findByText("ch02")).toBeTruthy();
+
+    // Open External API modal from Dashboard action bar
+    fireEvent.click(screen.getByRole("button", { name: /Dịch API \(Text-only\)/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain(
+      "Chỉ dịch văn bản & bảng chữ sống (Text-only) — bảng ảnh raster, công thức ảnh và hình Tầng 1 tiếp tục dùng Antigravity / Workbench."
+    );
+    expect(
+      (within(dialog).getByRole("button", { name: /Xác nhận & Chạy/i }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+
+    // Close External API modal
+    fireEvent.click(within(dialog).getByRole("button", { name: "Đóng" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Navigate to Glossary screen via top nav
+    fireEvent.click(screen.getByRole("button", { name: "Glossary" }));
+    expect(
+      screen.getByRole("button", { name: "Glossary" }).getAttribute("aria-current")
+    ).toBe("page");
+    expect(await screen.findByLabelText("Tìm thuật ngữ Glossary")).toBeTruthy();
   });
 });

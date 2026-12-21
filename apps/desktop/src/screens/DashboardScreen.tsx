@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AntigravityModal } from "../components/AntigravityModal";
+import { ExternalApiModal } from "../components/ExternalApiModal";
 import type {
   BookRow,
+  ExternalApiRunResult,
   JobProgressEvent,
   TauriApi,
   UnitRow,
@@ -12,6 +14,8 @@ export interface DashboardScreenProps {
   api: TauriApi;
   onOpenWorkbench: (bookId: string, slug: string) => void;
   onOpenTier1: (bookId: string, slug: string) => void;
+  onOpenWizard?: () => void;
+  initialSelectedBookId?: string | null;
 }
 
 type UnitFilterMode = "all" | "needs_qa" | "errors" | "translating";
@@ -94,6 +98,8 @@ export function DashboardScreen({
   api,
   onOpenWorkbench,
   onOpenTier1,
+  onOpenWizard,
+  initialSelectedBookId,
 }: DashboardScreenProps) {
   const [books, setBooks] = useState<BookRow[]>([]);
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
@@ -107,6 +113,7 @@ export function DashboardScreen({
   const [filterMode, setFilterMode] = useState<UnitFilterMode>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [workflowModalOpen, setWorkflowModalOpen] = useState<boolean>(false);
+  const [externalApiModalOpen, setExternalApiModalOpen] = useState<boolean>(false);
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(true);
@@ -236,8 +243,8 @@ export function DashboardScreen({
 
   // Initial load of book catalog
   useEffect(() => {
-    void loadBooksCatalog();
-  }, [loadBooksCatalog]);
+    void loadBooksCatalog(initialSelectedBookId);
+  }, [loadBooksCatalog, initialSelectedBookId]);
 
   // Subscribe to Tauri live workspace watcher & worker job progress events with strict cleanup
   useEffect(() => {
@@ -352,6 +359,30 @@ export function DashboardScreen({
   const handleCloseWorkflowModal = useCallback(() => {
     setWorkflowModalOpen(false);
   }, []);
+
+  const handleCloseExternalApiModal = useCallback(() => {
+    setExternalApiModalOpen(false);
+  }, []);
+
+  const handleExternalApiCompleted = useCallback(
+    (result: ExternalApiRunResult) => {
+      const targetBookId = selectedBookIdRef.current;
+      appendLog(
+        "Worker",
+        result.cancelled
+          ? "warning"
+          : result.failed_batches.length > 0
+            ? "error"
+            : "success",
+        `Dịch API (Text-only): hoàn tất ${result.completed_batches} lô, bỏ qua ${result.skipped_batches}, lỗi ${result.failed_batches.length}`,
+        targetBookId ? `book_id: ${targetBookId}` : undefined
+      );
+      if (targetBookId) {
+        void loadUnitsForBook(targetBookId);
+      }
+    },
+    [appendLog, loadUnitsForBook]
+  );
 
   const handleScanBooks = async () => {
     setScanning(true);
@@ -553,6 +584,13 @@ export function DashboardScreen({
           <div className="dashboard-actions">
             <button
               type="button"
+              className="btn-primary"
+              onClick={() => onOpenWizard?.()}
+            >
+              + Thêm PDF mới
+            </button>
+            <button
+              type="button"
               className="btn-secondary"
               onClick={() => void handleScanBooks()}
               disabled={scanning}
@@ -566,6 +604,19 @@ export function DashboardScreen({
               disabled={!selectedBook}
             >
               Xuất Workflow
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setExternalApiModalOpen(true)}
+              disabled={!selectedBook || units.length === 0}
+              title={
+                !selectedBook || units.length === 0
+                  ? "Chọn đầu sách đã có chương để chạy Dịch API (Text-only)"
+                  : "Dịch văn bản & bảng chữ sống qua External API (bắt buộc Dry-Run)"
+              }
+            >
+              Dịch API (Text-only)
             </button>
             <button
               type="button"
@@ -902,6 +953,15 @@ export function DashboardScreen({
         availableSlugs={availableSlugs}
         api={api}
         onClose={handleCloseWorkflowModal}
+      />
+
+      <ExternalApiModal
+        open={externalApiModalOpen}
+        bookId={selectedBook?.book_id ?? ""}
+        units={units}
+        api={api}
+        onClose={handleCloseExternalApiModal}
+        onCompleted={handleExternalApiCompleted}
       />
     </div>
   );

@@ -47,8 +47,24 @@ ABBREV_END_RE = re.compile(
 )
 
 
+def clean_span_text(text: str) -> str:
+    """Strips UTF-8 BOM and zero-width characters from raw PDF span text."""
+    if not text:
+        return ""
+    return ZERO_WIDTH_RE.sub("", text)
+
+
+def normalize_text(text: str) -> str:
+    """Strips UTF-8 BOM, zero-width chars, soft hyphens, and normalizes whitespace."""
+    if not text:
+        return ""
+    cleaned = ZERO_WIDTH_RE.sub("", text).replace("\xad", "")
+    cleaned = UNICODE_SPACES_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def strip_tags(text: str) -> str:
-    return html.unescape(HTML_TAG_RE.sub("", text)).replace("\xad", "").strip()
+    return ZERO_WIDTH_RE.sub("", html.unescape(HTML_TAG_RE.sub("", text))).replace("\xad", "").strip()
 
 
 def sanitize_text(
@@ -112,13 +128,13 @@ def spans_to_rich_html(
         return ""
 
     if base_size is None:
-        sizes = [float(s.get("size", 10.0)) for s in spans if s.get("text", "").strip()]
+        sizes = [float(s.get("size", 10.0)) for s in spans if clean_span_text(s.get("text", "")).strip()]
         base_size = max(sizes) if sizes else 10.0
 
     norm_origins = [
         float(s["origin"][1])
         for s in spans
-        if s.get("text", "").strip()
+        if clean_span_text(s.get("text", "")).strip()
         and "origin" in s
         and abs(float(s.get("size", base_size)) - base_size) <= 1.8
     ]
@@ -132,7 +148,7 @@ def spans_to_rich_html(
     sorted_spans = sorted(spans, key=lambda sp: float(sp["bbox"][0]))
     last_non_empty_idx = -1
     for idx, sp in enumerate(sorted_spans):
-        if sp.get("text", "").replace("\r", "").replace("\n", "").strip():
+        if clean_span_text(sp.get("text", "")).replace("\r", "").replace("\n", "").strip():
             last_non_empty_idx = idx
 
     for idx, sp in enumerate(sorted_spans):
@@ -240,7 +256,7 @@ def merge_html_lines(lines_html: list[str]) -> str:
                 continue
         res = res + " " + n
 
-    res = res.replace("\xad", "")
+    res = ZERO_WIDTH_RE.sub("", res).replace("\xad", "")
     for tag in ("strong", "em", "sup", "sub"):
         res = re.sub(rf"</{tag}>(\s*)<{tag}>", r"\1", res)
     return re.sub(r"[ \t]{2,}", " ", res).strip()
