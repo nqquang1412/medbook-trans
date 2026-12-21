@@ -1364,6 +1364,127 @@ def test_split_book_filters_invalid_and_watermark_toc_and_classifies_front_and_b
     ]
 
 
+def test_split_book_protects_structural_and_unnumbered_titles_from_broad_ignore_patterns(tmp_path: Path):
+    """Review Finding 1: broad/header ignore_text_patterns never drop Parts, Chapters, Appendices, or unnumbered chapters."""
+    src_pdf = tmp_path / "protect_toc.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 11):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 90), f"Page {i}", fontsize=12)
+        doc.set_toc([
+            [1, "SECTION 1", 1],
+            [2, "1 - Airway Basics", 1],
+            [2, "Foundations of Regional Anesthesia", 3],
+            [2, "Appendix A: Emergency Doses", 5],
+            [1, "booksmedicos.org", 7],
+            [1, "Download at booksmedicos.org", 8],
+        ])
+        doc.save(src_pdf)
+
+    profile = _base_profile(
+        str(src_pdf),
+        book_id="protect_toc_book",
+        title_en="Protect TOC Book",
+        title_vi="Sách Bảo vệ Mục lục",
+        geometry={"page_size_pt": [595.0, 842.0], "columns": 1, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+        ignore_text_patterns=[
+            r"SECTION\ 1",
+            r".*booksmedicos.*",
+            r".{6,}",
+            r"Foundations",
+        ],
+    )
+    out_dir = tmp_path / "protect_out"
+    split_book(src_pdf, profile, out_dir)
+    toc_text = (out_dir / "raw" / "book_toc.json").read_text(encoding="utf-8")
+    assert "booksmedicos.org" not in toc_text.lower()
+
+    manifest = json.loads(toc_text)
+    validate_book_ir(manifest)
+    assert len(manifest["parts"]) == 1
+    assert manifest["parts"][0]["title_en"] == "SECTION 1"
+    titles = [u["title_en"] for u in manifest["units"]]
+    assert "1 - Airway Basics" in titles
+    assert "Foundations of Regional Anesthesia" in titles
+    assert "Appendix A: Emergency Doses" in titles
+
+
+def test_split_book_preserves_destinationless_parts_guards_malformed_and_flat_prechapter(tmp_path: Path):
+    """Review Finding 2: L1 Parts with page < 1 inherit L2 child page, malformed entries skipped, L2-only & flat pre-chapter handled."""
+    from booktranslate_core.split_book import _build_manifest_structure
+
+    # Case A: destination-less L1 Part (-1) + malformed page entries (0, None, "bad") + watermark leaf (-1)
+    parts_a, units_a = _build_manifest_structure(
+        [
+            [1, "Part I: Clinical Foundations", -1],
+            [2, "1 - Airway Management", 2],
+            [2, "2 - Local Anesthetics", 5],
+            [1, "Malformed Zero", 0],
+            [1, "Malformed None", None],
+            [None, "Malformed Level", 3],
+            [1, "booksmedicos.org", -1],
+        ],
+        total_pages=8,
+        profile={"title_en": "Test Book", "exclude_ranges": [], "ignore_text_patterns": [r"booksmedicos\.org"]},
+    )
+    assert len(parts_a) == 1
+    assert parts_a[0]["title_en"] == "Part I: Clinical Foundations"
+    assert parts_a[0]["unit_slugs"] == ["ch01", "ch02"]
+    by_slug_a = {u["slug"]: u for u in units_a}
+    assert by_slug_a["ch01"]["pdf_pages_1based"] == [2, 4]
+    assert by_slug_a["ch01"]["part_id"] == parts_a[0]["id"]
+    assert by_slug_a["ch02"]["pdf_pages_1based"] == [5, 8]
+    assert all("booksmedicos.org" not in u["title_en"].lower() for u in units_a)
+    assert all("Malformed" not in u["title_en"] for u in units_a)
+
+    # Case B: L2-only TOC (no L1 entries) falls back to min_lvl instead of collapsing to empty units
+    parts_b, units_b = _build_manifest_structure(
+        [
+            [2, "1 - Principles of Anesthesia", 1],
+            [2, "2 - Inhaled Anesthetics", 4],
+        ],
+        total_pages=7,
+        profile={"title_en": "L2 Only Book", "exclude_ranges": []},
+    )
+    assert parts_b == []
+    assert [(u["slug"], u["pdf_pages_1based"]) for u in units_b] == [
+        ("ch01", [1, 3]),
+        ("ch02", [4, 7]),
+    ]
+
+    # Case C: Flat L1 TOC promotes unnumbered pre-chapter entries to front_matter* while keeping ch01..ch02 intact
+    src_flat = tmp_path / "flat_prechapter.pdf"
+    with pymupdf.open() as doc:
+        for i in range(1, 7):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 90), f"Flat Page {i}", fontsize=12)
+        doc.set_toc([
+            [1, "Book Title Bookmark", 1],
+            [1, "IFC", 2],
+            [1, "1 - First Chapter", 3],
+            [1, "2 - Second Chapter", 5],
+        ])
+        doc.save(src_flat)
+
+    flat_profile = _base_profile(
+        str(src_flat),
+        book_id="flat_prechapter_book",
+        title_en="Flat Pre-Chapter Book",
+        title_vi="Sách Mục lục Phẳng",
+        geometry={"page_size_pt": [595.0, 842.0], "columns": 1, "recto_verso_offset_pt": 0.0, "page_number_offset": 0},
+    )
+    flat_out = tmp_path / "flat_out"
+    split_book(src_flat, flat_profile, flat_out)
+    flat_manifest = json.loads((flat_out / "raw" / "book_toc.json").read_text(encoding="utf-8"))
+    validate_book_ir(flat_manifest)
+    assert [(u["slug"], u["kind"], u["title_en"]) for u in flat_manifest["units"]] == [
+        ("front_matter", "front_matter", "Book Title Bookmark"),
+        ("front_matter_2", "front_matter", "IFC"),
+        ("ch01", "chapter", "1 - First Chapter"),
+        ("ch02", "chapter", "2 - Second Chapter"),
+    ]
+
+
 
 
 

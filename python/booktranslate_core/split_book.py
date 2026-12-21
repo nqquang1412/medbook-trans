@@ -28,6 +28,11 @@ BACK_COVER_RE = re.compile(
     r"^(?:IBC|OBC|Inside\s+Back\s+Cover|Outside\s+Back\s+Cover|Back\s+Cover)\b",
     re.IGNORECASE,
 )
+URL_DOMAIN_RE = re.compile(
+    r"(?:https?://|www\.|[a-z0-9-]+\.(?:org|com|net|io|edu|info))\b",
+    re.IGNORECASE,
+)
+_GENERIC_TOC_PROBES: tuple[str, ...] = ("Introduction", "Airway Management")
 
 
 def _clean_title(text: str) -> str:
@@ -46,14 +51,30 @@ def _compile_ignore_patterns(profile: dict[str, Any]) -> list[re.Pattern[str]]:
     return patterns
 
 
+def _is_generic_ignore_pattern(pat: re.Pattern[str]) -> bool:
+    return any(pat.search(probe) is not None for probe in _GENERIC_TOC_PROBES)
+
+
 def _is_ignored_toc_title(title: str, ignore_patterns: list[re.Pattern[str]]) -> bool:
     if not ignore_patterns:
         return False
-    is_structural = bool(CHAPTER_NUM_RE.match(title) or PART_RE.match(title))
+    if (
+        CHAPTER_NUM_RE.match(title)
+        or PART_RE.match(title)
+        or APPENDIX_RE.match(title)
+        or ABBR_RE.match(title)
+        or GLOSSARY_RE.match(title)
+        or INDEX_RE.match(title)
+    ):
+        return False
+    is_front = bool(FRONT_RE.match(title))
+    is_url_like = bool(URL_DOMAIN_RE.search(title))
     for pat in ignore_patterns:
-        if pat.fullmatch(title):
+        if _is_generic_ignore_pattern(pat):
+            continue
+        if not is_front and pat.fullmatch(title):
             return True
-        if not is_structural and len(pat.pattern) >= 6 and pat.search(title):
+        if is_url_like and pat.search(title):
             return True
     return False
 
@@ -164,19 +185,48 @@ def _build_manifest_structure(
     profile: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     ignore_patterns = _compile_ignore_patterns(profile)
-    cleaned_toc: list[tuple[int, str, int]] = []
+    parsed_raw: list[tuple[int, str, int]] = []
     for entry in toc_raw:
-        if len(entry) < 3:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 3:
             continue
-        lvl = int(entry[0])
-        title = _clean_title(str(entry[1]))
-        raw_p1 = int(entry[2])
-        if raw_p1 < 1 or not title:
+        raw_lvl, raw_title, raw_page = entry[0], entry[1], entry[2]
+        if isinstance(raw_lvl, bool) or isinstance(raw_page, bool) or raw_title is None:
             continue
+        try:
+            lvl = int(raw_lvl)
+            raw_p1 = int(raw_page)
+        except (TypeError, ValueError):
+            continue
+        if lvl < 1:
+            continue
+        title = _clean_title(str(raw_title))
+        if not title:
+            continue
+        parsed_raw.append((lvl, title, raw_p1))
+
+    cleaned_toc: list[tuple[int, str, int]] = []
+    for idx, (lvl, title, raw_p1) in enumerate(parsed_raw):
         if _is_ignored_toc_title(title, ignore_patterns):
             continue
-        p1 = min(total_pages, raw_p1)
-        cleaned_toc.append((lvl, title, p1))
+        if raw_p1 >= 1:
+            cleaned_toc.append((lvl, title, min(total_pages, raw_p1)))
+            continue
+        # Preserve destination-less L1 Part bookmarks (raw_p1 < 1) by inheriting the first valid L2 child page
+        if lvl == 1 and not URL_DOMAIN_RE.search(title):
+            inherited_p1: int | None = None
+            if PART_RE.match(title):
+                for nxt_lvl, nxt_title, nxt_p1 in parsed_raw[idx + 1 :]:
+                    if nxt_lvl == 1:
+                        break
+                    if nxt_lvl == 2 and nxt_p1 >= 1 and not _is_ignored_toc_title(nxt_title, ignore_patterns):
+                        inherited_p1 = min(total_pages, nxt_p1)
+                        break
+            elif idx + 1 < len(parsed_raw):
+                nxt_lvl, nxt_title, nxt_p1 = parsed_raw[idx + 1]
+                if nxt_lvl == 2 and nxt_p1 >= 1 and not _is_ignored_toc_title(nxt_title, ignore_patterns):
+                    inherited_p1 = min(total_pages, nxt_p1)
+            if inherited_p1 is not None:
+                cleaned_toc.append((lvl, title, inherited_p1))
 
     exclude_ranges = _parse_exclude_ranges(profile)
     parts: list[dict[str, Any]] = []
@@ -247,12 +297,14 @@ def _build_manifest_structure(
                             part["unit_slugs"].append(slug)
                             break
     else:
-        l1 = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl == 1]
+        min_lvl = min(lvl for lvl, _, _ in cleaned_toc)
+        target_lvl = 1 if any(lvl == 1 for lvl, _, _ in cleaned_toc) else min_lvl
+        top_entries = [(lvl, t, p1) for lvl, t, p1 in cleaned_toc if lvl == target_lvl]
         first_numbered_idx = next(
-            (i for i, (_l, t, _p) in enumerate(l1) if CHAPTER_NUM_RE.match(t) or PART_RE.match(t)),
+            (i for i, (_l, t, _p) in enumerate(top_entries) if CHAPTER_NUM_RE.match(t) or PART_RE.match(t)),
             None,
         )
-        for idx, (_lvl, title, p1) in enumerate(l1):
+        for idx, (_lvl, title, p1) in enumerate(top_entries):
             before_first = first_numbered_idx is not None and idx < first_numbered_idx
             kind = _classify_unit_kind(title, before_first_chapter=before_first)
             slug = _slug_for_unit(kind, title, counters, used_slugs)

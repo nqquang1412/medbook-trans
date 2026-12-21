@@ -362,10 +362,17 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
 
     ch02_pages = toc_by_slug["ch02"]["pdf_pages_1based"]
     ch05_pages = toc_by_slug["ch05"]["pdf_pages_1based"]
-    assert ch02_pages[1] - ch02_pages[0] + 1 >= 5, f"ch02 should be real Chapter 2, got pages {ch02_pages}"
-    assert ch05_pages[1] - ch05_pages[0] + 1 >= 10, f"ch05 should be real Chapter 5, got pages {ch05_pages}"
+    expected_ch02_pages = ch02_pages[1] - ch02_pages[0] + 1
+    expected_ch05_pages = ch05_pages[1] - ch05_pages[0] + 1
+    assert expected_ch02_pages >= 5, f"ch02 should be real Chapter 2, got pages {ch02_pages}"
+    assert expected_ch05_pages >= 10, f"ch05 should be real Chapter 5, got pages {ch05_pages}"
     assert "learning anesthesia" in str(toc_by_slug["ch02"]["title_en"]).lower()
     assert "cardiac" in str(toc_by_slug["ch05"]["title_en"]).lower()
+
+    with pymupdf.open(raw_dir / "ch02.pdf") as ch02_doc:
+        assert len(ch02_doc) == expected_ch02_pages
+    with pymupdf.open(raw_dir / "ch05.pdf") as ch05_doc:
+        assert len(ch05_doc) == expected_ch05_pages
 
     # 3. Analyze both pilot chapters under flattened_raster_synthetic_fonts engine
     out_dir = book_dir / "output"
@@ -378,7 +385,9 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
     for slug in ("ch02", "ch05"):
         udir = out_dir / slug
         ana = analyze_unit(raw_dir / f"{slug}.pdf", slug, loaded_profile, udir, batch_size=5)
-        layout = json.loads((udir / "layout_manifest.json").read_text(encoding="utf-8"))
+        raw_layout_text = (udir / "layout_manifest.json").read_text(encoding="utf-8")
+        assert "\ufeff" not in raw_layout_text and "\\ufeff" not in raw_layout_text, f"BOM leaked in {slug} layout_manifest.json"
+        layout = json.loads(raw_layout_text)
         validate_book_ir(layout)
 
         en_batches = sorted((udir / "batches").glob("batch_*_en.json"))
@@ -387,7 +396,9 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
         all_strings = _collect_all_strings(layout)
         slug_table_units = 0
         for bf in en_batches:
-            bdata = json.loads(bf.read_text(encoding="utf-8"))
+            raw_bf_text = bf.read_text(encoding="utf-8")
+            assert "\ufeff" not in raw_bf_text and "\\ufeff" not in raw_bf_text, f"BOM leaked in {slug}/{bf.name}"
+            bdata = json.loads(raw_bf_text)
             validate_book_ir(bdata)
             all_strings.extend(_collect_all_strings(bdata))
             for u in bdata["units"]:
@@ -418,6 +429,9 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
                 assert im.mode == "RGB", f"{slug}/{png.name} must be 3-channel sRGB, got {im.mode}"
                 assert len(im.getbands()) == 3
                 assert im.width >= 100 and im.height >= 50
+                dpi = im.info.get("dpi")
+                assert dpi is not None, f"{slug}/{png.name} missing 300-DPI pHYs metadata"
+                assert abs(float(dpi[0]) - 300.0) <= 2.0 and abs(float(dpi[1]) - 300.0) <= 2.0
 
     assert total_tables >= 1, "Expected >=1 extracted table across ch02/ch05 pilot"
     assert total_table_units >= 1, "Expected >=1 structured table_rows unit with non-empty rows_en"
@@ -430,6 +444,11 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
         udir = out_dir / slug
         n_hydrated = _hydrate_unit_batches_vi(udir)
         assert n_hydrated >= 20
+
+        for vi_bf in sorted((udir / "batches").glob("batch_*_vi.json")):
+            raw_vi_text = vi_bf.read_text(encoding="utf-8")
+            assert "\ufeff" not in raw_vi_text and "\\ufeff" not in raw_vi_text, f"BOM leaked in {slug}/{vi_bf.name}"
+            assert "booksmedicos.org" not in raw_vi_text.lower(), f"Watermark leaked in {slug}/{vi_bf.name}"
 
         qa = run_qa_layer1(udir / "batches")
         _validate_qa_report_schema(qa)
@@ -492,11 +511,12 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
     for deliverable in (full_reflow, full_epub, full_lite):
         assert deliverable.is_file(), f"Missing merged deliverable: {deliverable}"
 
-    # Verify zero booksmedicos.org watermark leaks in merged Reflow PDF and merged EPUBs
+    # Verify zero booksmedicos.org watermark and zero U+FEFF BOM leaks in merged Reflow PDF and merged EPUBs
     with pymupdf.open(full_reflow) as mdoc:
         assert len(mdoc) >= 4
         pdf_text = "\n".join(page.get_text("text") for page in mdoc)
         assert "booksmedicos.org" not in pdf_text.lower()
+        assert "\ufeff" not in pdf_text
 
     for epub_file in (full_epub, full_lite):
         with zipfile.ZipFile(epub_file, "r") as zf:
@@ -505,6 +525,7 @@ def test_phase2_gate1_millers_basics_8e_two_chapter_pilot(tmp_path: Path) -> Non
             for name in xhtml_names:
                 content = zf.read(name).decode("utf-8")
                 assert "booksmedicos.org" not in content.lower(), f"Watermark leaked in {epub_file.name}:{name}"
+                assert "\ufeff" not in content, f"BOM leaked in {epub_file.name}:{name}"
 
     # 7. PreviewCache renders page 1 of merged Reflow PDF cleanly as 3-channel RGB PNG
     cache = PreviewCache(tmp_path / "phase2_preview_cache", max_entries=8)
@@ -528,8 +549,9 @@ def test_phase2_gate2_glossary_publish_zero_regression_across_all_7_legacy_books
     if not (prod_glossary_dir / "glossary_rules.json").is_file():
         pytest.skip(f"Production shared glossary not found: {prod_glossary_dir}")
 
-    # Snapshot production shared/glossary/ metadata before test to prove 0 production mutations
+    # Snapshot production shared/glossary/ and books/ top-level metadata before test to prove 0 mutations
     prod_glossary_before = _snapshot_tree_metadata(prod_glossary_dir)
+    prod_books_before = _snapshot_books_top_level(PROD_BOOKS_ROOT)
 
     # 1. Mirror shared/glossary/ and all 5 real book_glossary_ext.md into isolated tmp_path workspace
     tmp_ws = tmp_path / "ws"
@@ -605,24 +627,29 @@ def test_phase2_gate2_glossary_publish_zero_regression_across_all_7_legacy_books
     # Verify DrKun-Glossary.xlsx was NEVER touched (exact SHA-256 parity)
     assert _sha256_file(tmp_xlsx) == xlsx_sha_before
 
-    # Verify published glossary_rules.json retains all core sections
+    # Verify published glossary_rules.json retains all core sections with non-vacuous trap/core counts
     published_rules_path = tmp_shared_glossary / "glossary_rules.json"
     published_rules = json.loads(published_rules_path.read_text(encoding="utf-8"))
     for key in ("style_rules", "roots", "inn_and_abbreviations", "traps", "core_terms"):
         assert isinstance(published_rules.get(key), list) and len(published_rules[key]) > 0, (
             f"Published glossary_rules.json missing or empty section '{key}'"
         )
+    assert len(published_rules["traps"]) >= 30
+    assert len(published_rules["core_terms"]) >= 70
 
-    # Verify all 7 per-book snapshot JSONs exist with exact US/UK language_variant assignment
+    # Verify all 7 per-book snapshot JSONs exist with exact US/UK language_variant and non-vacuous traps/locked_terms
     snapshots_by_book: dict[str, dict[str, Any]] = {}
     for book_id, expected_variant in LEGACY_SEVEN_BOOKS:
         snap_path = tmp_snaps / f"{book_id}_snapshot.json"
         assert snap_path.is_file(), f"Missing EffectiveGlossarySnapshot: {snap_path}"
         snap_data = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert snap_data.get("schema_version") == "1.0"
         assert snap_data["book_id"] == book_id
         assert snap_data["language_variant"] == expected_variant, (
             f"{book_id}: expected language_variant={expected_variant!r}, got {snap_data['language_variant']!r}"
         )
+        assert len(snap_data.get("traps") or []) >= 30, f"{book_id} snapshot has vacuous traps list"
+        assert len(snap_data.get("locked_terms") or []) >= 70, f"{book_id} snapshot has vacuous locked_terms list"
         snapshots_by_book[book_id] = snap_data
 
     # 3. Audit real translated chapters across ALL 7 legacy books: baseline vs tiered snapshot vs legacy published
@@ -677,8 +704,9 @@ def test_phase2_gate2_glossary_publish_zero_regression_across_all_7_legacy_books
 
     assert len(exercised_books) == 7
 
-    # 4. Confirm production D:\BookTranslate\shared\glossary\ remained 100% untouched
+    # 4. Confirm production D:\BookTranslate\shared\glossary\ and books/ top-level remained 100% untouched
     assert _snapshot_tree_metadata(prod_glossary_dir) == prod_glossary_before
+    assert _snapshot_books_top_level(PROD_BOOKS_ROOT) == prod_books_before
 
 
 def test_phase2_gate3_external_api_dry_run_and_text_only_invariants() -> None:
@@ -711,6 +739,7 @@ def test_phase2_gate3_external_api_dry_run_and_text_only_invariants() -> None:
     out = cargo_res.stdout
     assert "test result: ok." in out
     assert "0 failed" in out
+    assert "0 ignored" in out
     for required_test in (
         "dry_run_estimator_counts_tokens_skips_existing_and_excludes_raster_tables",
         "execute_job_rejects_missing_or_mismatched_confirmation_hash",
@@ -720,7 +749,9 @@ def test_phase2_gate3_external_api_dry_run_and_text_only_invariants() -> None:
         "sliding_pool_bounds_peak_concurrency_and_supports_overwrite_existing",
         "data_image_inline_and_table_cells_are_excluded_and_payload_guard_blocks_before_http",
     ):
-        assert required_test in out, f"Expected External API invariant test missing from output: {required_test}"
+        assert f"test {required_test} ... ok" in out, (
+            f"Expected passing External API invariant test missing from output: {required_test}"
+        )
 
     # Confirm zero production mutations across shared/ and books/
     assert _snapshot_tree_metadata(PROD_SHARED_ROOT) == prod_shared_before
