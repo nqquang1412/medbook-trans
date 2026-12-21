@@ -871,3 +871,498 @@ def test_merge_full_book_rejects_legacy_non_canonical_variants_and_detects_banne
     ep_bad = build_epub_unit(unit_dir, profile, lite=False)
     assert ep_bad["xml_ok"] is False
     assert ep_bad["banned_leaks"] >= 1
+
+
+
+def test_merge_epub_same_stem_cmyk_and_rgba_images_retain_distinct_pixels_across_chapters(
+    tmp_path: Path,
+):
+    """Regression test for Finding 1: same-stem CMYK/RGBA images across chapters & subdirs never collide."""
+    book_dir = tmp_path / "cmyk_collision_book"
+    raw_dir = book_dir / "raw"
+    out_dir = book_dir / "output"
+    raw_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    book_toc = {
+        "schema_version": "1.0",
+        "book_id": "cmyk_book",
+        "title_en": "CMYK Collision Test",
+        "title_vi": "Kiểm định Trùng Tên Ảnh CMYK",
+        "language_variant": "us",
+        "parts": [],
+        "units": [
+            {
+                "slug": "ch01",
+                "kind": "chapter",
+                "title_en": "1. Red Chapter",
+                "title_vi": "1. Chương Đỏ",
+                "pdf_pages_1based": [1, 1],
+                "part_id": None,
+            },
+            {
+                "slug": "ch02",
+                "kind": "chapter",
+                "title_en": "2. Blue Chapter",
+                "title_vi": "2. Chương Xanh",
+                "pdf_pages_1based": [2, 2],
+                "part_id": None,
+            },
+        ],
+    }
+    (raw_dir / "book_toc.json").write_text(
+        json.dumps(book_toc, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # Distinct vivid colors per chapter with IDENTICAL file stems (fig_01.jpg CMYK & fig_02_vi.png RGBA)
+    specs = [
+        ("ch01", "1. Chương Đỏ", (220, 30, 30), (30, 210, 40)),
+        ("ch02", "2. Chương Xanh", (30, 40, 225), (235, 220, 20)),
+    ]
+    for slug, title_vi, cmyk_rgb, rgba_rgb in specs:
+        udir = out_dir / slug
+        (udir / "batches").mkdir(parents=True)
+        (udir / "assets").mkdir(parents=True)
+
+        Image.new("RGB", (64, 64), cmyk_rgb).convert("CMYK").save(
+            udir / "assets" / "fig_01.jpg", format="JPEG"
+        )
+        Image.new("RGBA", (64, 64), (*rgba_rgb, 255)).save(
+            udir / "assets" / "fig_02_vi.png", format="PNG"
+        )
+
+        units = [
+            {
+                "uid": f"{slug}_u1",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "en": title_vi,
+                "vi": title_vi,
+            },
+            {
+                "uid": f"{slug}_f1",
+                "kind": "figure_caption",
+                "page_1based": 1,
+                "en": "Figure 1-1.",
+                "vi": f"HÌNH {slug[-1]}–1. Hình CMYK cho bệnh nhân.",
+                "figure_ref": {"fig_id": f"{slug}_fig_01", "asset_relpath": "assets/fig_01.jpg"},
+            },
+            {
+                "uid": f"{slug}_f2",
+                "kind": "figure_caption",
+                "page_1based": 1,
+                "en": "Figure 1-2.",
+                "vi": f"HÌNH {slug[-1]}–2. Sơ đồ Tầng 1 RGBA.",
+                "figure_ref": {"fig_id": f"{slug}_fig_02", "asset_relpath": "assets/fig_02_vi.png"},
+            },
+        ]
+
+        # Also exercise same-stem images in two subdirectories within ch01
+        if slug == "ch01":
+            (udir / "assets" / "sub_a").mkdir(parents=True)
+            (udir / "assets" / "sub_b").mkdir(parents=True)
+            Image.new("RGB", (48, 48), (20, 210, 220)).convert("CMYK").save(
+                udir / "assets" / "sub_a" / "shared.jpg", format="JPEG"
+            )
+            Image.new("RGB", (48, 48), (215, 25, 200)).convert("CMYK").save(
+                udir / "assets" / "sub_b" / "shared.jpg", format="JPEG"
+            )
+            units.extend([
+                {
+                    "uid": "ch01_fa",
+                    "kind": "figure_caption",
+                    "page_1based": 1,
+                    "en": "Figure 1-3.",
+                    "vi": "HÌNH 1–3. Nhánh A.",
+                    "figure_ref": {"fig_id": "ch01_sub_a", "asset_relpath": "assets/sub_a/shared.jpg"},
+                },
+                {
+                    "uid": "ch01_fb",
+                    "kind": "figure_caption",
+                    "page_1based": 1,
+                    "en": "Figure 1-4.",
+                    "vi": "HÌNH 1–4. Nhánh B.",
+                    "figure_ref": {"fig_id": "ch01_sub_b", "asset_relpath": "assets/sub_b/shared.jpg"},
+                },
+            ])
+
+        (udir / "batches" / "batch_01_vi.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "book_id": "cmyk_book",
+                    "slug": slug,
+                    "batch_index": 1,
+                    "pages_1based": [1, 1],
+                    "units": units,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (udir / "layout_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "book_id": "cmyk_book",
+                    "slug": slug,
+                    "title_en": title_vi,
+                    "title_vi": title_vi,
+                    "page_count": 1,
+                    "reading_order": [u["uid"] for u in units],
+                    "callout_containers": [],
+                    "page_slots": [],
+                    "references_en": [],
+                    "xrefs": [],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    profile = _make_demo_profile(
+        book_id="cmyk_book",
+        title_en="CMYK Collision Test",
+        title_vi="Kiểm định Trùng Tên Ảnh CMYK",
+        deliverables=["epub3", "epub3_lite"],
+    )
+    merged = merge_full_book(book_dir, profile, variants=["epub3", "epub3_lite"], audit=True)
+    assert merged["audit_pass"] is True
+    assert merged["xml_ok"] is True
+    assert merged["cmyk_images"] == 0
+    assert merged["broken_links"] == 0
+
+    full_epub = out_dir / "cmyk_book_VI_FullBook.epub"
+    lite_epub = out_dir / "cmyk_book_VI_FullBook_Lite.epub"
+
+    def _center_rgb(zf: zipfile.ZipFile, member: str) -> tuple[int, int, int]:
+        with Image.open(io.BytesIO(zf.read(member))) as im:
+            assert im.mode != "CMYK"
+            rgb = im.convert("RGB")
+            return rgb.getpixel((rgb.width // 2, rgb.height // 2))
+
+    with zipfile.ZipFile(full_epub, "r") as zf:
+        ch1_cmyk_px = _center_rgb(zf, "OEBPS/images/ch01_fig_01.png")
+        ch2_cmyk_px = _center_rgb(zf, "OEBPS/images/ch02_fig_01.png")
+        # ch01 stays red (R >> B), ch02 stays blue (B >> R) — zero cache overwrite!
+        assert ch1_cmyk_px[0] > 160 and ch1_cmyk_px[2] < 90, f"ch01 overwritten: {ch1_cmyk_px}"
+        assert ch2_cmyk_px[2] > 160 and ch2_cmyk_px[0] < 90, f"ch02 corrupted: {ch2_cmyk_px}"
+
+        ch1_rgba_px = _center_rgb(zf, "OEBPS/images/ch01_fig_02_vi.png")
+        ch2_rgba_px = _center_rgb(zf, "OEBPS/images/ch02_fig_02_vi.png")
+        assert ch1_rgba_px[1] > 170 and ch1_rgba_px[0] < 80, f"ch01 Tier-1 overwritten: {ch1_rgba_px}"
+        assert ch2_rgba_px[0] > 180 and ch2_rgba_px[1] > 180 and ch2_rgba_px[2] < 80
+
+        # Same-stem images in ch01/assets/sub_a & sub_b both preserved distinctly
+        sub_a_px = _center_rgb(zf, "OEBPS/images/ch01_shared.png")
+        sub_b_px = _center_rgb(zf, "OEBPS/images/ch01_shared_2.png")
+        assert sub_a_px[2] > 160 and sub_a_px[0] < 90, f"sub_a overwritten: {sub_a_px}"
+        assert sub_b_px[0] > 160 and sub_b_px[1] < 90, f"sub_b corrupted: {sub_b_px}"
+
+    # Verify _vi.png suffix survived in Lite EPUB (kept as PNG, not converted to JPEG)
+    with zipfile.ZipFile(lite_epub, "r") as zf_lite:
+        names_lite = set(zf_lite.namelist())
+        assert "OEBPS/images/ch01_fig_02_vi.png" in names_lite
+        assert "OEBPS/images/ch02_fig_02_vi.png" in names_lite
+
+
+def test_build_1to1_skips_absorbed_split_target_present_in_units_by_uid(tmp_path: Path):
+    """Regression test for Finding 2: continuation UID in units_by_uid is rendered once, never doubled."""
+    src_pdf = tmp_path / "raw" / "ch01.pdf"
+    src_pdf.parent.mkdir(parents=True)
+    with pymupdf.open() as doc:
+        p1 = doc.new_page(width=612.0, height=783.36)
+        p1.insert_text((48.0, 68.0), "1. Split Deduplication", fontsize=16.0, fontname="hebo")
+        p1.insert_text((48.0, 140.0), "First column sentence starts here and", fontsize=10.0, fontname="helv")
+        p1.insert_text((318.0, 140.0), "continues cleanly in the right column.", fontsize=10.0, fontname="helv")
+        doc.save(src_pdf)
+
+    unit_dir = tmp_path / "output" / "ch01"
+    (unit_dir / "batches").mkdir(parents=True)
+
+    # Deliberately include BOTH u_split AND its target u_split_cont in batch units & reading_order!
+    batch = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u_title",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "bbox_pt": [48.0, 48.0, 560.0, 78.0],
+                "en": "1. Split Deduplication",
+                "vi": "1. Kiểm định Không Vẽ Trùng Đúp",
+            },
+            {
+                "uid": "u_split",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "bbox_pt": [48.0, 126.0, 294.0, 186.0],
+                "en": "First column sentence starts here and continues cleanly in the right column.",
+                "vi": "Câu ở cột trái bắt đầu tại đây ||SPLIT|| phần tiếp nối ở cột phải cho bệnh nhân.",
+                "split": {"target_uids": ["u_split_cont"], "ratios": [0.5, 0.5]},
+            },
+            {
+                "uid": "u_split_cont",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "bbox_pt": [318.0, 126.0, 564.0, 186.0],
+                "en": "continues cleanly in the right column.",
+                "vi": "DƯ THỪA KHÔNG ĐƯỢC VẼ LẠI",
+            },
+        ],
+    }
+    (unit_dir / "batches" / "batch_01_vi.json").write_text(
+        json.dumps(batch, ensure_ascii=False), encoding="utf-8"
+    )
+    layout = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "title_en": "1. Split Deduplication",
+        "title_vi": "1. Kiểm định Không Vẽ Trùng Đúp",
+        "page_count": 1,
+        "reading_order": ["u_title", "u_split", "u_split_cont"],
+        "callout_containers": [],
+        "page_slots": [
+            {"uid": "u_title", "page_1based": 1, "bbox_pt": [48.0, 48.0, 560.0, 78.0], "column_idx": 0},
+            {"uid": "u_split", "page_1based": 1, "bbox_pt": [48.0, 126.0, 294.0, 186.0], "column_idx": 0},
+            {"uid": "u_split_cont", "page_1based": 1, "bbox_pt": [318.0, 126.0, 564.0, 186.0], "column_idx": 1},
+        ],
+        "references_en": [],
+        "xrefs": [],
+    }
+    (unit_dir / "layout_manifest.json").write_text(
+        json.dumps(layout, ensure_ascii=False), encoding="utf-8"
+    )
+
+    profile = _make_demo_profile(source_pdf=str(src_pdf))
+    res = build_1to1_unit(unit_dir, profile, raw_pdf=src_pdf)
+    assert res["pass"] is True
+    assert res["overflow"] == 0
+    assert res["split_leaks"] == 0
+    # Exactly 3 regions rendered: u_title, u_split (part 0), and u_split_cont (part 1) — never 4!
+    assert res["regions_rendered"] == 3
+
+    with pymupdf.open(res["pdf_path"]) as doc:
+        right_txt = doc[0].get_text("text", clip=pymupdf.Rect(310.0, 120.0, 575.0, 200.0)).replace("\xa0", " ")
+        assert right_txt.count("phần tiếp nối") == 1
+        assert "DƯ THỪA" not in right_txt
+
+
+def test_duplicate_kp_boxes_ref_gaps_and_duplicate_refs_pass_strict_xml_and_zero_broken_links(
+    tmp_path: Path,
+):
+    """Regression test for Finding 3: 2 key_points boxes, reference gaps, and duplicate ref numbers."""
+    unit_dir = tmp_path / "ch01"
+    (unit_dir / "batches").mkdir(parents=True)
+
+    batch = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u_title",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "en": "1. Safety Principles",
+                "vi": "1. Nguyên tắc An toàn Gây mê",
+            },
+            {
+                "uid": "u_kp1",
+                "kind": "key_point",
+                "page_1based": 1,
+                "en": "First key point.",
+                "vi": "Điểm cốt lõi hộp 1 về đường thở<sup>1,2,3</sup>.",
+                "raw_extra": {"kp_num": 1},
+            },
+            {
+                "uid": "u_kp2",
+                "kind": "key_point",
+                "page_1based": 1,
+                "en": "Second key point box.",
+                "vi": "Điểm cốt lõi hộp 2 với mã số trùng<sup>2</sup> và hợp lệ<sup>3</sup>.",
+                "raw_extra": {"kp_num": 1},
+            },
+            {
+                "uid": "u_body",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "en": "Body text citing 1,2,3 and missing 2 and 50.",
+                "vi": "Đoạn văn trích dẫn<sup>1,2,3</sup>, khoảng trống<sup>2</sup>, số ngoài danh mục<sup>50</sup> và mục hợp lệ<sup>3</sup> cho bệnh nhân.",
+                "raw_extra": {"kp_badges": [1]},
+            },
+        ],
+    }
+    (unit_dir / "batches" / "batch_01_vi.json").write_text(
+        json.dumps(batch, ensure_ascii=False), encoding="utf-8"
+    )
+    layout = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "title_en": "1. Safety Principles",
+        "title_vi": "1. Nguyên tắc An toàn Gây mê",
+        "page_count": 1,
+        "reading_order": ["u_title", "u_kp1", "u_kp2", "u_body"],
+        "callout_containers": [
+            {
+                "id": "kp_box_a",
+                "kind": "key_points",
+                "title_en": "KEY POINTS I",
+                "title_vi": "ĐIỂM CỐT LÕI I",
+                "unit_uids": ["u_kp1"],
+            },
+            {
+                "id": "kp_box_b",
+                "kind": "key_points",
+                "title_en": "KEY POINTS II",
+                "title_vi": "ĐIỂM CỐT LÕI II",
+                "unit_uids": ["u_kp2"],
+            },
+        ],
+        "page_slots": [],
+        # Reference gap (1 and 3, no 2), duplicate ref 1, plus wrapped year line 2021
+        "references_en": [
+            "1. Miller RD. Clinical Anesthesia. 2024.",
+            "3. Barash PG. Airway Standards. 2023.",
+            "1. Duplicate Reference Entry. 2022.",
+            "2021. Wrapped Year Line Continuity.",
+        ],
+        "xrefs": [],
+    }
+    (unit_dir / "layout_manifest.json").write_text(
+        json.dumps(layout, ensure_ascii=False), encoding="utf-8"
+    )
+
+    profile = _make_demo_profile(publisher_preset="lww")
+
+    ep = build_epub_unit(unit_dir, profile, lite=False)
+    assert ep["xml_ok"] is True, f"EPUB XML errors: {ep['errors']}"
+    assert ep["broken_links"] == 0
+    assert ep["errors"] == []
+
+    with zipfile.ZipFile(ep["epub_path"], "r") as zf:
+        xhtml = zf.read("OEBPS/ch01.xhtml").decode("utf-8")
+        assert 'id="kp-box-top"' in xhtml
+        assert 'id="kp-box-top-2"' in xhtml
+        assert 'id="ref-1"' in xhtml
+        assert 'id="ref-1-2"' in xhtml
+        assert 'id="ref-3"' in xhtml
+        assert 'href="#ref-1"' in xhtml
+        assert 'href="#ref-3"' in xhtml
+        # Missing refs in gap (2, 50) must NOT generate broken anchor hrefs
+        assert 'href="#ref-2"' not in xhtml
+        assert 'href="#ref-50"' not in xhtml
+
+    ref = build_reflow_unit(unit_dir, profile)
+    assert ref["pass"] is True
+    assert ref["broken_links"] == 0
+    assert ref["noto_fonts"] == []
+    assert ref["roundtrip_vi_ok"] is True
+
+
+def test_reflow_margin_kp_css_contrast_span_and_stack_container(tmp_path: Path):
+    """Regression test for Finding 4: span.margin-kp styling, contrast fg, and .margin-kp-stack."""
+    from booktranslate_core._render_common import extract_theme_colors, load_unit_ir, resolve_profile
+    from booktranslate_core.render_reflow import _assemble_reflow_html, _build_reflow_css
+
+    # 1. Verify WCAG luminance contrast on dark purple (#5B2C6F) vs light gold (#E5B80B)
+    mh_profile = resolve_profile(_make_demo_profile(publisher_preset="mcgraw_hill"))
+    mh_theme = extract_theme_colors(mh_profile)
+    assert mh_theme["kp_hdr"].upper() == "#5B2C6F"
+    assert mh_theme["kp_fg"] == "#ffffff"
+    mh_css = _build_reflow_css(mh_theme)
+    assert "a.margin-kp, span.margin-kp" in mh_css
+    assert "span.margin-kp-stack" in mh_css
+    assert "flex-direction: column;" in mh_css
+    assert "color: #ffffff;" in mh_css
+
+    lww_gold_profile = resolve_profile(
+        _make_demo_profile(
+            publisher_preset="lww",
+            palette={"primary": "#2F8F7D", "key_points_header": "#E5B80B"},
+        )
+    )
+    lww_theme = extract_theme_colors(lww_gold_profile)
+    assert lww_theme["kp_hdr"].upper() == "#E5B80B"
+    assert lww_theme["kp_fg"] == "#161616"
+    lww_css = _build_reflow_css(lww_theme)
+    assert "a.margin-kp, span.margin-kp" in lww_css
+    assert "color: #161616;" in lww_css
+
+    # 2. Verify multi-badge paragraph wraps both <a class="margin-kp"> and <span class="margin-kp"> in .margin-kp-stack
+    unit_dir = tmp_path / "ch01"
+    (unit_dir / "batches").mkdir(parents=True)
+    batch = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "batch_index": 1,
+        "pages_1based": [1, 1],
+        "units": [
+            {
+                "uid": "u_title",
+                "kind": "chapter_title",
+                "page_1based": 1,
+                "en": "1. Gutter Badges",
+                "vi": "1. Kiểm định Huy hiệu Lề trái",
+            },
+            {
+                "uid": "u_kp1",
+                "kind": "key_point",
+                "page_1based": 1,
+                "en": "Key point 1.",
+                "vi": "Điểm cốt lõi số 1.",
+                "raw_extra": {"kp_num": 1},
+            },
+            {
+                "uid": "u_multi",
+                "kind": "paragraph",
+                "page_1based": 1,
+                "en": "Multi-badge paragraph.",
+                "vi": "Đoạn văn có hai huy hiệu lề trái cho bệnh nhân.",
+                "raw_extra": {"kp_badges": [1, 2]},
+            },
+        ],
+    }
+    (unit_dir / "batches" / "batch_01_vi.json").write_text(
+        json.dumps(batch, ensure_ascii=False), encoding="utf-8"
+    )
+    layout = {
+        "schema_version": "1.0",
+        "book_id": "demo",
+        "slug": "ch01",
+        "title_en": "1. Gutter Badges",
+        "title_vi": "1. Kiểm định Huy hiệu Lề trái",
+        "page_count": 1,
+        "reading_order": ["u_title", "u_kp1", "u_multi"],
+        "callout_containers": [
+            {
+                "id": "kp_box_1",
+                "kind": "key_points",
+                "title_en": "KEY POINTS",
+                "title_vi": "ĐIỂM CỐT LÕI",
+                "unit_uids": ["u_kp1"],
+            }
+        ],
+        "page_slots": [],
+        "references_en": [],
+        "xrefs": [],
+    }
+    (unit_dir / "layout_manifest.json").write_text(
+        json.dumps(layout, ensure_ascii=False), encoding="utf-8"
+    )
+
+    ir = load_unit_ir(unit_dir)
+    meta = _assemble_reflow_html(ir, mh_profile, tmp_path / "cache")
+    html_out = meta["full_html"]
+    assert '<span class="margin-kp-stack">' in html_out
+    assert '<a class="margin-kp" id="kp-body-1" href="#kp-box-1">1</a>' in html_out
+    assert '<span class="margin-kp" id="kp-body-2">2</span>' in html_out

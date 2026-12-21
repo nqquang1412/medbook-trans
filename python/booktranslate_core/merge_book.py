@@ -649,7 +649,7 @@ def _merge_epubs(
                 full_book=True,
                 available_slugs=avail_slugs,
                 part_title=p_title,
-                srgb_cache_dir=srgb_cache,
+                srgb_cache_dir=srgb_cache / slug,
             )
             chapters.append(doc_obj)
 

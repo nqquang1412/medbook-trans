@@ -28,6 +28,7 @@ from booktranslate_core._render_common import (
     normalize_cell_spans,
     parse_unit_slug,
     plain_text,
+    prepare_reference_anchors,
     resolve_profile,
     style_fig_caption,
     style_multimedia_pills,
@@ -128,7 +129,7 @@ div.kp-box {{
 }}
 div.kp-box-hdr {{
   background: {theme["kp_hdr"]};
-  color: #ffffff;
+  color: {theme["kp_fg"]};
   font-family: -apple-system, "Segoe UI", Arial, sans-serif;
   font-weight: 700;
   font-size: 0.94em;
@@ -145,7 +146,7 @@ a.kp-num-pill, span.kp-num-pill, a.inline-kp-badge {{
   margin-right: 0.4em;
   border-radius: 3px;
   background: {theme["kp_hdr"]};
-  color: #ffffff;
+  color: {theme["kp_fg"]};
   font-family: -apple-system, "Segoe UI", Arial, sans-serif;
   font-size: 0.84em;
   font-weight: 700;
@@ -230,7 +231,7 @@ def _render_epub_merged_table(
     eq_vi_map: dict[str, str],
     unit_dir: Path,
     tbl_anchor_id: str | None,
-    max_ref_num: int,
+    valid_ref_nums: set[int],
     image_map: dict[str, Path],
     img_prefix: str,
     srgb_cache_dir: Path,
@@ -278,7 +279,7 @@ def _render_epub_merged_table(
             img_prefix=img_prefix,
             srgb_cache_dir=srgb_cache_dir,
         )
-        s = linkify_citations(s, max_ref_num)
+        s = linkify_citations(s, valid_ref_nums)
         s = style_multimedia_pills(s)
         return s
 
@@ -378,7 +379,6 @@ def assemble_epub_chapter_doc(
     eq_vi_map = ir["eq_vi_map"]
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
-    max_ref_num = max((int(r["num"]) for r in references_en), default=len(references_en))
 
     unit_kind, unit_num = parse_unit_slug(slug)
     title_vi = ir["title_vi"]
@@ -413,7 +413,7 @@ def assemble_epub_chapter_doc(
             for bnum in raw_ex["kp_badges"]:
                 body_kp_nums.add(int(bnum))
 
-    used_ids: set[str] = {"ch-top", "refs-top", "kp-box-top"}
+    used_ids: set[str] = {"ch-top", "refs-top"}
 
     def unique_id(base: str) -> str:
         cand = re.sub(r"[^a-zA-Z0-9_-]+", "-", base).strip("-") or "anchor"
@@ -424,6 +424,8 @@ def assemble_epub_chapter_doc(
             k += 1
         used_ids.add(res)
         return res
+
+    ref_items, valid_ref_nums = prepare_reference_anchors(references_en, used_ids)
 
     fig_id_map: dict[str, str] = {}
     tbl_id_map: dict[str, str] = {}
@@ -459,6 +461,24 @@ def assemble_epub_chapter_doc(
     img_prefix = f"{slug}_" if full_book else ""
     image_map: dict[str, Path] = {}
 
+    def _register_epub_image(img_p: Path) -> str:
+        base_name = f"{img_prefix}{img_p.name}"
+        resolved_p = img_p.resolve()
+        if base_name not in image_map or image_map[base_name].resolve() == resolved_p:
+            image_map[base_name] = img_p
+            return base_name
+        # Preserve _vi.png suffix for Tier-1 PNG optimization in build_lite_epub
+        low = base_name.lower()
+        suffix = "_vi.png" if low.endswith("_vi.png") else Path(base_name).suffix
+        stem_part = base_name[: -len(suffix)] if suffix else base_name
+        k = 2
+        cand = f"{stem_part}_{k}{suffix}"
+        while cand in image_map and image_map[cand].resolve() != resolved_p:
+            k += 1
+            cand = f"{stem_part}_{k}{suffix}"
+        image_map[cand] = img_p
+        return cand
+
     def _fmt_inline(raw_vi: str) -> str:
         s = join_split(raw_vi)
         s, _ = expand_inline_equations(
@@ -470,7 +490,7 @@ def assemble_epub_chapter_doc(
             img_prefix=img_prefix,
             srgb_cache_dir=cache_dir,
         )
-        s = linkify_citations(s, max_ref_num)
+        s = linkify_citations(s, valid_ref_nums)
         s = linkify_xrefs(
             s,
             fig_id_map,
@@ -533,7 +553,8 @@ def assemble_epub_chapter_doc(
             ctitle = str(cont.get("title_vi") or _CALLOUT_TITLES_VI.get(ckind) or cont.get("title_en") or "Ghi chú")
             m_uids = cont["unit_uids"]
             if ckind == "key_points":
-                parts.append('<div class="kp-box" id="kp-box-top">')
+                kp_box_id = unique_id("kp-box-top")
+                parts.append(f'<div class="kp-box" id="{kp_box_id}">')
                 parts.append(f'  <div class="kp-box-hdr">{html.escape(ctitle)}</div>')
                 parts.append('  <div class="kp-box-body">')
                 for k_i, muid in enumerate(m_uids, start=1):
@@ -623,7 +644,7 @@ def assemble_epub_chapter_doc(
                     eq_vi_map,
                     udir,
                     anchor_id,
-                    max_ref_num,
+                    valid_ref_nums,
                     image_map,
                     img_prefix,
                     cache_dir,
@@ -652,8 +673,7 @@ def assemble_epub_chapter_doc(
             id_attr = f' id="{aid}"' if aid else ""
             img_p = _resolve_epub_figure_path(udir, u.get("figure_ref"), tier1_rendered, cache_dir)
             if img_p is not None and img_p.is_file():
-                ep_name = f"{img_prefix}{img_p.name}"
-                image_map[ep_name] = img_p
+                ep_name = _register_epub_image(img_p)
                 parts.append(f'<figure class="book-fig"{id_attr}>')
                 parts.append(f'  <img src="images/{html.escape(ep_name, quote=True)}" alt="{html.escape(img_p.stem, quote=True)}"/>')
                 if cap_html:
@@ -738,11 +758,11 @@ def assemble_epub_chapter_doc(
 
     close_ul()
 
-    if references_en:
+    if ref_items:
         parts.append('<div class="ref-section" id="refs-top">')
         parts.append('  <h2 class="ref-hdr">REFERENCES</h2>')
-        for r in references_en:
-            parts.append(f'  <p class="ref-item" id="ref-{r["num"]}">{html.escape(r["text_en"])}</p>')
+        for ref_aid, ref_txt in ref_items:
+            parts.append(f'  <p class="ref-item" id="{ref_aid}">{html.escape(ref_txt)}</p>')
         parts.append("</div>")
 
     body_xhtml = xhtml_safe_entities("\n".join(parts))

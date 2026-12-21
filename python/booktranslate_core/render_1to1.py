@@ -327,6 +327,7 @@ def build_1to1_unit(
     archive = pymupdf.Archive(str(WINDOWS_FONTS_DIR))
 
     units_by_uid = ir["units_by_uid"]
+    absorbed_split_targets = ir["absorbed_split_targets"]
     page_slots_by_uid = ir["page_slots_by_uid"]
     split_parts_by_uid = ir["split_parts_by_uid"]
     eq_vi_map = ir["eq_vi_map"]
@@ -345,7 +346,7 @@ def build_1to1_unit(
         table_data: dict[str, Any] | None = None,
         figure_ref: Any = None,
     ) -> None:
-        if len(bbox_pt) != 4:
+        if len(bbox_pt) != 4 or uid in scheduled_uids:
             return
         scheduled_uids.add(uid)
         items_by_page.setdefault(int(page_1based), []).append({
@@ -359,6 +360,8 @@ def build_1to1_unit(
         })
 
     for uid in ir["reading_order"]:
+        if uid in absorbed_split_targets or uid in scheduled_uids:
+            continue
         u = units_by_uid.get(uid)
         if not u:
             continue

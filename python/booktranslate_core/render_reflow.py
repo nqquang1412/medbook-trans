@@ -42,6 +42,7 @@ from booktranslate_core._render_common import (
     normalize_cell_spans,
     parse_unit_slug,
     plain_text,
+    prepare_reference_anchors,
     render_html_to_pdf_chrome,
     resolve_profile,
     sanitize_pdf_images_srgb_no_jpx,
@@ -184,17 +185,25 @@ p.body-p {{
   widows: 3;
 }}
 p.body-p.has-kp {{ position: relative; }}
-a.margin-kp {{
+span.margin-kp-stack {{
   position: absolute;
   left: -8.2mm;
   top: 0.6mm;
+  display: flex;
+  flex-direction: column;
+  gap: 1.2mm;
+}}
+a.margin-kp, span.margin-kp {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 6.2mm;
   height: 5.8mm;
   padding: 0 1mm;
   border-radius: 2pt;
   background: {theme["kp_hdr"]};
   border: 0.5pt solid {theme["dark"]};
-  color: #161616;
+  color: {theme["kp_fg"]};
   font-family: Arial, "Segoe UI", sans-serif;
   font-size: 8.4pt;
   font-weight: 700;
@@ -220,7 +229,7 @@ div.kp-box {{
 }}
 div.kp-box-hdr {{
   background: {theme["kp_hdr"]};
-  color: #ffffff;
+  color: {theme["kp_fg"]};
   font-family: Arial, "Segoe UI", sans-serif;
   font-size: 10.4pt;
   font-weight: 700;
@@ -248,7 +257,7 @@ a.kp-num-pill, span.kp-num-pill {{
   flex-shrink: 0;
   border-radius: 3pt;
   background: {theme["kp_hdr"]};
-  color: #ffffff;
+  color: {theme["kp_fg"]};
   font-family: Arial, "Segoe UI", sans-serif;
   font-size: 8.6pt;
   font-weight: 700;
@@ -455,7 +464,7 @@ def _render_merged_native_table_html(
     eq_vi_map: dict[str, str],
     unit_dir: Path,
     tbl_anchor_id: str | None,
-    max_ref_num: int,
+    valid_ref_nums: set[int],
     srgb_cache_dir: Path,
 ) -> tuple[str, int]:
     """Merges a primary native table + consecutive ``is_continuation`` parts into ONE repeating-thead table."""
@@ -516,7 +525,7 @@ def _render_merged_native_table_html(
             raw, eq_vi_map, unit_dir, for_epub=False, srgb_cache_dir=srgb_cache_dir
         )
         eq_used += n_eq
-        s = linkify_citations(s, max_ref_num)
+        s = linkify_citations(s, valid_ref_nums)
         s = style_multimedia_pills(s)
         return s
 
@@ -604,7 +613,6 @@ def _assemble_reflow_html(
     eq_vi_map = ir["eq_vi_map"]
     tier1_rendered = ir["tier1_rendered"]
     references_en = ir["references_en"]
-    max_ref_num = max((int(r["num"]) for r in references_en), default=len(references_en))
 
     unit_kind, unit_num = parse_unit_slug(slug)
     title_vi = ir["title_vi"]
@@ -641,8 +649,8 @@ def _assemble_reflow_html(
             for bnum in raw_ex["kp_badges"]:
                 body_kp_nums.add(int(bnum))
 
-    # Pre-scan anchors for sections, figures, and tables
-    used_ids: set[str] = {"ch-top", "refs-top", "kp-box-top"}
+    # Pre-scan anchors for sections, figures, tables, and deduplicated references
+    used_ids: set[str] = {"ch-top", "refs-top"}
 
     def unique_id(base: str) -> str:
         cand = re.sub(r"[^a-zA-Z0-9_-]+", "-", base).strip("-") or "anchor"
@@ -653,6 +661,8 @@ def _assemble_reflow_html(
             k += 1
         used_ids.add(res)
         return res
+
+    ref_items, valid_ref_nums = prepare_reference_anchors(references_en, used_ids)
 
     toc_entries: list[tuple[int, str, str]] = [(1, full_title, "ch-top")]
     fig_id_map: dict[str, str] = {}
@@ -693,7 +703,7 @@ def _assemble_reflow_html(
             s, eq_vi_map, unit_dir, for_epub=False, srgb_cache_dir=srgb_cache_dir
         )
         eq_vi_count += n_eq
-        s = linkify_citations(s, max_ref_num)
+        s = linkify_citations(s, valid_ref_nums)
         s = linkify_xrefs(s, fig_id_map, tbl_id_map, unit_slug=slug, for_epub=False)
         s = style_multimedia_pills(s)
         return s
@@ -725,6 +735,8 @@ def _assemble_reflow_html(
     in_ul = False
     rendered_uids: set[str] = set()
     seen_kp_body_ids: set[int] = set()
+    seen_kp_box_ids: set[int] = set()
+    kp_toc_insert_pos = 1
 
     def close_ul() -> None:
         nonlocal in_ul
@@ -755,8 +767,10 @@ def _assemble_reflow_html(
             ctitle = str(cont.get("title_vi") or _CALLOUT_TITLES_VI.get(ckind) or cont.get("title_en") or "Ghi chú")
             m_uids = cont["unit_uids"]
             if ckind == "key_points":
-                toc_entries.insert(1, (2, ctitle, "kp-box-top"))
-                body_parts.append('<div class="kp-box" id="kp-box-top">')
+                kp_box_id = unique_id("kp-box-top")
+                toc_entries.insert(kp_toc_insert_pos, (2, ctitle, kp_box_id))
+                kp_toc_insert_pos += 1
+                body_parts.append(f'<div class="kp-box" id="{kp_box_id}">')
                 body_parts.append(f'  <div class="kp-box-hdr">{html.escape(ctitle)}</div>')
                 body_parts.append('  <div class="kp-box-body">')
                 for k_i, muid in enumerate(m_uids, start=1):
@@ -764,10 +778,12 @@ def _assemble_reflow_html(
                     raw_ex = mu.get("raw_extra") if isinstance(mu.get("raw_extra"), dict) else {}
                     kp_num = int(raw_ex.get("kp_num") or k_i)
                     kp_html = _fmt_inline(str(mu.get("vi") or mu.get("en") or ""))
+                    id_box = f' id="kp-box-{kp_num}"' if kp_num not in seen_kp_box_ids else ""
+                    seen_kp_box_ids.add(kp_num)
                     if theme["gutter_badges"] and kp_num in body_kp_nums:
-                        badge = f'<a class="kp-num-pill" id="kp-box-{kp_num}" href="#kp-body-{kp_num}">{kp_num}</a>'
+                        badge = f'<a class="kp-num-pill"{id_box} href="#kp-body-{kp_num}">{kp_num}</a>'
                     else:
-                        badge = f'<span class="kp-num-pill" id="kp-box-{kp_num}">{kp_num}</span>'
+                        badge = f'<span class="kp-num-pill"{id_box}>{kp_num}</span>'
                     body_parts.append(f'    <div class="kp-row">{badge}<div class="kp-text">{kp_html}</div></div>')
                     rendered_uids.add(muid)
                 body_parts.append('  </div>')
@@ -848,7 +864,7 @@ def _assemble_reflow_html(
                     eq_vi_map,
                     unit_dir,
                     anchor_id,
-                    max_ref_num,
+                    valid_ref_nums,
                     srgb_cache_dir,
                 )
                 eq_vi_count += n_eq
@@ -953,14 +969,16 @@ def _assemble_reflow_html(
             p_cls = "body-p"
             if isinstance(kp_badges, list) and kp_badges:
                 p_cls += " has-kp"
+                badges_inner: list[str] = []
                 for bnum_raw in kp_badges:
                     bnum = int(bnum_raw)
                     id_b = f' id="kp-body-{bnum}"' if bnum not in seen_kp_body_ids else ""
                     seen_kp_body_ids.add(bnum)
                     if bnum in box_kp_nums:
-                        badge_html += f'<a class="margin-kp"{id_b} href="#kp-box-{bnum}">{bnum}</a>'
+                        badges_inner.append(f'<a class="margin-kp"{id_b} href="#kp-box-{bnum}">{bnum}</a>')
                     else:
-                        badge_html += f'<span class="margin-kp"{id_b}>{bnum}</span>'
+                        badges_inner.append(f'<span class="margin-kp"{id_b}>{bnum}</span>')
+                badge_html = f'<span class="margin-kp-stack">{"".join(badges_inner)}</span>'
             body_parts.append(f'<p class="{p_cls}">{badge_html}{p_html}</p>')
         rendered_uids.add(uid)
         idx += 1
@@ -968,12 +986,12 @@ def _assemble_reflow_html(
     close_ul()
 
     # Trailing Verbatim English REFERENCES (9pt hanging indent)
-    if references_en:
+    if ref_items:
         toc_entries.append((2, "References (Tài liệu tham khảo)", "refs-top"))
         body_parts.append('<div class="ref-section" id="refs-top">')
         body_parts.append('  <h2 class="ref-hdr">REFERENCES</h2>')
-        for r in references_en:
-            body_parts.append(f'  <p class="ref-item" id="ref-{r["num"]}">{html.escape(r["text_en"])}</p>')
+        for ref_aid, ref_txt in ref_items:
+            body_parts.append(f'  <p class="ref-item" id="{ref_aid}">{html.escape(ref_txt)}</p>')
         body_parts.append("</div>")
 
     full_html = (

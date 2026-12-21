@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 from functools import lru_cache
+import hashlib
 import html
 import importlib.util
 import io
@@ -164,6 +165,22 @@ def _tint_hex(hex_color: str, mix: float = 0.88) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def contrast_text_hex(bg_hex: str) -> str:
+    """Returns '#161616' on light backgrounds and '#ffffff' on dark backgrounds via relative luminance."""
+    s = (bg_hex or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        return "#ffffff"
+    try:
+        rgb = [int(s[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    except ValueError:
+        return "#ffffff"
+    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return "#161616" if lum > 0.30 else "#ffffff"
+
+
 def extract_theme_colors(profile: dict[str, Any]) -> dict[str, Any]:
     """Derives cohesive theme colors & typography tokens from a resolved book profile."""
     palette = profile.get("palette") or {}
@@ -173,6 +190,7 @@ def extract_theme_colors(profile: dict[str, Any]) -> dict[str, Any]:
     tint = str(palette.get("clinical_pearls_bg") or palette.get("callout_bg") or _tint_hex(primary, 0.90))
     kp_bg = str(palette.get("key_points_bg") or _tint_hex(primary, 0.92))
     kp_hdr = str(palette.get("key_points_header") or primary)
+    kp_fg = contrast_text_hex(kp_hdr)
     tbl_hdr = str(palette.get("table_header") or primary)
     tbl_bg = str(palette.get("table_body_bg") or "#F7F9FC")
     accent = str(palette.get("accent_red") or palette.get("accent_teal") or dark)
@@ -183,6 +201,7 @@ def extract_theme_colors(profile: dict[str, Any]) -> dict[str, Any]:
         "accent": accent,
         "kp_bg": kp_bg,
         "kp_hdr": kp_hdr,
+        "kp_fg": kp_fg,
         "tbl_hdr": tbl_hdr,
         "tbl_bg": tbl_bg,
         "font_family": str(reflow_theme.get("font_family") or "Times New Roman"),
@@ -373,10 +392,41 @@ def style_multimedia_pills(html_str: str) -> str:
     return "".join(parts)
 
 
-def linkify_citations(html_str: str, max_ref_num: int) -> str:
-    """Converts pure numeric citation superscripts ``<sup>1,2</sup>`` into ``#ref-1`` anchors."""
-    if max_ref_num <= 0:
-        return html_str
+def prepare_reference_anchors(
+    references_en: list[dict[str, Any]],
+    used_ids: set[str],
+) -> tuple[list[tuple[str, str]], set[int]]:
+    """Assigns deduplicated ``ref-N`` IDs and returns the exact set of linkable ref numbers."""
+    items: list[tuple[str, str]] = []
+    valid_ref_nums: set[int] = set()
+    for r in references_en:
+        num = int(r["num"])
+        base_id = f"ref-{num}"
+        if base_id not in used_ids:
+            aid = base_id
+            used_ids.add(aid)
+            valid_ref_nums.add(num)
+        else:
+            k = 2
+            aid = f"{base_id}-{k}"
+            while aid in used_ids:
+                k += 1
+                aid = f"{base_id}-{k}"
+            used_ids.add(aid)
+        items.append((aid, str(r["text_en"])))
+    return items, valid_ref_nums
+
+
+def linkify_citations(html_str: str, valid_ref_nums: set[int] | frozenset[int] | int) -> str:
+    """Converts pure numeric citation superscripts ``<sup>1,2</sup>`` into ``#ref-1`` anchors only when valid."""
+    if isinstance(valid_ref_nums, int):
+        if valid_ref_nums <= 0:
+            return html_str
+        valid_set: set[int] | frozenset[int] = set(range(1, valid_ref_nums + 1))
+    else:
+        valid_set = valid_ref_nums
+        if not valid_set:
+            return html_str
 
     def _rep_sup(m: re.Match[str]) -> str:
         plain_in = m.group(1).strip()
@@ -386,7 +436,7 @@ def linkify_citations(html_str: str, max_ref_num: int) -> str:
         if not m_first:
             return m.group(0)
         n = int(m_first.group(1))
-        if not (1 <= n <= max_ref_num):
+        if n not in valid_set:
             return m.group(0)
         return f'<sup><a class="cite-lk" href="#ref-{n}">{plain_in}</a></sup>'
 
@@ -440,15 +490,15 @@ def linkify_xrefs(
 
 
 def ensure_srgb_image_file(src_path: Path, cache_dir: Path) -> Path:
-    """Returns an sRGB 3-channel PNG path if ``src_path`` is CMYK or non-sRGB; never mutates ``src_path``."""
+    """Returns a collision-free sRGB 3-channel PNG path if ``src_path`` is CMYK or non-sRGB; never mutates ``src_path``."""
     with Image.open(src_path) as im:
         if im.mode == "RGB" and src_path.suffix.lower() in (".png", ".jpg", ".jpeg"):
             return src_path
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(str(src_path.resolve()).encode("utf-8")).hexdigest()[:12]
+        out_dir = cache_dir / digest
+        out_dir.mkdir(parents=True, exist_ok=True)
         # Preserve _vi.png suffix for Tier-1 images so build_lite_epub keeps crisp PNG
-        stem = src_path.stem
-        out_name = f"{stem}.png"
-        out_p = cache_dir / out_name
+        out_p = out_dir / f"{src_path.stem}.png"
         if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             bg = Image.new("RGB", im.size, (255, 255, 255))
             im_rgba = im.convert("RGBA")
