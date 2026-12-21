@@ -449,4 +449,214 @@ describe("DashboardScreen", () => {
       screen.getByRole("button", { name: "Tier-1 Editor" }).getAttribute("aria-current")
     ).toBe("page");
   });
+
+  it("clears stale units immediately on book switch and prevents background mergeBook or other-book WorkspaceEvent from overwriting selected units", async () => {
+    const harness = createMockApiHarness();
+    const { api } = harness;
+
+    let rejectSecondBookUnits: ((reason?: unknown) => void) | null = null;
+    let resolveMergeHadzic: ((value: Record<string, unknown>) => void) | null = null;
+    let secondBookCallCount = 0;
+
+    vi.mocked(api.listUnits).mockImplementation((bookId: string) => {
+      if (bookId === "hadzic_3rd") {
+        return Promise.resolve(createMockUnits());
+      }
+      secondBookCallCount += 1;
+      if (secondBookCallCount === 1) {
+        return new Promise<UnitRow[]>((_resolve, reject) => {
+          rejectSecondBookUnits = reject;
+        });
+      }
+      return Promise.resolve([
+        {
+          book_id: "miller_basics_8e",
+          slug: "mb_ch01",
+          title_en: "Basics Chapter 1",
+          title_vi: "Cơ sở gây mê chương 1",
+          status: "done",
+          batches_total: 2,
+          batches_vi: 2,
+          qa_errors: 0,
+          qa_warnings: 0,
+          tier1_count: 1,
+          has_1to1: false,
+          has_reflow: true,
+          has_epub: true,
+        },
+      ]);
+    });
+
+    vi.mocked(api.mergeBook).mockImplementation(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveMergeHadzic = resolve;
+        })
+    );
+
+    render(
+      <DashboardScreen api={api} onOpenWorkbench={vi.fn()} onOpenTier1={vi.fn()} />
+    );
+
+    const sidebar = await screen.findByRole("complementary", { name: /Danh sách sách/i });
+    expect(await screen.findByText("ch02")).toBeTruthy();
+
+    // Start background mergeBook on hadzic_3rd before switching away
+    fireEvent.click(screen.getByRole("button", { name: /Ghép sách/i }));
+    expect(api.mergeBook).toHaveBeenCalledWith("hadzic_3rd");
+
+    // Switch to miller_basics_8e while listUnits("miller_basics_8e") is still pending
+    fireEvent.click(within(sidebar).getByRole("button", { name: /miller_basics_8e/i }));
+
+    // Stale hadzic_3rd units must clear immediately so no mismatched (miller_basics_8e, ch02) action is possible
+    expect(screen.queryByText("ch02")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Soi & Sửa ch02/i })).toBeNull();
+    expect(screen.getByText(/Đang tải danh sách chương/i)).toBeTruthy();
+
+    // If listUnits rejects, stale units stay cleared and error alert is displayed
+    await act(async () => {
+      rejectSecondBookUnits?.(new Error("DB read failed for miller_basics_8e"));
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("DB read failed for miller_basics_8e");
+    expect(screen.queryByText("ch02")).toBeNull();
+
+    // Switch back to hadzic_3rd, then switch to miller_basics_8e (succeeds with mb_ch01)
+    fireEvent.click(within(sidebar).getByRole("button", { name: /hadzic_3rd/i }));
+    expect(await screen.findByText("ch02")).toBeTruthy();
+    fireEvent.click(within(sidebar).getByRole("button", { name: /miller_basics_8e/i }));
+    expect(await screen.findByText("mb_ch01")).toBeTruthy();
+
+    const listUnitsCallsBeforeBgEvents = vi.mocked(api.listUnits).mock.calls.length;
+
+    // Resolving background mergeBook("hadzic_3rd") must NOT refresh or overwrite miller_basics_8e units
+    await act(async () => {
+      resolveMergeHadzic?.({ status: "ok", book_id: "hadzic_3rd" });
+    });
+    expect(vi.mocked(api.listUnits).mock.calls.length).toBe(listUnitsCallsBeforeBgEvents);
+    expect(screen.getByText("mb_ch01")).toBeTruthy();
+    expect(screen.queryByText("ch02")).toBeNull();
+
+    // Non-selected-book WorkspaceEvent logs entry but must NOT call listUnits or overwrite selected book
+    act(() => {
+      harness.emitWorkspaceEvent({
+        BatchViUpdated: {
+          book_id: "hadzic_3rd",
+          slug: "ch02",
+          path: "books/hadzic_3rd/output/ch02/batches/batch_09_vi.json",
+        },
+      });
+    });
+    expect(await screen.findByText(/batch_09_vi\.json/)).toBeTruthy();
+    expect(vi.mocked(api.listUnits).mock.calls.length).toBe(listUnitsCallsBeforeBgEvents);
+    expect(screen.getByText("mb_ch01")).toBeTruthy();
+    expect(screen.queryByText("ch02")).toBeNull();
+  });
+
+  it("does not re-run AntigravityModal dialog lifecycle when live job-progress events re-render DashboardScreen", async () => {
+    const harness = createMockApiHarness();
+    const { api } = harness;
+
+    const origShowModal = Object.getOwnPropertyDescriptor(
+      HTMLDialogElement.prototype,
+      "showModal"
+    );
+    const origClose = Object.getOwnPropertyDescriptor(
+      HTMLDialogElement.prototype,
+      "close"
+    );
+
+    const showModalSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.setAttribute("open", "");
+    });
+    const closeSpy = vi.fn(function (this: HTMLDialogElement) {
+      this.removeAttribute("open");
+    });
+
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      value: showModalSpy,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, "close", {
+      value: closeSpy,
+      configurable: true,
+      writable: true,
+    });
+
+    const addListenerSpy = vi.spyOn(HTMLDialogElement.prototype, "addEventListener");
+    const removeListenerSpy = vi.spyOn(HTMLDialogElement.prototype, "removeEventListener");
+
+    try {
+      render(
+        <DashboardScreen api={api} onOpenWorkbench={vi.fn()} onOpenTier1={vi.fn()} />
+      );
+
+      expect(await screen.findByText("ch02")).toBeTruthy();
+      await waitFor(() => {
+        expect(api.onJobProgress).toHaveBeenCalledTimes(1);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /Xuất Workflow/i }));
+      expect(await screen.findByText(/Model="inherit"/)).toBeTruthy();
+
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+      const pointerDownAddsBefore = addListenerSpy.mock.calls.filter(
+        ([type]) => type === "pointerdown"
+      ).length;
+      const pointerDownRemovalsBefore = removeListenerSpy.mock.calls.filter(
+        ([type]) => type === "pointerdown"
+      ).length;
+      expect(pointerDownAddsBefore).toBe(1);
+      expect(pointerDownRemovalsBefore).toBe(0);
+
+      // Emit multiple live job-progress updates causing DashboardScreen re-renders while modal is open
+      act(() => {
+        harness.emitJobProgress({
+          job_id: "job-live-1",
+          pct: 25,
+          stage: "build_unit",
+          message: "Đang dựng trang 1/4",
+        });
+      });
+      act(() => {
+        harness.emitJobProgress({
+          job_id: "job-live-1",
+          pct: 75,
+          stage: "build_unit",
+          message: "Đang dựng trang 3/4",
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("75");
+      });
+      expect(screen.getAllByText(/Đang dựng trang 3\/4/).length).toBeGreaterThan(0);
+
+      // Dialog lifecycle must NOT have torn down or re-run showModal / listeners
+      expect(showModalSpy).toHaveBeenCalledTimes(1);
+      expect(
+        addListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length
+      ).toBe(1);
+      expect(
+        removeListenerSpy.mock.calls.filter(([type]) => type === "pointerdown").length
+      ).toBe(0);
+
+      // Dismissing still cleanly closes the dialog
+      fireEvent.click(screen.getByRole("button", { name: "Đóng" }));
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      if (origShowModal) {
+        Object.defineProperty(HTMLDialogElement.prototype, "showModal", origShowModal);
+      } else {
+        delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>).showModal;
+      }
+      if (origClose) {
+        Object.defineProperty(HTMLDialogElement.prototype, "close", origClose);
+      } else {
+        delete (HTMLDialogElement.prototype as unknown as Record<string, unknown>).close;
+      }
+    }
+  });
 });

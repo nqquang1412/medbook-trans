@@ -157,16 +157,34 @@ export function DashboardScreen({
       setLoadingUnits(true);
       try {
         const rows = await api.listUnits(bookId);
-        if (!mountedRef.current || unitsReqSeqRef.current !== seq) return;
+        if (
+          !mountedRef.current ||
+          unitsReqSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
         setUnits(rows);
       } catch (err) {
-        if (!mountedRef.current || unitsReqSeqRef.current !== seq) return;
+        if (
+          !mountedRef.current ||
+          unitsReqSeqRef.current !== seq ||
+          selectedBookIdRef.current !== bookId
+        ) {
+          return;
+        }
         const msg =
-          err instanceof Error ? err.message : `Không thể tải danh sách chương cho ${bookId}.`;
+          err instanceof Error
+            ? err.message
+            : `Không thể tải danh sách chương cho ${bookId}.`;
         setErrorMessage(msg);
         appendLog("System", "error", `Lỗi tải chương (${bookId})`, msg);
       } finally {
-        if (mountedRef.current && unitsReqSeqRef.current === seq) {
+        if (
+          mountedRef.current &&
+          unitsReqSeqRef.current === seq &&
+          selectedBookIdRef.current === bookId
+        ) {
           setLoadingUnits(false);
         }
       }
@@ -183,7 +201,8 @@ export function DashboardScreen({
         if (!mountedRef.current) return;
         setBooks(rows);
 
-        const currentTarget = preferredBookId ?? selectedBookIdRef.current;
+        const prevBookId = selectedBookIdRef.current;
+        const currentTarget = preferredBookId ?? prevBookId;
         const nextBookId =
           currentTarget && rows.some((b) => b.book_id === currentTarget)
             ? currentTarget
@@ -193,6 +212,9 @@ export function DashboardScreen({
         selectedBookIdRef.current = nextBookId;
 
         if (nextBookId) {
+          if (prevBookId && prevBookId !== nextBookId) {
+            setUnits([]);
+          }
           await loadUnitsForBook(nextBookId);
         } else {
           setUnits([]);
@@ -322,9 +344,14 @@ export function DashboardScreen({
     if (bookId === selectedBookId) return;
     setSelectedBookId(bookId);
     selectedBookIdRef.current = bookId;
+    setUnits([]);
     setErrorMessage(null);
     void loadUnitsForBook(bookId);
   };
+
+  const handleCloseWorkflowModal = useCallback(() => {
+    setWorkflowModalOpen(false);
+  }, []);
 
   const handleScanBooks = async () => {
     setScanning(true);
@@ -350,17 +377,22 @@ export function DashboardScreen({
 
   const handleMergeBook = async () => {
     if (!selectedBookId) return;
+    const targetBookId = selectedBookId;
     setMerging(true);
     setErrorMessage(null);
     try {
-      await api.mergeBook(selectedBookId);
-      appendLog("Worker", "success", `Ghép sách hoàn tất: ${selectedBookId}`);
-      await loadUnitsForBook(selectedBookId);
+      await api.mergeBook(targetBookId);
+      appendLog("Worker", "success", `Ghép sách hoàn tất: ${targetBookId}`);
+      if (selectedBookIdRef.current === targetBookId) {
+        await loadUnitsForBook(targetBookId);
+      }
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : `Ghép sách ${selectedBookId} thất bại.`;
-      setErrorMessage(msg);
-      appendLog("Worker", "error", `Lỗi ghép sách (${selectedBookId})`, msg);
+        err instanceof Error ? err.message : `Ghép sách ${targetBookId} thất bại.`;
+      if (selectedBookIdRef.current === targetBookId) {
+        setErrorMessage(msg);
+      }
+      appendLog("Worker", "error", `Lỗi ghép sách (${targetBookId})`, msg);
     } finally {
       if (mountedRef.current) {
         setMerging(false);
@@ -721,9 +753,12 @@ export function DashboardScreen({
                             type="button"
                             className="btn-row-action"
                             aria-label={`Soi & Sửa ${unit.slug}`}
-                            onClick={() =>
-                              selectedBook && onOpenWorkbench(selectedBook.book_id, unit.slug)
-                            }
+                            onClick={() => {
+                              const targetBookId = unit.book_id || selectedBook?.book_id;
+                              if (targetBookId) {
+                                onOpenWorkbench(targetBookId, unit.slug);
+                              }
+                            }}
                           >
                             Soi &amp; Sửa
                           </button>
@@ -731,9 +766,12 @@ export function DashboardScreen({
                             type="button"
                             className="btn-row-action btn-row-action--subtle"
                             aria-label={`Hình T1 ${unit.slug}`}
-                            onClick={() =>
-                              selectedBook && onOpenTier1(selectedBook.book_id, unit.slug)
-                            }
+                            onClick={() => {
+                              const targetBookId = unit.book_id || selectedBook?.book_id;
+                              if (targetBookId) {
+                                onOpenTier1(targetBookId, unit.slug);
+                              }
+                            }}
                           >
                             Hình T1
                           </button>
@@ -857,7 +895,7 @@ export function DashboardScreen({
         bookId={selectedBook?.book_id ?? ""}
         availableSlugs={availableSlugs}
         api={api}
-        onClose={() => setWorkflowModalOpen(false)}
+        onClose={handleCloseWorkflowModal}
       />
     </div>
   );

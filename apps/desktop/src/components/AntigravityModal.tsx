@@ -28,6 +28,11 @@ export function AntigravityModal({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const requestSeqRef = useRef(0);
   const closingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const [concurrency, setConcurrency] = useState<number>(DEFAULT_CONCURRENCY);
   const [lptOrder, setLptOrder] = useState<boolean>(true);
@@ -47,8 +52,8 @@ export function AntigravityModal({
       el.returnValue = "";
       el.close();
     }
-    onClose();
-  }, [onClose]);
+    onCloseRef.current();
+  }, []);
 
   const generatePack = useCallback(
     async (spec: AntigravityJobSpec) => {
@@ -130,7 +135,7 @@ export function AntigravityModal({
       dialog.removeEventListener("pointerdown", onPointerDown);
       dialog.removeEventListener("pointerup", onPointerUp);
     };
-  }, [open, handleDismiss]);
+  }, [open]);
 
   // Reset form and automatically generate launch pack whenever modal opens for a book.
   useEffect(() => {
