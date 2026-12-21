@@ -1629,3 +1629,211 @@ def test_worker_split_book_only_slugs_and_qa_snapshot_rpc(tmp_path: Path):
             proc.stderr.close()
 
 
+def test_worker_handles_migrate_legacy_book_and_verify_golden_diff(tmp_path: Path):
+    book_dir = tmp_path / "books" / "mgh_10th"
+    raw_dir = book_dir / "raw"
+    leg_unit = book_dir / "output" / "ch01"
+    (leg_unit / "batches").mkdir(parents=True, exist_ok=True)
+    (leg_unit / "assets").mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create 1-page raw chapter PDF for core build_unit / merge_book pass-through
+    raw_pdf = raw_dir / "ch01.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page(width=595.0, height=841.9)
+        p.insert_text((56, 76), "Chapter 1. Pharmacology", fontsize=14.0, fontname="hebo")
+        p.insert_text((56, 130), "Administer propofol 2 mg/kg IV to the patient.", fontsize=10.5, fontname="helv")
+        doc.save(raw_pdf)
+
+    (raw_dir / "book_toc.json").write_text(
+        json.dumps(
+            {
+                "book_id": "mgh_10th",
+                "title_en": "MGH 10th Demo",
+                "title_vi": "MGH 10 Demo",
+                "parts": [],
+                "units": [
+                    {
+                        "slug": "ch01",
+                        "kind": "chapter",
+                        "title_en": "Chapter 1. Pharmacology",
+                        "title_vi": "Chương 1. Dược lý học",
+                        "start_p1": 1,
+                        "end_p1": 1,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (leg_unit / "layout_manifest.json").write_text(
+        json.dumps(
+            {
+                "slug": "ch01",
+                "total_pages": 1,
+                "pages": [
+                    {
+                        "page_no": 1,
+                        "width": 595.0,
+                        "height": 841.9,
+                        "elements": [
+                            {"uid": "u1", "kind": "chapter_title", "bbox": [50, 56, 400, 90]},
+                            {"uid": "u2", "kind": "p", "bbox": [50, 110, 500, 160]},
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    en_units = [
+        {"uid": "u1", "kind": "chapter_title", "page_no": 1, "bbox": [50, 56, 400, 90], "en": "Chapter 1. Pharmacology"},
+        {
+            "uid": "u2",
+            "kind": "p",
+            "page_no": 1,
+            "bbox": [50, 110, 500, 160],
+            "en": "Administer propofol 2 mg/kg IV to the patient.",
+        },
+    ]
+    vi_units = [
+        {**en_units[0], "vi": "Chương 1. Dược lý học"},
+        {**en_units[1], "vi": "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân."},
+    ]
+    (leg_unit / "batches" / "batch_01_en.json").write_text(
+        json.dumps({"slug": "ch01", "batch": 1, "pages": [1], "units": en_units}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (leg_unit / "batches" / "batch_01_vi.json").write_text(
+        json.dumps({"slug": "ch01", "batch": 1, "pages": [1], "units": vi_units}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    Image.new("RGB", (64, 48), color=(230, 240, 250)).save(leg_unit / "assets" / "fig_01_vi.png", format="PNG")
+
+    out_migrated = book_dir / "output_migrated"
+    preview_dir = tmp_path / "preview_cache" / "golden" / "mgh_10th"
+
+    proc = _spawn_worker_proc()
+    try:
+        # 1. migrate_legacy_book RPC
+        mig, mig_prog = _rpc_roundtrip(
+            proc,
+            "r_mig",
+            "migrate_legacy_book",
+            {
+                "book_dir": str(book_dir),
+                "out_migrated_dir": str(out_migrated),
+                "unit_slugs": ["ch01"],
+            },
+        )
+        assert mig["type"] == "response"
+        assert mig["result"]["uid_parity_ok"] is True
+        assert mig["result"]["vi_text_diffs"] == 0
+        assert len(mig_prog) >= 2
+        staged_profile = out_migrated / "book_profile.staged.json"
+        assert staged_profile.is_file()
+        assert not (book_dir / "book_profile.json").exists()
+
+        # 2. build_unit with explicit output_dir writes strictly inside output_migrated/ch01
+        bld, _ = _rpc_roundtrip(
+            proc,
+            "r_bld_mig",
+            "build_unit",
+            {
+                "mode": "core",
+                "book_dir": str(book_dir),
+                "output_dir": str(out_migrated),
+                "profile_path": str(staged_profile),
+                "slug": "ch01",
+                "variants": ["pdf_1to1", "epub3", "epub3_lite"],
+            },
+        )
+        assert bld["type"] == "response"
+        assert bld["result"]["status"] == "PASS"
+        assert (out_migrated / "ch01" / "ch01_PDF_1to1.pdf").is_file()
+        assert (out_migrated / "ch01" / "ch01_Reader.epub").is_file()
+        assert (out_migrated / "ch01" / "ch01_Reader_Lite.epub").is_file()
+        assert not (leg_unit / "ch01_PDF_1to1.pdf").exists()
+
+        # Copy built baseline into legacy output for parity comparison
+        for fname in ("ch01_PDF_1to1.pdf", "ch01_Reader.epub", "ch01_Reader_Lite.epub"):
+            (leg_unit / fname).write_bytes((out_migrated / "ch01" / fname).read_bytes())
+
+        # 3. merge_book with explicit output_dir writes strictly inside output_migrated/
+        mrg, _ = _rpc_roundtrip(
+            proc,
+            "r_mrg_mig",
+            "merge_book",
+            {
+                "book_dir": str(book_dir),
+                "output_dir": str(out_migrated),
+                "profile_path": str(staged_profile),
+                "variants": ["pdf_1to1", "epub3", "epub3_lite"],
+                "audit": True,
+            },
+        )
+        assert mrg["type"] == "response"
+        assert mrg["result"]["audit_pass"] is True
+        assert Path(mrg["result"]["output_dir"]).resolve() == out_migrated.resolve()
+        assert (out_migrated / "mgh_10th_VI_FullBook_1to1.pdf").is_file()
+        assert not (book_dir / "output" / "mgh_10th_VI_FullBook_1to1.pdf").exists()
+
+        # 4. verify_golden_diff RPC
+        aud, aud_prog = _rpc_roundtrip(
+            proc,
+            "r_gold",
+            "verify_golden_diff",
+            {
+                "book_id": "mgh_10th",
+                "old_dir": str(book_dir / "output"),
+                "new_dir": str(out_migrated),
+                "sample_pages": 3,
+                "preview_out_dir": str(preview_dir),
+                "unit_slugs": ["ch01"],
+            },
+        )
+        assert aud["type"] == "response"
+        assert aud["result"]["pass"] is True
+        assert len(aud["result"]["approval_hash"]) == 64
+        assert aud["result"]["uid_parity"]["pass"] is True
+        assert aud["result"]["qa_gate"]["pass"] is True
+        assert aud["result"]["assets_parity"]["pass"] is True
+        assert len(aud["result"]["sample_previews"]) == 1
+        assert Path(aud["result"]["sample_previews"][0]["old_png"]).is_file()
+        assert len(aud_prog) >= 2
+
+        # 5. Path traversal / UNC rejection across new RPC params and output_dir
+        bad_unc = r"\\server\share\evil"
+        bad_trav = str(tmp_path / "safe" / ".." / "escape")
+        for idx, (method, params) in enumerate(
+            [
+                ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": bad_unc, "new_dir": str(out_migrated)}),
+                ("verify_golden_diff", {"book_id": "mgh_10th", "old_dir": str(book_dir / "output"), "new_dir": bad_trav}),
+                ("build_unit", {"mode": "core", "book_dir": str(book_dir), "output_dir": bad_unc, "profile_path": str(staged_profile), "slug": "ch01", "variants": ["pdf_1to1"]}),
+                ("merge_book", {"book_dir": str(book_dir), "output_dir": bad_trav, "profile_path": str(staged_profile), "variants": ["pdf_1to1"]}),
+                ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": bad_unc}),
+            ]
+        ):
+            err_resp, _ = _rpc_roundtrip(proc, f"r_bad_{idx}", method, params)
+            assert err_resp["type"] == "error", f"Expected error for {method} with {params}"
+            assert err_resp["code"] == -32602
+
+        sd, _ = _rpc_roundtrip(proc, "r_sd_p3", "shutdown", {})
+        assert sd["type"] == "response"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+

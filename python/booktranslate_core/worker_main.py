@@ -552,6 +552,69 @@ def _handle_test_qa_sample(ctx: JobContext, params: dict[str, Any]) -> dict[str,
     return result
 
 
+def _optional_str_list(params: dict[str, Any], key: str) -> list[str] | None:
+    raw = params.get(key)
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, list)
+        or not all(isinstance(item, str) and item.strip() for item in raw)
+    ):
+        raise RpcError(
+            ERR_INVALID_PARAMS,
+            f"Parameter '{key}' must be a list of non-empty strings",
+        )
+    return [item.strip() for item in raw]
+
+
+def _optional_safe_dir(params: dict[str, Any], key: str) -> Path | None:
+    raw = params.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise RpcError(ERR_INVALID_PARAMS, f"Parameter '{key}' must be a non-empty string")
+    from booktranslate_core.golden_audit import _validate_safe_path_str
+
+    try:
+        return Path(_validate_safe_path_str(raw.strip(), key))
+    except ValueError as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+
+def _resolve_optional_profile(
+    params: dict[str, Any],
+    *,
+    book_id: str | None = None,
+    book_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    raw_profile = params.get("profile")
+    if raw_profile is not None:
+        if not isinstance(raw_profile, dict):
+            raise RpcError(ERR_INVALID_PARAMS, "Parameter 'profile' must be a JSON object")
+        return raw_profile
+
+    raw_path = params.get("profile_path")
+    if raw_path is not None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise RpcError(ERR_INVALID_PARAMS, "Parameter 'profile_path' must be a non-empty string")
+        from booktranslate_core.models import load_profile
+
+        try:
+            return load_profile(Path(raw_path.strip()))
+        except Exception as exc:
+            raise RpcError(ERR_INVALID_PARAMS, f"Failed to load profile_path: {exc}") from exc
+
+    if book_id is not None:
+        from booktranslate_core.legacy_profiles import (
+            LEGACY_BOOK_DELIVERABLES,
+            build_legacy_book_profile,
+        )
+
+        if book_id in LEGACY_BOOK_DELIVERABLES:
+            return build_legacy_book_profile(book_id, book_dir=book_dir)
+    return None
+
+
 def _handle_build_unit(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
     raw_mode = params.get("mode")
     if raw_mode is None or raw_mode == "auto":
@@ -577,7 +640,11 @@ def _handle_build_unit(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
         if not isinstance(variants, list) or not all(isinstance(v, str) for v in variants):
             raise RpcError(ERR_INVALID_PARAMS, "Parameter 'variants' must be a list of strings")
 
+    output_dir = _optional_safe_dir(params, "output_dir")
+
     if mode == "legacy_bridge":
+        if output_dir is not None:
+            raise RpcError(ERR_INVALID_PARAMS, "Parameter 'output_dir' is only supported in 'core' mode")
         book_dir = _resolve_book_dir(params, required=True)
         assert book_dir is not None
         from booktranslate_core.legacy_bridge import rebuild_legacy_unit
@@ -603,6 +670,10 @@ def _handle_build_unit(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
     raw_unit_dir = params.get("unit_dir")
     if isinstance(raw_unit_dir, str) and raw_unit_dir.strip():
         unit_dir = Path(raw_unit_dir.strip())
+    elif output_dir is not None:
+        if slug in (".", "..") or any(ch in slug for ch in ("/", "\\", ":", "\x00")):
+            raise RpcError(ERR_INVALID_PARAMS, f"Invalid unit slug: {slug!r}")
+        unit_dir = output_dir / slug
     elif book_dir is not None:
         unit_dir = book_dir / "output" / slug
     else:
@@ -702,18 +773,116 @@ def _handle_merge_book(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
     if not isinstance(audit, bool):
         raise RpcError(ERR_INVALID_PARAMS, "Parameter 'audit' must be a boolean")
 
+    output_dir = _optional_safe_dir(params, "output_dir")
+
     ctx.check_cancelled()
     ctx.progress(10.0, "merge_book", f"Đang ghép sách tổng {book_dir.name}...")
     import jsonschema
     from booktranslate_core.merge_book import merge_full_book
 
     try:
-        result = merge_full_book(book_dir, profile, variants=variants, audit=audit)
+        result = merge_full_book(
+            book_dir,
+            profile,
+            variants=variants,
+            audit=audit,
+            output_dir=output_dir,
+        )
     except (FileNotFoundError, ValueError, jsonschema.ValidationError) as exc:
         raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 
     ctx.check_cancelled()
     ctx.progress(100.0, "merge_book", f"Hoàn tất ghép {result.get('units_merged', 0)} đơn vị")
+    return result
+
+
+def _handle_migrate_legacy_book(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
+    book_dir = _resolve_book_dir(params, required=True)
+    assert book_dir is not None
+
+    from booktranslate_core.golden_audit import _validate_safe_path_str
+
+    try:
+        book_dir = Path(_validate_safe_path_str(str(book_dir), "book_dir"))
+    except ValueError as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+    out_migrated_dir = _optional_safe_dir(params, "out_migrated_dir")
+    unit_slugs = _optional_str_list(params, "unit_slugs")
+    profile = _resolve_optional_profile(params, book_id=book_dir.name, book_dir=book_dir)
+
+    ctx.check_cancelled()
+    import jsonschema
+    from booktranslate_core.migrate_legacy import migrate_legacy_book
+
+    def _on_progress(pct: float, stage: str, msg: str) -> None:
+        ctx.check_cancelled()
+        ctx.progress(pct, stage, msg)
+
+    try:
+        result = migrate_legacy_book(
+            book_dir=book_dir,
+            out_migrated_dir=out_migrated_dir,
+            unit_slugs=unit_slugs,
+            profile=profile,
+            on_progress=_on_progress,
+        )
+    except (FileNotFoundError, ValueError, jsonschema.ValidationError) as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+    ctx.check_cancelled()
+    return result
+
+
+def _handle_verify_golden_diff(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
+    book_id = _require_nonempty_str(params, "book_id")
+    raw_old_dir = _require_nonempty_str(params, "old_dir")
+    raw_new_dir = _require_nonempty_str(params, "new_dir")
+
+    from booktranslate_core.golden_audit import _validate_safe_path_str, verify_golden_diff
+
+    try:
+        old_dir = Path(_validate_safe_path_str(raw_old_dir, "old_dir"))
+        new_dir = Path(_validate_safe_path_str(raw_new_dir, "new_dir"))
+    except ValueError as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+    preview_out_dir = _optional_safe_dir(params, "preview_out_dir")
+    unit_slugs = _optional_str_list(params, "unit_slugs")
+    sample_pages = _optional_int(params, "sample_pages", 5, min_value=0, max_value=100)
+    profile = _resolve_optional_profile(params, book_id=book_id, book_dir=new_dir)
+
+    raw_snapshot = params.get("glossary_rules_snapshot")
+    snapshot: dict[str, Any] | None = None
+    if raw_snapshot is not None:
+        if not isinstance(raw_snapshot, dict):
+            raise RpcError(
+                ERR_INVALID_PARAMS,
+                "Parameter 'glossary_rules_snapshot' must be a JSON object",
+            )
+        snapshot = raw_snapshot
+
+    ctx.check_cancelled()
+    ctx.progress(10.0, "verify_golden_diff", f"Đang kiểm định đối chiếu Golden cho {book_id}...")
+    import jsonschema
+
+    try:
+        result = verify_golden_diff(
+            book_id,
+            old_dir,
+            new_dir,
+            profile=profile,
+            glossary_rules_snapshot=snapshot,
+            sample_pages=sample_pages,
+            preview_out_dir=preview_out_dir,
+            unit_slugs=unit_slugs,
+        )
+    except (FileNotFoundError, ValueError, jsonschema.ValidationError) as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+    ctx.check_cancelled()
+    status_lbl = "PASS" if result.get("pass") else "FAIL"
+    ctx.progress(100.0, "verify_golden_diff", f"Golden Audit {book_id}: {status_lbl}")
     return result
 
 
@@ -755,6 +924,9 @@ HANDLERS: dict[str, RpcHandler] = {
     "build_unit": _handle_build_unit,
     "merge_book": _handle_merge_book,
     "generate_workflow": _handle_generate_workflow,
+    # Phase 3 legacy migration & Golden parity handlers
+    "migrate_legacy_book": _handle_migrate_legacy_book,
+    "verify_golden_diff": _handle_verify_golden_diff,
 }
 
 
