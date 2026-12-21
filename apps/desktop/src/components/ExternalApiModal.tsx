@@ -49,7 +49,7 @@ const PROVIDER_PRESETS: Record<ExternalApiProviderKind, ProviderPreset> = {
   },
   anthropic: {
     label: "Anthropic Claude API",
-    baseUrl: "https://api.anthropic.com",
+    baseUrl: "https://api.anthropic.com/v1",
     model: "claude-sonnet-4-20250514",
     inputCostPer1mUsd: 3.0,
     outputCostPer1mUsd: 15.0,
@@ -272,8 +272,13 @@ export function ExternalApiModal({
       .onJobProgress((event) => {
         if (!active || !mountedRef.current || !runningRef.current) return;
         const stageLower = event.stage.toLowerCase();
+        const isInitialExternalApiStart =
+          stageLower === "starting" &&
+          event.message.toLowerCase().includes("run_external_api_job");
         const isExternalApiStage =
-          stageLower === "run_external_api_job" || stageLower === "external_api";
+          stageLower === "external_api" ||
+          stageLower === "run_external_api_job" ||
+          isInitialExternalApiStart;
         if (isExternalApiStage) {
           activeJobIdRef.current = event.job_id;
         } else if (!activeJobIdRef.current || event.job_id !== activeJobIdRef.current) {
@@ -313,12 +318,18 @@ export function ExternalApiModal({
     spec: ExternalApiJobSpec;
     config: ExternalApiConfig;
   } => {
-    const safeConcurrency = Math.min(
-      MAX_CONCURRENCY,
-      Math.max(MIN_CONCURRENCY, Math.round(concurrency) || DEFAULT_CONCURRENCY)
-    );
-    const safeTimeout = Math.max(1, Math.round(timeoutSecs) || DEFAULT_TIMEOUT_SECS);
-    const safeRetries = Math.min(10, Math.max(0, Math.round(maxRetries) || 0));
+    const safeConcurrency = Number.isFinite(concurrency)
+      ? Math.min(
+          MAX_CONCURRENCY,
+          Math.max(MIN_CONCURRENCY, Math.round(concurrency))
+        )
+      : DEFAULT_CONCURRENCY;
+    const safeTimeout = Number.isFinite(timeoutSecs)
+      ? Math.max(1, Math.round(timeoutSecs))
+      : DEFAULT_TIMEOUT_SECS;
+    const safeRetries = Number.isFinite(maxRetries)
+      ? Math.min(10, Math.max(0, Math.round(maxRetries)))
+      : DEFAULT_MAX_RETRIES;
     const safeInputCost =
       Number.isFinite(inputCost) && inputCost >= 0 ? inputCost : 0;
     const safeOutputCost =
@@ -363,6 +374,10 @@ export function ExternalApiModal({
 
   const handleProviderChange = (nextProvider: ExternalApiProviderKind) => {
     const preset = PROVIDER_PRESETS[nextProvider];
+    if (nextProvider !== provider) {
+      setApiKey("");
+      apiKeyRef.current = "";
+    }
     setProvider(nextProvider);
     setBaseUrl(preset.baseUrl);
     setModel(preset.model);
@@ -437,6 +452,9 @@ export function ExternalApiModal({
         err,
         "Thực thi tác vụ External API thất bại."
       );
+      if (rawMsg.toLowerCase().includes("confirmation_hash")) {
+        setEstimate(null);
+      }
       setError(redactSecret(rawMsg, apiKeyRef.current));
     } finally {
       runningRef.current = false;

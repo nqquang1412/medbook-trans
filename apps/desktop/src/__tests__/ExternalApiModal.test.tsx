@@ -219,12 +219,45 @@ describe("ExternalApiModal", () => {
       );
     });
 
-    // Live job-progress bar renders with Hủy button and never exposes secretKey
+    // Unrelated background jobs (build_unit) MUST be ignored while External API job is starting
+    const cancelBtn = screen.getByRole("button", { name: /^Hủy$/i }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-unrelated-build",
+        pct: 0,
+        stage: "starting",
+        message: "Đang khởi chạy build_unit...",
+      });
+      harness.emitJobProgress({
+        job_id: "job-unrelated-build",
+        pct: 35,
+        stage: "build_unit",
+        message: "Đang xuất PDF ch01",
+      });
+    });
+    expect(cancelBtn.disabled).toBe(true);
+    expect(screen.queryByText(/Đang xuất PDF ch01/)).toBeNull();
+
+    // Realistic initial Rust event: stage="starting" with "run_external_api_job" enables Hủy immediately
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-ext-77",
+        pct: 0,
+        stage: "starting",
+        message: "Đang khởi chạy run_external_api_job...",
+      });
+    });
+    expect(cancelBtn.disabled).toBe(false);
+    expect(await screen.findByText(/Đang khởi chạy run_external_api_job/)).toBeTruthy();
+
+    // Realistic per-batch Rust event: stage="external_api" updates progress bar
     act(() => {
       harness.emitJobProgress({
         job_id: "job-ext-77",
         pct: 50,
-        stage: "run_external_api_job",
+        stage: "external_api",
         message: "Đang dịch batch_02.json (2/3)",
       });
     });
@@ -233,7 +266,7 @@ describe("ExternalApiModal", () => {
     expect(progressbar.getAttribute("aria-valuenow")).toBe("50");
     expect(screen.getByText(/Đang dịch batch_02\.json/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /^Hủy$/i }));
+    fireEvent.click(cancelBtn);
     await waitFor(() => {
       expect(api.cancelJob).toHaveBeenCalledWith("job-ext-77");
     });
@@ -322,5 +355,73 @@ describe("ExternalApiModal", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("HTTP 401 Unauthorized");
     expect(alert.textContent).not.toContain(secretKey);
+  });
+
+  it("uses_anthropic_v1_base_url_clears_api_key_on_provider_switch_and_clears_estimate_on_hash_mismatch", async () => {
+    const harness = createMockApiHarness();
+    const { api, estimate1 } = harness;
+
+    vi.mocked(api.estimateExternalApiJob).mockReset().mockResolvedValue(estimate1);
+    vi.mocked(api.runExternalApiJob)
+      .mockReset()
+      .mockRejectedValueOnce(
+        "Dry-run confirmation_hash mismatch or missing; re-run estimate_dry_run before executing"
+      );
+
+    render(
+      <ExternalApiModal
+        open={true}
+        bookId="hadzic_3rd"
+        units={createMockUnits()}
+        api={api}
+        onClose={vi.fn()}
+      />
+    );
+
+    const providerSelect = screen.getByLabelText(/Nhà cung cấp API/i);
+    const baseUrlInput = screen.getByLabelText(/Base URL/i) as HTMLInputElement;
+    const apiKeyInput = screen.getByLabelText(/API Key/i) as HTMLInputElement;
+    const runBtn = screen.getByRole("button", {
+      name: /Xác nhận & Chạy/i,
+    }) as HTMLButtonElement;
+
+    // Enter OpenAI key, then switch to Anthropic -> key MUST be cleared and baseUrl MUST include /v1
+    fireEvent.change(apiKeyInput, { target: { value: "sk-openai-do-not-carry-over" } });
+    fireEvent.change(providerSelect, { target: { value: "anthropic" } });
+
+    expect(apiKeyInput.value).toBe("");
+    expect(baseUrlInput.value).toBe("https://api.anthropic.com/v1");
+
+    // Enter Anthropic key and run Dry-Run -> passes exact https://api.anthropic.com/v1
+    fireEvent.change(apiKeyInput, { target: { value: "sk-ant-key-777" } });
+    fireEvent.click(screen.getByRole("button", { name: /Ước tính chi phí \(Dry-Run\)/i }));
+
+    await waitFor(() => {
+      expect(api.estimateExternalApiJob).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          provider: "anthropic",
+          base_url: "https://api.anthropic.com/v1",
+          api_key: "sk-ant-key-777",
+        })
+      );
+    });
+    expect(runBtn.disabled).toBe(false);
+
+    // Switching to Ollama clears the Anthropic key so it can never be sent to another provider
+    fireEvent.change(providerSelect, { target: { value: "ollama" } });
+    expect(apiKeyInput.value).toBe("");
+    expect(runBtn.disabled).toBe(true);
+
+    // Dry-run on Ollama, then trigger confirmation_hash mismatch on run -> forces fresh Dry-Run
+    fireEvent.click(screen.getByRole("button", { name: /Ước tính chi phí \(Dry-Run\)/i }));
+    await waitFor(() => {
+      expect(runBtn.disabled).toBe(false);
+    });
+
+    fireEvent.click(runBtn);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("confirmation_hash mismatch");
+    expect(runBtn.disabled).toBe(true);
   });
 });

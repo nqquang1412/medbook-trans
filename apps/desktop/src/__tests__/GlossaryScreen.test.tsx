@@ -555,4 +555,101 @@ describe("GlossaryScreen", () => {
     expect(screen.getByText("PASS")).toBeTruthy();
     expect(screen.queryByText("STALE_QA_CODE")).toBeNull();
   });
+
+  it("renders_publish_error_inside_dialog_clamps_empty_last_page_and_serializes_deletes", async () => {
+    const api = createMockApi();
+    const deleteDeferred = createDeferred<boolean>();
+    let deletedRow = false;
+
+    const page2TwoRows: GlossaryTerm[] = [
+      ...createMockTermsPage2(),
+      {
+        id: "book:hadzic_3rd:extra_row",
+        layer: "book",
+        scope_key: "hadzic_3rd",
+        entry_kind: "book_label",
+        en: "Clinical Pearl",
+        vi: "Kinh nghiệm lâm sàng",
+        specialty: "Gây tê vùng",
+        lock_level: "preferred",
+        forbidden: [],
+        context_warn: [],
+        note: null,
+        source_ref: null,
+        updated_at: "2026-12-21T07:06:00Z",
+      },
+    ];
+
+    vi.mocked(api.queryGlossaryTerms).mockImplementation(async (filter: GlossaryQueryFilter) => {
+      if ((filter.offset ?? 0) >= 50) {
+        if (deletedRow) {
+          // Simulates total dropping to 50 so page 2 (offset 50) is now empty/out-of-range
+          return { total: 50, items: [] };
+        }
+        return { total: 52, items: page2TwoRows };
+      }
+      return { total: deletedRow ? 50 : 52, items: createMockTermsPage1() };
+    });
+
+    vi.mocked(api.deleteGlossaryTerm).mockImplementationOnce(() => {
+      deletedRow = true;
+      return deleteDeferred.promise;
+    });
+
+    vi.mocked(api.publishGlossary).mockRejectedValueOnce(
+      "Permission denied writing shared/glossary/glossary_rules.json.bak"
+    );
+
+    render(<GlossaryScreen api={api} onBack={vi.fn()} />);
+    expect(await screen.findByText("patient")).toBeTruthy();
+
+    // 1. Publish error MUST render visibly inside the open publish confirmation <dialog>
+    fireEvent.click(
+      screen.getByRole("button", { name: /Xuất bản & Sao lưu sang shared\/glossary\//i })
+    );
+    const publishDialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(publishDialog).getByRole("button", { name: /Xác nhận xuất bản/i })
+    );
+
+    const dialogAlert = await within(publishDialog).findByRole("alert");
+    expect(dialogAlert.textContent).toContain(
+      "Permission denied writing shared/glossary/glossary_rules.json.bak"
+    );
+
+    // Closing and reopening publish dialog clears stale publish error
+    fireEvent.click(within(publishDialog).getByRole("button", { name: /^Hủy$/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Xuất bản & Sao lưu sang shared\/glossary\//i })
+    );
+    const reopenedDialog = await screen.findByRole("dialog");
+    expect(within(reopenedDialog).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(reopenedDialog).getByRole("button", { name: /^Hủy$/i }));
+
+    // 2. Navigate to page 2 (2 rows), initiate delete on row 1 -> ALL row delete buttons disable while deleting
+    fireEvent.click(screen.getByRole("button", { name: /Trang sau/i }));
+    expect(await screen.findByText("Block at a Glance")).toBeTruthy();
+    expect(screen.getByText("Clinical Pearl")).toBeTruthy();
+
+    const delBtn1 = screen.getByRole("button", {
+      name: /Xóa Block at a Glance/i,
+    }) as HTMLButtonElement;
+    const delBtn2 = screen.getByRole("button", {
+      name: /Xóa Clinical Pearl/i,
+    }) as HTMLButtonElement;
+
+    fireEvent.click(delBtn1);
+    expect(delBtn1.disabled).toBe(true);
+    expect(delBtn2.disabled).toBe(true);
+
+    // Resolve delete: server returns { total: 50, items: [] } for offset 50 -> MUST auto-clamp back to page 1 (offset 0)
+    await act(async () => {
+      deleteDeferred.resolve(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Trang 1 \/ 1 \(Tổng 50 mục\)/)).toBeTruthy();
+    });
+    expect(screen.getByText("patient")).toBeTruthy();
+  });
 });

@@ -110,6 +110,7 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
   const [publishDialogOpen, setPublishDialogOpen] = useState<boolean>(false);
   const [includeBooks, setIncludeBooks] = useState<boolean>(true);
   const [publishing, setPublishing] = useState<boolean>(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
   const [publishResult, setPublishResult] = useState<GlossaryPublishResult | null>(null);
 
   // Tab 1: 3-Layer Catalog filters & server-side pagination
@@ -198,6 +199,14 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
       try {
         const result = await api.queryGlossaryTerms(filter);
         if (!mountedRef.current || querySeqRef.current !== seq) return;
+        if (result.total > 0 && result.items.length === 0 && targetPage > 0) {
+          const clampedPage = Math.max(0, Math.ceil(result.total / PAGE_SIZE) - 1);
+          if (clampedPage !== targetPage) {
+            setTotalTerms(result.total);
+            setPage(clampedPage);
+            return;
+          }
+        }
         setTerms(result.items);
         setTotalTerms(result.total);
       } catch (err) {
@@ -518,6 +527,7 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
 
   const handleConfirmPublish = async () => {
     setPublishing(true);
+    setPublishError(null);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
@@ -530,7 +540,7 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setErrorMessage(
+      setPublishError(
         extractErrorMessage(err, "Không thể xuất bản Glossary sang shared/glossary/.")
       );
     } finally {
@@ -577,7 +587,10 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
             type="button"
             className="btn-primary"
             disabled={publishing}
-            onClick={() => setPublishDialogOpen(true)}
+            onClick={() => {
+              setPublishError(null);
+              setPublishDialogOpen(true);
+            }}
           >
             Xuất bản &amp; Sao lưu sang shared/glossary/
           </button>
@@ -934,7 +947,7 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
                                 type="button"
                                 className="btn-danger-outline"
                                 aria-label={`Xóa ${term.en}`}
-                                disabled={isDeleting}
+                                disabled={deletingId !== null}
                                 onClick={() => void handleDeleteTerm(term)}
                               >
                                 {isDeleting ? "..." : "Xóa"}
@@ -1486,6 +1499,12 @@ export function GlossaryScreen({ api, onBack }: GlossaryScreenProps) {
               />
               <span>Bao gồm books/&lt;id&gt;/book_glossary_override.json</span>
             </label>
+
+            {publishError && (
+              <div className="studio-alert studio-alert--danger" role="alert">
+                {publishError}
+              </div>
+            )}
           </div>
 
           <div className="ag-dialog-footer">
