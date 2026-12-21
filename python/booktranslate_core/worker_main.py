@@ -290,18 +290,33 @@ def _handle_split_book(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any
     out_dir = Path(raw_out.strip())
     profile = _resolve_profile(params, book_dir=out_dir)
 
+    raw_only_slugs = params.get("only_slugs")
+    only_slugs: list[str] | None = None
+    if raw_only_slugs is not None:
+        if (
+            not isinstance(raw_only_slugs, list)
+            or len(raw_only_slugs) == 0
+            or not all(isinstance(s, str) and s.strip() for s in raw_only_slugs)
+        ):
+            raise RpcError(
+                ERR_INVALID_PARAMS,
+                "Parameter 'only_slugs' must be a non-empty list of non-empty strings",
+            )
+        only_slugs = [s.strip() for s in raw_only_slugs]
+
     ctx.check_cancelled()
     ctx.progress(10.0, "split_book", f"Đang tách chương từ {pdf_path.name}...")
     import jsonschema
     from booktranslate_core.split_book import split_book
 
     try:
-        result = split_book(pdf_path, profile, out_dir)
+        result = split_book(pdf_path, profile, out_dir, only_slugs=only_slugs)
     except (FileNotFoundError, ValueError, jsonschema.ValidationError) as exc:
         raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 
     ctx.check_cancelled()
-    ctx.progress(100.0, "split_book", f"Đã tách {result.get('units_count', 0)} đơn vị")
+    extracted = result.get("extracted_count", result.get("units_count", 0))
+    ctx.progress(100.0, "split_book", f"Đã tách {extracted} đơn vị")
     return result
 
 
@@ -456,12 +471,26 @@ def _handle_run_qa_layer1(ctx: JobContext, params: dict[str, Any]) -> dict[str, 
             raise RpcError(ERR_INVALID_PARAMS, "Parameter 'glossary_rules_path' must be a non-empty string")
         glossary_path = Path(raw_glossary.strip())
 
+    raw_snapshot = params.get("glossary_rules_snapshot")
+    snapshot: dict[str, Any] | None = None
+    if raw_snapshot is not None:
+        if not isinstance(raw_snapshot, dict):
+            raise RpcError(
+                ERR_INVALID_PARAMS,
+                "Parameter 'glossary_rules_snapshot' must be a JSON object",
+            )
+        snapshot = raw_snapshot
+
     ctx.check_cancelled()
     ctx.progress(10.0, "run_qa_layer1", f"Đang kiểm định Lớp 1: {target.name}")
     from booktranslate_core.qa_layer1 import run_qa_layer1
 
     try:
-        result = run_qa_layer1(target, glossary_rules_path=glossary_path)
+        result = run_qa_layer1(
+            target,
+            glossary_rules_path=glossary_path,
+            glossary_rules_snapshot=snapshot,
+        )
     except (FileNotFoundError, ValueError) as exc:
         raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 
@@ -470,6 +499,55 @@ def _handle_run_qa_layer1(ctx: JobContext, params: dict[str, Any]) -> dict[str, 
         100.0,
         "run_qa_layer1",
         f"QA Lớp 1: {result['status']} ({result['errors_count']}E/{result['warnings_count']}W)",
+    )
+    return result
+
+
+def _handle_test_qa_sample(ctx: JobContext, params: dict[str, Any]) -> dict[str, Any]:
+    en_text = params.get("en_text")
+    if not isinstance(en_text, str):
+        raise RpcError(ERR_INVALID_PARAMS, "Parameter 'en_text' must be a string")
+
+    vi_text = params.get("vi_text")
+    if not isinstance(vi_text, str):
+        raise RpcError(ERR_INVALID_PARAMS, "Parameter 'vi_text' must be a string")
+
+    raw_glossary = params.get("glossary_rules_path")
+    glossary_path: Path | None = None
+    if raw_glossary is not None:
+        if not isinstance(raw_glossary, str) or not raw_glossary.strip():
+            raise RpcError(ERR_INVALID_PARAMS, "Parameter 'glossary_rules_path' must be a non-empty string")
+        glossary_path = Path(raw_glossary.strip())
+
+    raw_snapshot = params.get("glossary_rules_snapshot")
+    snapshot: dict[str, Any] | None = None
+    if raw_snapshot is not None:
+        if not isinstance(raw_snapshot, dict):
+            raise RpcError(
+                ERR_INVALID_PARAMS,
+                "Parameter 'glossary_rules_snapshot' must be a JSON object",
+            )
+        snapshot = raw_snapshot
+
+    ctx.check_cancelled()
+    ctx.progress(10.0, "test_qa_sample", "Đang kiểm thử mẫu QA Lớp 1...")
+    from booktranslate_core.qa_layer1 import test_qa_sample
+
+    try:
+        result = test_qa_sample(
+            en_text=en_text,
+            vi_text=vi_text,
+            glossary_rules_path=glossary_path,
+            glossary_rules_snapshot=snapshot,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
+
+    ctx.check_cancelled()
+    ctx.progress(
+        100.0,
+        "test_qa_sample",
+        f"Mẫu QA Lớp 1: {result['status']} ({result['errors_count']}E/{result['warnings_count']}W)",
     )
     return result
 
@@ -673,6 +751,7 @@ HANDLERS: dict[str, RpcHandler] = {
     "render_pdf_page_preview": _handle_render_pdf_page_preview,
     "render_tier1_figure": _handle_render_tier1_figure,
     "run_qa_layer1": _handle_run_qa_layer1,
+    "test_qa_sample": _handle_test_qa_sample,
     "build_unit": _handle_build_unit,
     "merge_book": _handle_merge_book,
     "generate_workflow": _handle_generate_workflow,

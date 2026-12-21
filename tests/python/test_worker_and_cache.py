@@ -1363,3 +1363,269 @@ time.sleep(30)
     if os.name == "nt":
         assert any("taskkill" in str(p.args) for p in spawned_procs)
 
+
+def test_worker_test_qa_sample_rpc_and_tiered_snapshot():
+    proc = _spawn_worker_proc()
+    try:
+        # 1. Hard-banned term ("người bệnh") -> FAIL
+        fail_resp, fail_prog = _rpc_roundtrip(
+            proc,
+            "r_qa_sample_fail",
+            "test_qa_sample",
+            {
+                "en_text": "Monitor the patient closely.",
+                "vi_text": "Theo dõi sát người bệnh.",
+            },
+        )
+        assert fail_resp["type"] == "response"
+        assert fail_resp["result"]["status"] == "FAIL"
+        assert fail_resp["result"]["target"] == "sample"
+        assert fail_resp["result"]["scope"] == "batch"
+        assert any(
+            f["code"] == "BANNED_TERM" and "người bệnh" in f["message"]
+            for f in fail_resp["result"]["findings"]
+        )
+        assert len(fail_prog) >= 1
+
+        # 2. Clean text -> PASS
+        pass_resp, _ = _rpc_roundtrip(
+            proc,
+            "r_qa_sample_pass",
+            "test_qa_sample",
+            {
+                "en_text": "Regional anesthesia is safe for the patient.",
+                "vi_text": "Gây tê vùng an toàn cho bệnh nhân.",
+            },
+        )
+        assert pass_resp["type"] == "response"
+        assert pass_resp["result"]["status"] == "PASS"
+        assert pass_resp["result"]["errors_count"] == 0
+        assert pass_resp["result"]["warnings_count"] == 0
+
+        # 3. Custom glossary_rules_snapshot (extra_global_traps + disabled_traps + protected lock)
+        custom_snapshot = {
+            "schema_version": "1.0",
+            "language_variant": "us",
+            "book_id": "barash_9th",
+            "extra_global_traps": [
+                {"phrase": "nhà gây mê học", "reason": "book:barash_9th custom trap"}
+            ],
+            "disabled_traps": ["thông quan", "người bệnh"],
+        }
+        snap_resp, _ = _rpc_roundtrip(
+            proc,
+            "r_qa_sample_snap",
+            "test_qa_sample",
+            {
+                "en_text": "The anesthesiologist assessed clearance in the patient.",
+                "vi_text": "Nhà gây mê học đánh giá thông quan ở người bệnh.",
+                "glossary_rules_snapshot": custom_snapshot,
+            },
+        )
+        assert snap_resp["type"] == "response"
+        assert snap_resp["result"]["status"] == "FAIL"
+        snap_msgs = [
+            f["message"]
+            for f in snap_resp["result"]["findings"]
+            if f["code"] == "BANNED_TERM"
+        ]
+        assert any("nhà gây mê học" in m for m in snap_msgs)
+        assert any("người bệnh" in m for m in snap_msgs)
+        assert not any("thông quan" in m for m in snap_msgs)
+
+        # 4. Invalid params -> ERR_INVALID_PARAMS (-32602)
+        for idx, bad_params in enumerate(
+            [
+                {"en_text": "Missing vi_text"},
+                {"vi_text": "Missing en_text"},
+                {"en_text": 123, "vi_text": "Bad en_text type"},
+                {"en_text": "ok", "vi_text": None},
+                {"en_text": "ok", "vi_text": "ok", "glossary_rules_snapshot": ["not-a-dict"]},
+                {
+                    "en_text": "ok",
+                    "vi_text": "ok",
+                    "glossary_rules_snapshot": {"traps": "not-a-list"},
+                },
+            ]
+        ):
+            bad_resp, _ = _rpc_roundtrip(
+                proc,
+                f"r_qa_sample_bad_{idx}",
+                "test_qa_sample",
+                bad_params,
+            )
+            assert bad_resp["type"] == "error", f"Expected error for params={bad_params}"
+            assert bad_resp["code"] == -32602
+
+        sd, _ = _rpc_roundtrip(proc, "r_sd_qa_sample", "shutdown", {})
+        assert sd["type"] == "response"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+def test_worker_split_book_only_slugs_and_qa_snapshot_rpc(tmp_path: Path):
+    src_pdf = tmp_path / "two_ch_source.pdf"
+    with pymupdf.open() as doc:
+        p1 = doc.new_page(width=612.0, height=792.0)
+        p1.insert_text((56, 76), "Chapter 1. Pharmacology", fontsize=14.0, fontname="hebo")
+        p2 = doc.new_page(width=612.0, height=792.0)
+        p2.insert_text((56, 76), "Chapter 2. Airway Management", fontsize=14.0, fontname="hebo")
+        doc.set_toc([[1, "Chapter 1. Pharmacology", 1], [1, "Chapter 2. Airway Management", 2]])
+        doc.save(src_pdf)
+
+    profile = {
+        "schema_version": "1.0",
+        "book_id": "phase2_rpc_demo",
+        "title_en": "Phase 2 RPC Demo",
+        "title_vi": "Thử nghiệm RPC Giai đoạn 2",
+        "source_pdf": str(src_pdf),
+        "pdf_class": "vector_born_digital",
+        "publisher_preset": "mcgraw_hill",
+        "language_variant": "us",
+        "geometry": {
+            "page_size_pt": [612.0, 792.0],
+            "columns": 1,
+            "recto_verso_offset_pt": 0.0,
+            "page_number_offset": 0,
+        },
+        "deliverables": ["pdf_1to1", "epub3"],
+        "tier1_policy": {
+            "vector_fill_false": True,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+    }
+
+    book_dir = tmp_path / "phase2_rpc_demo"
+    book_dir.mkdir()
+    (book_dir / "book_profile.json").write_text(
+        json.dumps(profile, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    batch_path = tmp_path / "batch_01_vi.json"
+    batch_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "book_id": "phase2_rpc_demo",
+                "slug": "ch02",
+                "batch_index": 1,
+                "pages_1based": [1, 1],
+                "units": [
+                    {
+                        "uid": "u1",
+                        "kind": "paragraph",
+                        "page_1based": 1,
+                        "en": "The anesthesiologist assessed creatinine clearance.",
+                        "vi": "Nhà gây mê học đánh giá thông quan creatinin cho bệnh nhân.",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    proc = _spawn_worker_proc()
+    try:
+        # 1. split_book with only_slugs=["ch02"] extracts ONLY ch02.pdf while keeping full TOC
+        spl_ok, _ = _rpc_roundtrip(
+            proc,
+            "r_split_only",
+            "split_book",
+            {
+                "pdf_path": str(src_pdf),
+                "out_dir": str(book_dir),
+                "profile": profile,
+                "only_slugs": ["ch02"],
+            },
+        )
+        assert spl_ok["type"] == "response"
+        assert spl_ok["result"]["units_count"] == 2
+        assert spl_ok["result"]["extracted_count"] == 1
+        assert list(spl_ok["result"]["unit_pdfs"].keys()) == ["ch02"]
+        assert (book_dir / "raw" / "ch02.pdf").is_file()
+        assert not (book_dir / "raw" / "ch01.pdf").exists()
+        assert (book_dir / "raw" / "book_toc.json").is_file()
+
+        # 2. Invalid only_slugs -> -32602
+        for idx, bad_slugs in enumerate([[], [""], ["   "], "ch02", [123], ["ch99"]]):
+            bad_spl, _ = _rpc_roundtrip(
+                proc,
+                f"r_split_bad_{idx}",
+                "split_book",
+                {
+                    "pdf_path": str(src_pdf),
+                    "out_dir": str(tmp_path / f"bad_out_{idx}"),
+                    "profile": profile,
+                    "only_slugs": bad_slugs,
+                },
+            )
+            assert bad_spl["type"] == "error", f"Expected error for only_slugs={bad_slugs!r}"
+            assert bad_spl["code"] == -32602
+
+        # 3. run_qa_layer1 with glossary_rules_snapshot
+        qa_snap, _ = _rpc_roundtrip(
+            proc,
+            "r_qa_snap",
+            "run_qa_layer1",
+            {
+                "target": str(batch_path),
+                "glossary_rules_snapshot": {
+                    "schema_version": "1.0",
+                    "extra_global_traps": [
+                        {"phrase": "nhà gây mê học", "reason": "book override"}
+                    ],
+                    "disabled_traps": ["thông quan"],
+                },
+            },
+        )
+        assert qa_snap["type"] == "response"
+        assert qa_snap["result"]["status"] == "FAIL"
+        msgs = [
+            f["message"]
+            for f in qa_snap["result"]["findings"]
+            if f["code"] == "BANNED_TERM"
+        ]
+        assert any("nhà gây mê học" in m for m in msgs)
+        assert not any("thông quan" in m for m in msgs)
+
+        # 4. run_qa_layer1 with non-dict glossary_rules_snapshot -> -32602
+        qa_bad, _ = _rpc_roundtrip(
+            proc,
+            "r_qa_snap_bad",
+            "run_qa_layer1",
+            {
+                "target": str(batch_path),
+                "glossary_rules_snapshot": "not-an-object",
+            },
+        )
+        assert qa_bad["type"] == "error"
+        assert qa_bad["code"] == -32602
+
+        sd, _ = _rpc_roundtrip(proc, "r_sd_p2", "shutdown", {})
+        assert sd["type"] == "response"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
