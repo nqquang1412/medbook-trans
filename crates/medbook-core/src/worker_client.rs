@@ -233,6 +233,14 @@ impl WorkerClient {
         }
 
         let python_path = studio_root.join("python");
+        let worker_entry = python_path.join("booktranslate_core").join("worker_main.py");
+        if !worker_entry.is_file() {
+            return Err(CoreError::WorkerProcess(format!(
+                "Worker module booktranslate_core.worker_main not found under {} (expected {})",
+                python_path.display(),
+                worker_entry.display()
+            )));
+        }
 
         let mut cmd = Command::new(python_exe);
         cmd.args(["-u", "-m", "booktranslate_core.worker_main"])
