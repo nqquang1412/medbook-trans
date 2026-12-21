@@ -167,10 +167,11 @@ def test_analyze_unit_vector_emits_valid_book_ir_and_300dpi_srgb_assets(tmp_path
             assert im.mode == "RGB", f"{a.name} must be 3-channel sRGB, got {im.mode}"
 
 
-def test_analyze_unit_raises_not_implemented_for_flattened_raster(tmp_path: Path):
+def test_analyze_unit_supports_flattened_raster_profile(tmp_path: Path):
     profile = _base_profile(
         "D:/BookTranslate/books/hadzic_3rd/raw/ch02.pdf",
         pdf_class="flattened_raster_synthetic_fonts",
+        deliverables=["pdf_reflow_a4", "epub3"],
         tier1_policy={
             "vector_fill_false": False,
             "raster_default_dpi": 300,
@@ -178,16 +179,16 @@ def test_analyze_unit_raises_not_implemented_for_flattened_raster(tmp_path: Path
             "transcode_jpx": True,
         },
     )
-    with pytest.raises(
-        NotImplementedError,
-        match="flattened_raster_synthetic_fonts analysis is scheduled for Phase 2",
-    ):
-        analyze_unit(
-            Path("D:/BookTranslate/books/hadzic_3rd/raw/ch02.pdf"),
-            "ch02",
-            profile,
-            tmp_path / "ch02_flat",
-        )
+    out_dir = tmp_path / "ch02_flat"
+    res = analyze_unit(
+        Path("D:/BookTranslate/books/hadzic_3rd/raw/ch02.pdf"),
+        "ch02",
+        profile,
+        out_dir,
+    )
+    assert res["units_count"] > 0
+    layout = json.loads((out_dir / "layout_manifest.json").read_text(encoding="utf-8"))
+    validate_book_ir(layout)
 
 
 def test_split_book_synthetic_multi_chapter_pdf_emits_valid_manifest(tmp_path: Path):
