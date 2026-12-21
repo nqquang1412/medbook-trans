@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use medbook_core::db::{BookRow, StudioDb};
+use medbook_core::db::{BookRow, StudioDb, CURRENT_SCHEMA_VERSION};
 use medbook_core::glossary::{
     build_effective_snapshot, delete_term, import_workspace_glossaries, list_conflicts,
     normalize_en_key, publish_glossaries, query_terms, resolve_conflict, upsert_term,
@@ -169,9 +169,9 @@ fn migrates_v1_db_to_v2_and_preserves_existing_books() {
         .expect("insert v1 book row");
     }
 
-    // 2. Open with StudioDb -> must auto-upgrade v1 -> v2 without losing v1 data.
-    let mut db = StudioDb::open(&db_path).expect("upgrade v1 db to v2");
-    assert_eq!(db.schema_version().expect("schema_version"), 2);
+    // 2. Open with StudioDb -> must auto-upgrade v1 -> v2 -> current schema without losing v1 data.
+    let mut db = StudioDb::open(&db_path).expect("upgrade v1 db to current schema");
+    assert_eq!(db.schema_version().expect("schema_version"), CURRENT_SCHEMA_VERSION);
 
     let books = db.list_books().expect("list preserved books");
     assert_eq!(

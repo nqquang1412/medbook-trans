@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -122,6 +122,20 @@ CREATE INDEX IF NOT EXISTS idx_glossary_conflicts_resolution
     ON glossary_conflicts(resolution);
 "#;
 
+const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS book_migrations (
+    book_id            TEXT PRIMARY KEY,
+    migration_order    INTEGER NOT NULL,
+    status             TEXT NOT NULL,
+    staged_dir         TEXT,
+    vi_hash_sha256     TEXT,
+    approval_hash      TEXT,
+    golden_report_json TEXT,
+    cutover_at         TEXT,
+    updated_at         TEXT NOT NULL
+);
+"#;
+
 /// Indexed book metadata stored in the local MedBook Studio SQLite catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookRow {
@@ -178,6 +192,20 @@ pub struct JobRow {
     pub updated_at: String,
 }
 
+/// Recorded legacy-to-canonical migration state for one of the 7 textbooks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookMigrationRow {
+    pub book_id: String,
+    pub migration_order: u32,
+    pub status: String,
+    pub staged_dir: Option<String>,
+    pub vi_hash_sha256: Option<String>,
+    pub approval_hash: Option<String>,
+    pub golden_report_json: Option<String>,
+    pub cutover_at: Option<String>,
+    pub updated_at: String,
+}
+
 /// Embedded SQLite state store for MedBook Studio.
 pub struct StudioDb {
     conn: Connection,
@@ -229,7 +257,14 @@ impl StudioDb {
                 tx.execute_batch(MIGRATION_V2_SQL)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                    params![CURRENT_SCHEMA_VERSION, &now],
+                    params![2_i64, &now],
+                )?;
+            }
+            if existing_version < 3 {
+                tx.execute_batch(MIGRATION_V3_SQL)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![3_i64, &now],
                 )?;
             }
             tx.commit()?;
@@ -495,6 +530,130 @@ impl StudioDb {
         Ok(out)
     }
 
+    /// Inserts or updates a `BookMigrationRow`.
+    pub fn upsert_book_migration(&mut self, row: &BookMigrationRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO book_migrations (
+                 book_id, migration_order, status, staged_dir, vi_hash_sha256,
+                 approval_hash, golden_report_json, cutover_at, updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(book_id) DO UPDATE SET
+                 migration_order    = excluded.migration_order,
+                 status             = excluded.status,
+                 staged_dir         = excluded.staged_dir,
+                 vi_hash_sha256     = excluded.vi_hash_sha256,
+                 approval_hash      = excluded.approval_hash,
+                 golden_report_json = excluded.golden_report_json,
+                 cutover_at         = excluded.cutover_at,
+                 updated_at         = excluded.updated_at",
+            params![
+                row.book_id,
+                i64::from(row.migration_order),
+                row.status,
+                row.staged_dir,
+                row.vi_hash_sha256,
+                row.approval_hash,
+                row.golden_report_json,
+                row.cutover_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a single `BookMigrationRow` by `book_id`, if recorded.
+    pub fn get_book_migration(&self, book_id: &str) -> Result<Option<BookMigrationRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT book_id, migration_order, status, staged_dir, vi_hash_sha256,
+                        approval_hash, golden_report_json, cutover_at, updated_at
+                 FROM book_migrations
+                 WHERE book_id = ?1",
+                params![book_id],
+                map_book_migration_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all `BookMigrationRow` entries ordered by `migration_order` ascending.
+    pub fn list_book_migrations(&self) -> Result<Vec<BookMigrationRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT book_id, migration_order, status, staged_dir, vi_hash_sha256,
+                    approval_hash, golden_report_json, cutover_at, updated_at
+             FROM book_migrations
+             ORDER BY migration_order ASC, book_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_book_migration_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically replaces one book's row and its unit index inside a single transaction.
+    pub(crate) fn replace_book_scan_results(
+        &mut self,
+        book_id: &str,
+        book: Option<&BookRow>,
+        units: &[UnitRow],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if let Some(book_row) = book {
+            tx.execute(
+                "INSERT INTO books (book_id, title_vi, dialect, is_migrated, profile_path, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(book_id) DO UPDATE SET
+                     title_vi     = excluded.title_vi,
+                     dialect      = excluded.dialect,
+                     is_migrated  = excluded.is_migrated,
+                     profile_path = excluded.profile_path,
+                     updated_at   = excluded.updated_at",
+                params![
+                    book_row.book_id,
+                    book_row.title_vi,
+                    book_row.dialect,
+                    i64::from(book_row.is_migrated),
+                    book_row.profile_path,
+                    book_row.updated_at,
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM units WHERE book_id = ?1", params![book_id])?;
+        {
+            let mut unit_stmt = tx.prepare(
+                "INSERT INTO units (
+                     book_id, slug, title_en, title_vi, status,
+                     batches_total, batches_vi, qa_errors, qa_warnings, tier1_count,
+                     has_1to1, has_reflow, has_epub
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for unit in units {
+                unit_stmt.execute(params![
+                    unit.book_id,
+                    unit.slug,
+                    unit.title_en,
+                    unit.title_vi,
+                    unit.status,
+                    i64::from(unit.batches_total),
+                    i64::from(unit.batches_vi),
+                    i64::from(unit.qa_errors),
+                    i64::from(unit.qa_warnings),
+                    i64::from(unit.tier1_count),
+                    i64::from(unit.has_1to1),
+                    i64::from(unit.has_reflow),
+                    i64::from(unit.has_epub),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically upserts a full workspace scan snapshot inside a single transaction.
     pub(crate) fn upsert_scan_results(
         &mut self,
@@ -566,6 +725,20 @@ impl StudioDb {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn map_book_migration_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookMigrationRow> {
+    Ok(BookMigrationRow {
+        book_id: row.get(0)?,
+        migration_order: i64_to_u32(row.get(1)?),
+        status: row.get(2)?,
+        staged_dir: row.get(3)?,
+        vi_hash_sha256: row.get(4)?,
+        approval_hash: row.get(5)?,
+        golden_report_json: row.get(6)?,
+        cutover_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
 }
 
 fn map_qa_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QaRunRow> {
