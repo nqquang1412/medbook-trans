@@ -380,10 +380,24 @@ fn validate_optional_profile_relpath(raw: Option<&str>, field_name: &str) -> Res
         return Err(format!("{field_name} must not contain NUL bytes"));
     }
     reject_unc_or_device_path(val).map_err(|msg| format!("{field_name}: {msg}"))?;
-    if val.split(['/', '\\']).any(|seg| seg == "..")
-        || Path::new(val)
+    let bytes = val.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let path = Path::new(val);
+    if has_drive_prefix
+        || val.starts_with('/')
+        || val.starts_with('\\')
+        || path.is_absolute()
+        || path.has_root()
+        || path
             .components()
-            .any(|c| matches!(c, Component::ParentDir))
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(format!(
+            "{field_name} must be a relative path (absolute or drive-root-relative paths are forbidden)"
+        ));
+    }
+    if val.split(['/', '\\']).any(|seg| seg == "..")
+        || path.components().any(|c| matches!(c, Component::ParentDir))
     {
         return Err(format!("{field_name} must not contain '..' path traversal"));
     }
@@ -1102,13 +1116,49 @@ mod tests {
         let bad_id_profile = make_profile("../escape", "Millers_Basics_8E.pdf");
         assert!(save_book_profile_to_state(&state, bad_id_profile, None).is_err());
 
-        // 2. Invalid UNC source_pdf and traversal profile_hooks_path are rejected
+        // 2. Invalid UNC source_pdf and traversal/absolute/root-relative hook & override paths are rejected
         let bad_pdf_profile = make_profile("basics_8e", r"\\evil\share\book.pdf");
         assert!(save_book_profile_to_state(&state, bad_pdf_profile, None).is_err());
 
-        let mut bad_hook_profile = make_profile("basics_8e", "Millers_Basics_8E.pdf");
-        bad_hook_profile.profile_hooks_path = Some("../../evil_hook.py".to_string());
-        assert!(save_book_profile_to_state(&state, bad_hook_profile, None).is_err());
+        for bad_rel in [
+            "../../evil_hook.py",
+            "C:/Users/Public/evil.py",
+            r"C:\Users\Public\evil.py",
+            "/tmp/evil.py",
+            r"\evil.py",
+        ] {
+            let mut bad_hook_profile = make_profile("basics_8e", "Millers_Basics_8E.pdf");
+            bad_hook_profile.profile_hooks_path = Some(bad_rel.to_string());
+            let err_hook = save_book_profile_to_state(&state, bad_hook_profile, None).unwrap_err();
+            assert!(
+                err_hook.contains("profile_hooks_path"),
+                "expected profile_hooks_path error for {bad_rel:?}, got: {err_hook}"
+            );
+
+            let mut bad_override_profile = make_profile("basics_8e", "Millers_Basics_8E.pdf");
+            bad_override_profile.glossary_override_path = Some(bad_rel.to_string());
+            let err_ov =
+                save_book_profile_to_state(&state, bad_override_profile, None).unwrap_err();
+            assert!(
+                err_ov.contains("glossary_override_path"),
+                "expected glossary_override_path error for {bad_rel:?}, got: {err_ov}"
+            );
+        }
+
+        // Clean relative paths for profile_hooks_path and glossary_override_path are accepted
+        for good_rel in ["profile_hooks.py", "books/basics_8e/profile_hooks.py"] {
+            assert!(
+                validate_optional_profile_relpath(Some(good_rel), "profile_hooks_path").is_ok(),
+                "expected clean relative path {good_rel:?} to be accepted"
+            );
+        }
+        assert!(
+            validate_optional_profile_relpath(
+                Some("book_glossary_override.json"),
+                "glossary_override_path"
+            )
+            .is_ok()
+        );
 
         // 3. Existing legacy book with tools/ blocks unconfirmed overwrite
         let legacy_profile = make_profile("mgh_10th", "Millers_Basics_8E.pdf");
@@ -1140,10 +1190,13 @@ mod tests {
         updated.title_vi = "Gây mê Cơ bản Miller (Đã cập nhật)".to_string();
         assert!(save_book_profile_to_state(&state, updated.clone(), Some(false)).is_err());
 
-        // 6. Explicit overwrite=Some(true) succeeds and persists updated title_vi
+        // 6. Explicit overwrite=Some(true) succeeds with clean relative hook/override paths and persists updated title_vi
+        updated.profile_hooks_path = Some("books/basics_8e/profile_hooks.py".to_string());
+        updated.glossary_override_path = Some("book_glossary_override.json".to_string());
         save_book_profile_to_state(&state, updated, Some(true)).unwrap();
         let disk_raw = fs::read_to_string(ws.join("books/basics_8e/book_profile.json")).unwrap();
         assert!(disk_raw.contains("Đã cập nhật"));
+        assert!(disk_raw.contains("books/basics_8e/profile_hooks.py"));
     }
 
     #[tokio::test]
