@@ -907,6 +907,14 @@ export interface BookMigrationSummary {
   updated_at: string | null;
 }
 
+export interface FrozenAssetRecord {
+  slug: string;
+  filename: string;
+  asset_relpath: string;
+  sha256: string;
+  bytes: number;
+}
+
 export interface MigrationStageResult {
   schema_version: "1.0";
   book_id: string;
@@ -918,7 +926,7 @@ export interface MigrationStageResult {
   vi_text_diffs: number;
   vi_hash_sha256: string;
   legacy_vi_hash: string;
-  frozen_assets: string[];
+  frozen_assets: FrozenAssetRecord[];
   staged_dir?: string;
   [key: string]: unknown;
 }

@@ -139,13 +139,17 @@ def _assert_production_unchanged(
 ) -> None:
     shared_before, books_before = before
     shared_after, books_after = after
+    shared_mod = sorted(k for k in shared_before.keys() & shared_after.keys() if shared_before[k] != shared_after[k])
     assert shared_after == shared_before, (
         f"Production shared/ mutated: added={len(shared_after.keys() - shared_before.keys())}, "
-        f"removed={len(shared_before.keys() - shared_after.keys())}"
+        f"removed={len(shared_before.keys() - shared_after.keys())}, "
+        f"modified={len(shared_mod)} {shared_mod[:5]}"
     )
+    books_mod = sorted(k for k in books_before.keys() & books_after.keys() if books_before[k] != books_after[k])
     assert books_after == books_before, (
         f"Production books/ mutated: added={sorted(books_after.keys() - books_before.keys())[:5]}, "
-        f"removed={sorted(books_before.keys() - books_after.keys())[:5]}"
+        f"removed={sorted(books_before.keys() - books_after.keys())[:5]}, "
+        f"modified={books_mod[:5]}"
     )
 
 
@@ -434,6 +438,8 @@ def test_phase3_gate2_core_engine_build_and_golden_audit_all_7_books(tmp_path: P
 
 def test_phase3_gate3_rust_cutover_rollback_and_production_invariance() -> None:
     """Gate 3: Rust guarded cutover/rollback tests + zero mutation across all 8 books & shared/."""
+    if not PROD_BOOKS_ROOT.is_dir():
+        pytest.skip(f"Production books directory not found: {PROD_BOOKS_ROOT}")
     prod_before = _snapshot_production()
     prod_book_dirs = sorted(p.name for p in PROD_BOOKS_ROOT.iterdir() if p.is_dir())
     assert len(prod_book_dirs) == 8, f"Expected 8 dirs in books/, got {prod_book_dirs}"

@@ -645,7 +645,7 @@ def _check_no_unsafe_path_tokens(raw: str, label: str) -> str:
         raise ValueError(f"{label} must be a non-empty path")
     if "\x00" in s:
         raise ValueError(f"{label} contains NUL byte: {s!r}")
-    if s.startswith(r"\\") or s.startswith("//"):
+    if len(s) >= 2 and s[0] in ("\\", "/") and s[1] in ("\\", "/"):
         raise ValueError(f"{label} must not be a UNC or device path: {s!r}")
     if _DRIVE_PREFIX_RE.match(s) and (len(s) < 3 or s[2] not in ("/", "\\")):
         raise ValueError(f"{label} must not be a drive-relative path: {s!r}")

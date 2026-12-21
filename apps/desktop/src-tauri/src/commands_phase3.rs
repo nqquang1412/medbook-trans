@@ -162,11 +162,16 @@ pub(crate) fn rewrite_golden_sample_previews(
             continue;
         };
         for key in ["old_png", "new_png"] {
-            let Some(raw) = obj.get(key).and_then(Value::as_str) else {
+            let Some(val) = obj.get(key) else {
                 continue;
             };
-            let rewritten = canon_book_golden.as_deref().and_then(|book_dir| {
-                resolve_golden_preview_url(raw, book_dir, preview_cache_dir, workspace_root)
+            if val.is_null() {
+                continue;
+            }
+            let rewritten = val.as_str().and_then(|raw| {
+                canon_book_golden.as_deref().and_then(|book_dir| {
+                    resolve_golden_preview_url(raw, book_dir, preview_cache_dir, workspace_root)
+                })
             });
             obj.insert(
                 key.to_string(),
@@ -372,6 +377,19 @@ pub fn get_migration_overview(
     get_migration_overview_from_state(&state)
 }
 
+pub(crate) fn ensure_not_live_cutover(
+    book_dir: &Path,
+    book_id: &str,
+    action: &str,
+) -> Result<(), String> {
+    if book_dir.join("book_profile.json").is_file() {
+        return Err(format!(
+            "Refusing to {action} '{book_id}': live book_profile.json already exists (roll back first)"
+        ));
+    }
+    Ok(())
+}
+
 /// 27. Stages a legacy book directly into `books/<book_id>/output_migrated/` via Python RPC
 /// without touching `output/`, `tools/`, or `book_profile.json`.
 #[tauri::command(rename_all = "snake_case")]
@@ -391,11 +409,7 @@ pub async fn stage_legacy_migration(
             normalize_slashes(&book_dir)
         ));
     }
-    if book_dir.join("book_profile.json").is_file() {
-        return Err(format!(
-            "Refusing to re-stage '{book_id}': live book_profile.json already exists (roll back first)"
-        ));
-    }
+    ensure_not_live_cutover(&book_dir, &book_id, "re-stage")?;
 
     let staged_dir = book_dir.join("output_migrated");
     let mut params = Map::new();
@@ -447,6 +461,7 @@ pub async fn build_migrated_book(
     let clean_variants = validate_optional_variants(variants.as_deref())?;
 
     let book_dir = state.workspace_root.join("books").join(&book_id);
+    ensure_not_live_cutover(&book_dir, &book_id, "build staged output for")?;
     let staged_dir = book_dir.join("output_migrated");
     let staged_profile = staged_dir.join("book_profile.staged.json");
     if !staged_dir.is_dir() {
@@ -556,6 +571,7 @@ pub async fn run_golden_parity_audit(
     let clean_slugs = validate_optional_unit_slugs(&book_id, unit_slugs.as_deref())?;
 
     let book_dir = state.workspace_root.join("books").join(&book_id);
+    ensure_not_live_cutover(&book_dir, &book_id, "audit staged output for")?;
     let old_dir = book_dir.join("output");
     let new_dir = book_dir.join("output_migrated");
     let staged_profile = new_dir.join("book_profile.staged.json");
@@ -760,6 +776,24 @@ mod tests {
                     "new_path": "new.pdf",
                     "old_pages": 10,
                     "new_pages": 10,
+                    "pages_ok": true,
+                    "noto_fonts": 0,
+                    "roundtrip_vi_ok": true,
+                    "cmyk_images": 0,
+                    "jpx_remaining": 0,
+                    "split_leaks": 0,
+                    "banned_leaks": 0,
+                    "broken_links": 0,
+                    "bookmarks_count": 2,
+                    "xml_ok": true,
+                    "errors": []
+                },
+                "epub3": {
+                    "pass": true,
+                    "old_path": "old.epub",
+                    "new_path": "new.epub",
+                    "old_pages": null,
+                    "new_pages": null,
                     "pages_ok": true,
                     "noto_fonts": 0,
                     "roundtrip_vi_ok": true,
@@ -1135,5 +1169,54 @@ mod tests {
         assert!(!merge_result_passed(&json!({ "pass": false })));
         assert!(merge_result_passed(&json!({ "status": "PASS" })));
         assert!(!merge_result_passed(&json!({})));
+    }
+
+    #[test]
+    fn rewrite_golden_sample_previews_fails_closed_on_non_string_values() {
+        let tmp = TempDir::new().unwrap();
+        let (ws, cache, _state) = make_state(&tmp);
+        fs::create_dir_all(golden_preview_dir(&cache, "mgh_10th").unwrap()).unwrap();
+
+        let mut report = json!({
+            "sample_previews": [
+                {
+                    "deliverable": "pdf_1to1",
+                    "slug": "ch01",
+                    "page_1based": 1,
+                    "old_png": 12345,
+                    "new_png": { "path": "evil.png" },
+                    "ssim_score": 0.9
+                },
+                {
+                    "deliverable": "pdf_1to1",
+                    "slug": "ch02",
+                    "page_1based": 2,
+                    "old_png": false,
+                    "new_png": null,
+                    "ssim_score": null
+                }
+            ]
+        });
+
+        rewrite_golden_sample_previews(&mut report, &cache, &ws, "mgh_10th");
+        let previews = report["sample_previews"].as_array().unwrap();
+        assert!(previews[0]["old_png"].is_null());
+        assert!(previews[0]["new_png"].is_null());
+        assert!(previews[1]["old_png"].is_null());
+        assert!(previews[1]["new_png"].is_null());
+    }
+
+    #[test]
+    fn ensure_not_live_cutover_refuses_when_book_profile_json_exists() {
+        let tmp = TempDir::new().unwrap();
+        let book_dir = tmp.path().join("books/mgh_10th");
+        fs::create_dir_all(&book_dir).unwrap();
+        assert!(ensure_not_live_cutover(&book_dir, "mgh_10th", "re-stage").is_ok());
+
+        fs::write(book_dir.join("book_profile.json"), b"{}").unwrap();
+        for action in ["re-stage", "build staged output for", "audit staged output for"] {
+            let err = ensure_not_live_cutover(&book_dir, "mgh_10th", action).unwrap_err();
+            assert!(err.contains("book_profile.json"), "unexpected err: {err}");
+        }
     }
 }

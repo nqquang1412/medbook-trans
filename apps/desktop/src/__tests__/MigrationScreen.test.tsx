@@ -402,10 +402,12 @@ describe("MigrationScreen & GoldenDiffViewer", () => {
     }) as HTMLButtonElement;
     expect(cutoverBtnFail.disabled).toBe(true);
 
-    // Verify :sha256_mismatch rendered distinctly from truly missing assets
-    expect(screen.getByText(/Lệch SHA-256 \(tài sản đóng băng\)/i)).toBeTruthy();
+    // Verify :sha256_mismatch rendered distinctly from truly missing assets (both status-pill--fail)
+    const shaPill = screen.getByText(/Lệch SHA-256 \(tài sản đóng băng\)/i);
+    expect(shaPill.className).toContain("status-pill--fail");
+    expect(shaPill.className).not.toContain("status-pill--warn");
     expect(screen.getByText(/ch58\/assets\/fig_p12_01_vi\.png/)).toBeTruthy();
-    expect(screen.getByText(/Thiếu tệp tài sản/i)).toBeTruthy();
+    expect(screen.getByText(/Thiếu tệp tài sản/i).className).toContain("status-pill--fail");
     expect(screen.getByText(/ch58\/assets\/fig_p99_missing_vi\.png/)).toBeTruthy();
   });
 
@@ -480,6 +482,8 @@ describe("MigrationScreen & GoldenDiffViewer", () => {
     expect(dialog.textContent).toContain(PASS_APPROVAL_HASH);
     expect(dialog.textContent).toContain("tools/ → legacy_tools/");
     expect(dialog.textContent).toContain("output/ → output_legacy_archive/");
+    expect(dialog.textContent).toContain("profile_hooks/");
+    expect(dialog.textContent).toContain("profile_hooks.py");
     expect(dialog.textContent).toMatch(/Hoàn tác|Rollback/i);
 
     // Cancel closes dialog without calling cutoverLegacyBook
@@ -820,5 +824,177 @@ describe("MigrationScreen & GoldenDiffViewer", () => {
         frozen_assets: [],
       });
     });
+  });
+
+  it("highlights nonzero deliverable defects and zero PDF bookmarks with golden-cell-fail", async () => {
+    const overview = createMockOverview({
+      oxford_5th: {
+        golden_report: createPassingReport("oxford_5th", {
+          pass: false,
+          deliverables: {
+            pdf_1to1: {
+              pass: false,
+              old_path: "old.pdf",
+              new_path: "new.pdf",
+              old_pages: 10,
+              new_pages: 10,
+              pages_ok: true,
+              noto_fonts: 1,
+              roundtrip_vi_ok: true,
+              cmyk_images: 2,
+              jpx_remaining: 3,
+              split_leaks: 4,
+              banned_leaks: 5,
+              broken_links: 6,
+              bookmarks_count: 0,
+              xml_ok: true,
+              errors: [],
+            },
+            epub3: {
+              pass: true,
+              old_path: "old.epub",
+              new_path: "new.epub",
+              old_pages: null,
+              new_pages: null,
+              pages_ok: true,
+              noto_fonts: 0,
+              roundtrip_vi_ok: true,
+              cmyk_images: 0,
+              jpx_remaining: 0,
+              split_leaks: 0,
+              banned_leaks: 0,
+              broken_links: 0,
+              bookmarks_count: 0,
+              xml_ok: true,
+              errors: [],
+            },
+          },
+        }),
+      },
+    });
+    const { api } = createMockApiHarness(overview);
+    render(<MigrationScreen api={api} onBack={vi.fn()} />);
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: /Danh sách 7 sách di trú/i,
+    });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /#2\s*oxford_5th/i }));
+
+    const table = await screen.findByRole("table", { name: /Ấn phẩm chuẩn/i });
+    const rows = within(table).getAllByRole("row");
+    const pdfCells = within(rows[1]).getAllByRole("cell");
+    // columns after row header: [status, pages, noto, roundtrip, cmyk, jpx, split, banned, broken, bookmarks, xml]
+    for (const idx of [2, 4, 5, 6, 7, 8, 9]) {
+      expect(pdfCells[idx].className).toContain("golden-cell-fail");
+    }
+    const epubCells = within(rows[2]).getAllByRole("cell");
+    expect(epubCells[9].className).not.toContain("golden-cell-fail");
+  });
+
+  it("ignores late progress events from a cancelled job and renders book.migration_order", async () => {
+    const overview = createMockOverview({
+      mgh_10th: { migration_order: 11 },
+    });
+    const harness = createMockApiHarness(overview);
+    const { api } = harness;
+    const stageDeferred = createDeferred<Record<string, unknown>>();
+    vi.mocked(api.stageLegacyMigration).mockReturnValueOnce(
+      stageDeferred.promise as ReturnType<TauriApi["stageLegacyMigration"]>
+    );
+
+    render(<MigrationScreen api={api} onBack={vi.fn()} />);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /Danh sách 7 sách di trú/i,
+    });
+    expect(within(sidebar).getByRole("button", { name: /#11\s*mgh_10th/i })).toBeTruthy();
+
+    await waitFor(() => {
+      expect(api.onJobProgress).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Chuyển đổi sang Book IR v1/i })
+    );
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-cancel-me",
+        pct: 40,
+        stage: "migrate_legacy_book",
+        message: "Đang chạy trước hủy",
+      });
+    });
+    expect(await screen.findByRole("progressbar")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Hủy$/i }));
+    await waitFor(() => {
+      expect(api.cancelJob).toHaveBeenCalledWith("job-cancel-me");
+    });
+
+    // Late event from the cancelled job must remain ignored
+    act(() => {
+      harness.emitJobProgress({
+        job_id: "job-cancel-me",
+        pct: 75,
+        stage: "migrate_legacy_book",
+        message: "LATE EVENT AFTER CANCEL",
+      });
+    });
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/LATE EVENT AFTER CANCEL/)).toBeNull();
+
+    await act(async () => {
+      stageDeferred.resolve({
+        schema_version: "1.0",
+        book_id: "mgh_10th",
+        units_migrated: 1,
+        batches_migrated: 1,
+        uid_parity_ok: true,
+        missing_uids: [],
+        extra_uids: [],
+        vi_text_diffs: 0,
+        vi_hash_sha256: VI_HASH,
+        legacy_vi_hash: VI_HASH,
+        frozen_assets: [],
+      });
+    });
+  });
+
+  it("cancels stale silent overview refresh warning on book switch and clears refreshWarning on non-silent error", async () => {
+    const { api } = createMockApiHarness();
+    const slowRefresh = createDeferred<BookMigrationSummary[]>();
+    render(<MigrationScreen api={api} onBack={vi.fn()} />);
+    await screen.findByRole("heading", { name: /mgh_10th/i });
+
+    // Trigger stage which kicks off a silent overview refresh that stalls
+    vi.mocked(api.getMigrationOverview).mockReturnValueOnce(slowRefresh.promise);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Chuyển đổi sang Book IR v1/i })
+    );
+    expect(
+      await screen.findByText(/Đã chuyển đổi mgh_10th sang Book IR v1/i)
+    ).toBeTruthy();
+
+    // Switch to oxford_5th BEFORE the silent refresh rejects -> warning must NOT appear
+    const sidebar = screen.getByRole("complementary", {
+      name: /Danh sách 7 sách di trú/i,
+    });
+    fireEvent.click(within(sidebar).getByRole("button", { name: /#2\s*oxford_5th/i }));
+    await screen.findByRole("heading", { name: /oxford_5th/i });
+
+    await act(async () => {
+      slowRefresh.reject("Stale Book A refresh failure");
+    });
+    expect(screen.queryByText(/Stale Book A refresh failure/i)).toBeNull();
+
+    // Trigger a fresh silent failure on oxford_5th (wait for warning), then fail manual refresh -> warning clears
+    vi.mocked(api.getMigrationOverview).mockRejectedValueOnce("Silent warn");
+    fireEvent.click(
+      screen.getByRole("button", { name: /Dựng thử 4 ấn phẩm chuẩn/i })
+    );
+    expect(await screen.findByText(/Silent warn/i)).toBeTruthy();
+
+    vi.mocked(api.getMigrationOverview).mockRejectedValueOnce("Manual refresh failed");
+    fireEvent.click(screen.getByRole("button", { name: /^Làm mới$/i }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByText(/Silent warn/i)).toBeNull();
   });
 });

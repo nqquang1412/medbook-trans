@@ -373,6 +373,26 @@ pub fn verify_golden_approval_hash(staged_dir: &Path, expected_hash: &str) -> Re
         )));
     }
 
+    let deliverables = report
+        .get("deliverables")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit report deliverables must be a JSON object".into())
+        })?;
+    for deliv in &profile.deliverables {
+        let key = deliverable_key(*deliv);
+        let entry = deliverables.get(key).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "golden audit report missing required profile deliverable {key:?}"
+            ))
+        })?;
+        if entry.get("pass").and_then(Value::as_bool) != Some(true) {
+            return Err(CoreError::Validation(format!(
+                "golden audit deliverable {key:?} did not pass"
+            )));
+        }
+    }
+
     Ok(report)
 }
 
@@ -408,6 +428,8 @@ pub fn execute_book_cutover(
     let profile_path = book_dir.join("book_profile.json");
     let staged_hooks_dir = staged_dir.join("profile_hooks");
     let live_hooks_dir = book_dir.join("profile_hooks");
+    let staged_hooks_file = staged_dir.join("profile_hooks.py");
+    let live_hooks_file = book_dir.join("profile_hooks.py");
 
     if !output_dir.is_dir() {
         return Err(CoreError::Validation(format!(
@@ -421,41 +443,65 @@ pub fn execute_book_cutover(
             staged_dir.display()
         )));
     }
-    if tools_dir.exists() && !tools_dir.is_dir() {
+    if path_exists_nofollow(&tools_dir) && !tools_dir.is_dir() {
         return Err(CoreError::Validation(format!(
             "refusing cutover: tools path exists but is not a directory: {}",
             tools_dir.display()
         )));
     }
-    if staged_hooks_dir.exists() && !staged_hooks_dir.is_dir() {
+    if path_exists_nofollow(&staged_hooks_dir) && !staged_hooks_dir.is_dir() {
         return Err(CoreError::Validation(format!(
             "refusing cutover: staged profile_hooks path exists but is not a directory: {}",
             staged_hooks_dir.display()
         )));
     }
-    if legacy_tools_dir.exists() {
+    let has_staged_hooks_file = match fs::symlink_metadata(&staged_hooks_file) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Validation(format!(
+                    "refusing cutover: staged profile_hooks.py path exists but is not a regular file: {}",
+                    staged_hooks_file.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(CoreError::Validation(format!(
+                "refusing cutover: cannot inspect staged profile_hooks.py at {}: {err}",
+                staged_hooks_file.display()
+            )));
+        }
+    };
+    if path_exists_nofollow(&legacy_tools_dir) {
         return Err(CoreError::Validation(format!(
             "refusing cutover: archive path already exists: {}",
             legacy_tools_dir.display()
         )));
     }
-    if archive_dir.exists() {
+    if path_exists_nofollow(&archive_dir) {
         return Err(CoreError::Validation(format!(
             "refusing cutover: archive path already exists: {}",
             archive_dir.display()
         )));
     }
-    if profile_path.exists() {
+    if path_exists_nofollow(&profile_path) {
         return Err(CoreError::Validation(format!(
             "refusing cutover: book_profile.json already exists at {}",
             profile_path.display()
         )));
     }
     let has_staged_hooks = staged_hooks_dir.is_dir();
-    if has_staged_hooks && live_hooks_dir.exists() {
+    if has_staged_hooks && path_exists_nofollow(&live_hooks_dir) {
         return Err(CoreError::Validation(format!(
             "refusing cutover: profile_hooks already exists at {}",
             live_hooks_dir.display()
+        )));
+    }
+    if has_staged_hooks_file && path_exists_nofollow(&live_hooks_file) {
+        return Err(CoreError::Validation(format!(
+            "refusing cutover: profile_hooks.py already exists at {}",
+            live_hooks_file.display()
         )));
     }
 
@@ -466,7 +512,7 @@ pub fn execute_book_cutover(
         )));
     }
 
-    let mut moves = Vec::with_capacity(5);
+    let mut moves = Vec::with_capacity(6);
     if tools_dir.is_dir() {
         moves.push(PlannedMove {
             src: tools_dir,
@@ -494,6 +540,13 @@ pub fn execute_book_cutover(
             src: output_dir.join("profile_hooks"),
             dst: live_hooks_dir,
             label: "output/profile_hooks -> profile_hooks".to_string(),
+        });
+    }
+    if has_staged_hooks_file {
+        moves.push(PlannedMove {
+            src: output_dir.join("profile_hooks.py"),
+            dst: live_hooks_file,
+            label: "output/profile_hooks.py -> profile_hooks.py".to_string(),
         });
     }
 
@@ -570,6 +623,7 @@ pub fn rollback_book_cutover(
     let staged_dir = book_dir.join("output_migrated");
     let profile_path = book_dir.join("book_profile.json");
     let live_hooks_dir = book_dir.join("profile_hooks");
+    let live_hooks_file = book_dir.join("profile_hooks.py");
 
     if !archive_dir.is_dir() {
         return Err(CoreError::Validation(format!(
@@ -583,35 +637,65 @@ pub fn rollback_book_cutover(
             output_dir.display()
         )));
     }
-    if staged_dir.exists() {
+    if path_exists_nofollow(&staged_dir) {
         return Err(CoreError::Validation(format!(
             "refusing rollback: output_migrated already exists at {}",
             staged_dir.display()
         )));
     }
-    if legacy_tools_dir.exists() && (!legacy_tools_dir.is_dir() || tools_dir.exists()) {
+    if path_exists_nofollow(&legacy_tools_dir)
+        && (!legacy_tools_dir.is_dir() || path_exists_nofollow(&tools_dir))
+    {
         return Err(CoreError::Validation(
             "refusing rollback: cannot restore legacy_tools -> tools cleanly".into(),
         ));
     }
-    if profile_path.exists()
-        && (!profile_path.is_file() || output_dir.join("book_profile.staged.json").exists())
+    if path_exists_nofollow(&profile_path)
+        && (!profile_path.is_file()
+            || path_exists_nofollow(&output_dir.join("book_profile.staged.json")))
     {
         return Err(CoreError::Validation(
             "refusing rollback: cannot restore book_profile.json -> book_profile.staged.json cleanly"
                 .into(),
         ));
     }
-    if live_hooks_dir.exists()
-        && (!live_hooks_dir.is_dir() || output_dir.join("profile_hooks").exists())
+    if path_exists_nofollow(&live_hooks_dir)
+        && (!live_hooks_dir.is_dir() || path_exists_nofollow(&output_dir.join("profile_hooks")))
     {
         return Err(CoreError::Validation(
             "refusing rollback: cannot restore profile_hooks -> output/profile_hooks cleanly"
                 .into(),
         ));
     }
+    let has_live_hooks_file = match fs::symlink_metadata(&live_hooks_file) {
+        Ok(meta) => {
+            if !meta.file_type().is_file()
+                || path_exists_nofollow(&output_dir.join("profile_hooks.py"))
+            {
+                return Err(CoreError::Validation(
+                    "refusing rollback: cannot restore profile_hooks.py -> output/profile_hooks.py cleanly"
+                        .into(),
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(CoreError::Validation(format!(
+                "refusing rollback: cannot inspect profile_hooks.py at {}: {err}",
+                live_hooks_file.display()
+            )));
+        }
+    };
 
-    let mut moves = Vec::with_capacity(5);
+    let mut moves = Vec::with_capacity(6);
+    if has_live_hooks_file {
+        moves.push(PlannedMove {
+            src: live_hooks_file,
+            dst: output_dir.join("profile_hooks.py"),
+            label: "profile_hooks.py -> output_migrated/profile_hooks.py".to_string(),
+        });
+    }
     if live_hooks_dir.is_dir() {
         moves.push(PlannedMove {
             src: live_hooks_dir,
@@ -773,6 +857,22 @@ fn is_retryable_rename_error(err: &io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 183))
 }
 
+fn path_exists_nofollow(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+fn deliverable_key(d: Deliverable) -> &'static str {
+    match d {
+        Deliverable::Pdf1To1 => "pdf_1to1",
+        Deliverable::PdfReflowA4 => "pdf_reflow_a4",
+        Deliverable::Epub3 => "epub3",
+        Deliverable::Epub3Lite => "epub3_lite",
+    }
+}
+
 fn verify_all_golden_gates_passed(report: &Value) -> Result<()> {
     for gate_key in ["uid_parity", "qa_gate", "assets_parity"] {
         if report
@@ -786,6 +886,82 @@ fn verify_all_golden_gates_passed(report: &Value) -> Result<()> {
             )));
         }
     }
+
+    let uid_parity = report
+        .get("uid_parity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit uid_parity must be a JSON object".into())
+        })?;
+    let legacy_vi_hash = uid_parity
+        .get("legacy_vi_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit uid_parity missing string legacy_vi_hash".into())
+        })?;
+    let migrated_vi_hash = uid_parity
+        .get("migrated_vi_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit uid_parity missing string migrated_vi_hash".into())
+        })?;
+    if legacy_vi_hash.is_empty() || legacy_vi_hash != migrated_vi_hash {
+        return Err(CoreError::Validation(
+            "golden audit uid_parity legacy_vi_hash does not match migrated_vi_hash".into(),
+        ));
+    }
+    if uid_parity.get("vi_text_diffs").and_then(Value::as_u64) != Some(0) {
+        return Err(CoreError::Validation(
+            "golden audit uid_parity.vi_text_diffs must be 0".into(),
+        ));
+    }
+    for array_key in ["missing_uids", "extra_uids"] {
+        if !uid_parity
+            .get(array_key)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(CoreError::Validation(format!(
+                "golden audit uid_parity.{array_key} must be an empty array"
+            )));
+        }
+    }
+
+    let qa_gate = report
+        .get("qa_gate")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit qa_gate must be a JSON object".into())
+        })?;
+    for zero_key in ["errors_count", "warnings_count", "missing_vi"] {
+        if qa_gate.get(zero_key).and_then(Value::as_u64) != Some(0) {
+            return Err(CoreError::Validation(format!(
+                "golden audit qa_gate.{zero_key} must be 0"
+            )));
+        }
+    }
+
+    let assets_parity = report
+        .get("assets_parity")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::Validation("golden audit assets_parity must be a JSON object".into())
+        })?;
+    if assets_parity.get("cmyk_assets").and_then(Value::as_u64) != Some(0) {
+        return Err(CoreError::Validation(
+            "golden audit assets_parity.cmyk_assets must be 0".into(),
+        ));
+    }
+    if !assets_parity
+        .get("missing_assets")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(CoreError::Validation(
+            "golden audit assets_parity.missing_assets must be an empty array".into(),
+        ));
+    }
+
     let deliverables = report
         .get("deliverables")
         .and_then(Value::as_object)

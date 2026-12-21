@@ -213,7 +213,7 @@ export function GoldenDiffViewer({ report }: GoldenDiffViewerProps) {
             <ul className="golden-asset-issues">
               {shaMismatchAssets.map((assetPath) => (
                 <li key={`sha-${assetPath}`} className="golden-asset-issue-item">
-                  <span className="status-pill status-pill--warn">
+                  <span className="status-pill status-pill--fail">
                     Lệch SHA-256 (tài sản đóng băng)
                   </span>
                   <code>{assetPath}</code>
@@ -260,6 +260,7 @@ export function GoldenDiffViewer({ report }: GoldenDiffViewerProps) {
               <tbody>
                 {orderedDeliverables.map((key) => {
                   const row = report.deliverables[key]!;
+                  const isPdf = key === "pdf_1to1" || key === "pdf_reflow_a4";
                   return (
                     <tr key={key}>
                       <th scope="row" className="cell-slug">
@@ -283,7 +284,13 @@ export function GoldenDiffViewer({ report }: GoldenDiffViewerProps) {
                           {formatPagesRange(row)}
                         </span>
                       </td>
-                      <td className="col-num tabular-nums">{row.noto_fonts}</td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.noto_fonts > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.noto_fonts}
+                      </td>
                       <td className="col-center">
                         <span
                           className={`status-pill ${
@@ -295,12 +302,50 @@ export function GoldenDiffViewer({ report }: GoldenDiffViewerProps) {
                           {row.roundtrip_vi_ok ? "OK" : "FAIL"}
                         </span>
                       </td>
-                      <td className="col-num tabular-nums">{row.cmyk_images}</td>
-                      <td className="col-num tabular-nums">{row.jpx_remaining}</td>
-                      <td className="col-num tabular-nums">{row.split_leaks}</td>
-                      <td className="col-num tabular-nums">{row.banned_leaks}</td>
-                      <td className="col-num tabular-nums">{row.broken_links}</td>
-                      <td className="col-num tabular-nums">{row.bookmarks_count}</td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.cmyk_images > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.cmyk_images}
+                      </td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.jpx_remaining > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.jpx_remaining}
+                      </td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.split_leaks > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.split_leaks}
+                      </td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.banned_leaks > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.banned_leaks}
+                      </td>
+                      <td
+                        className={`col-num tabular-nums${
+                          row.broken_links > 0 ? " golden-cell-fail" : ""
+                        }`}
+                      >
+                        {row.broken_links}
+                      </td>
+                      <td
+                        className={`col-num tabular-nums${
+                          isPdf && row.bookmarks_count === 0
+                            ? " golden-cell-fail"
+                            : ""
+                        }`}
+                      >
+                        {row.bookmarks_count}
+                      </td>
                       <td className="col-center">
                         <span
                           className={`status-pill ${

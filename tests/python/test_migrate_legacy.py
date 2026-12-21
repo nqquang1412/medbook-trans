@@ -1150,3 +1150,82 @@ def test_migrate_flattens_non_frozen_rgba_vi_png_preserving_dpi_and_barash_froze
             br / "output" / "app05" / "assets" / fname
         )
 
+
+def test_validate_safe_path_str_rejects_mixed_unc_and_drive_relative() -> None:
+    from booktranslate_core.migrate_legacy import _validate_safe_path_str
+
+    for bad in (r"\/server\share", r"/\server\share", r"\\server\share", "//server/share", "C:rel/path", "C:"):
+        with pytest.raises(ValueError):
+            _validate_safe_path_str(bad, "test_path")
+    assert _validate_safe_path_str("C:/safe/path", "test_path") == "C:/safe/path"
+
+
+def test_convert_batch_preserves_zero_split_ratio_and_guards_bad_cell_spans() -> None:
+    from booktranslate_core.migrate_legacy import _convert_batch_dict, _convert_cell_spans
+
+    assert _convert_cell_spans([{"row": "bad", "col": 0, "rowspan": 1, "colspan": 1}, {"row": 1, "col": 2, "rowspan": 2, "colspan": 1}]) == [
+        {"row": 1, "col": 2, "rowspan": 2, "colspan": 1}
+    ]
+    assert _convert_cell_spans([[[None, 2], ["x", 1], [2, 1]]]) == [
+        {"row": 0, "col": 2, "rowspan": 2, "colspan": 1}
+    ]
+
+    batch_ir, _ = _convert_batch_dict(
+        {
+            "book_id": "mgh_10th",
+            "slug": "ch01",
+            "batch": 1,
+            "pages": [1, 1],
+            "units": [
+                {
+                    "uid": "p1_u01",
+                    "page_no": 1,
+                    "kind": "p",
+                    "en": "Hello world",
+                    "vi": "Xin chào ||SPLIT|| thế giới",
+                    "split_needed": False,
+                    "split_ratio": 0.0,
+                    "split_target_uid": "p1_u02",
+                }
+            ],
+        },
+        book_id="mgh_10th",
+        default_slug="ch01",
+        filename="batch_01_vi.json",
+        fallback_idx=1,
+    )
+    legacy_split = batch_ir["units"][0]["raw_extra"]["legacy_split"]
+    assert "split_ratio" in legacy_split and legacy_split["split_ratio"] == 0.0
+    assert "split_needed" not in legacy_split
+
+
+def test_flatten_to_rgb_png_handles_pa_mode_preserving_dpi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+    from booktranslate_core.migrate_legacy import _flatten_to_rgb_png
+
+    # Pillow's PNG encoder cannot write mode "PA" directly, so return a real in-memory PA image
+    # (matching a paletted-alpha image decoded by Pillow from legacy sources) via Image.open.
+    pa_img = Image.new("PA", (16, 10), color=(0, 128))
+    pa_img.putpalette([200, 0, 0] + [0, 0, 0] * 255)
+    pa_img.info["dpi"] = (300, 300)
+    src = tmp_path / "fig_pa_vi.png"
+    dst = tmp_path / "fig_pa_out.png"
+    orig_open = Image.open
+
+    def _fake_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == src:
+            return pa_img
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", _fake_open)
+
+    assert _flatten_to_rgb_png(src, dst) is True
+    with Image.open(dst) as im:
+        assert im.mode == "RGB"
+        r, g, b = im.getpixel((0, 0))
+        assert 220 <= r <= 235 and 120 <= g <= 135 and 120 <= b <= 135
+        dpi = im.info.get("dpi")
+        assert dpi is not None and abs(float(dpi[0]) - 300.0) <= 2.0
+

@@ -802,9 +802,10 @@ def _handle_migrate_legacy_book(ctx: JobContext, params: dict[str, Any]) -> dict
     from booktranslate_core.golden_audit import _validate_book_id, _validate_safe_path_str
 
     raw_book_id = params.get("book_id")
+    book_id: str | None = None
     if raw_book_id is not None:
         try:
-            _validate_book_id(raw_book_id)
+            book_id = _validate_book_id(raw_book_id)
         except ValueError as exc:
             raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 
@@ -816,9 +817,15 @@ def _handle_migrate_legacy_book(ctx: JobContext, params: dict[str, Any]) -> dict
     except ValueError as exc:
         raise RpcError(ERR_INVALID_PARAMS, str(exc)) from exc
 
+    if book_id is not None and book_id != book_dir.name:
+        raise RpcError(
+            ERR_INVALID_PARAMS,
+            f"book_id {book_id!r} does not match book_dir name {book_dir.name!r}",
+        )
+
     out_migrated_dir = _optional_safe_dir(params, "out_migrated_dir")
     unit_slugs = _optional_str_list(params, "unit_slugs")
-    profile = _resolve_optional_profile(params, book_id=book_dir.name, book_dir=book_dir)
+    profile = _resolve_optional_profile(params, book_id=book_id or book_dir.name, book_dir=book_dir)
 
     ctx.check_cancelled()
     import jsonschema

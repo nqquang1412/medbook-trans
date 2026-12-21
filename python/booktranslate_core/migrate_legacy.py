@@ -213,8 +213,10 @@ def _validate_safe_path_str(raw: Path | str, label: str) -> str:
         raise ValueError(f"{label} must be a non-empty path")
     if "\x00" in s:
         raise ValueError(f"{label} contains NUL byte: {s!r}")
-    if s.startswith(r"\\") or s.startswith("//"):
+    if len(s) >= 2 and s[0] in ("\\", "/") and s[1] in ("\\", "/"):
         raise ValueError(f"{label} must not be a UNC or device path: {s!r}")
+    if _DRIVE_PREFIX_RE.match(s) and (len(s) < 3 or s[2] not in ("/", "\\")):
+        raise ValueError(f"{label} must not be a drive-relative path: {s!r}")
     # Reject NTFS alternate data streams (any ':' after optional drive letter)
     rest = s[2:] if _DRIVE_PREFIX_RE.match(s) else s
     if ":" in rest:
@@ -613,12 +615,13 @@ def _convert_cell_spans(raw_spans: Any) -> list[dict[str, int]]:
                 and not isinstance(c, bool)
                 and not isinstance(rs, bool)
                 and not isinstance(cs, bool)
-                and int(r) >= 0
-                and int(c) >= 0
-                and int(rs) >= 1
-                and int(cs) >= 1
             ):
-                out.append({"row": int(r), "col": int(c), "rowspan": int(rs), "colspan": int(cs)})
+                try:
+                    ri, ci, rsi, csi = int(r), int(c), int(rs), int(cs)
+                except (TypeError, ValueError):
+                    continue
+                if ri >= 0 and ci >= 0 and rsi >= 1 and csi >= 1:
+                    out.append({"row": ri, "col": ci, "rowspan": rsi, "colspan": csi})
         return out
 
     # Legacy 3D matrix: [[[rowspan, colspan], ...], ...]
@@ -632,7 +635,10 @@ def _convert_cell_spans(raw_spans: Any) -> list[dict[str, int]]:
             rs_raw, cs_raw = cell[0], cell[1]
             if isinstance(rs_raw, bool) or isinstance(cs_raw, bool):
                 continue
-            rs, cs = int(rs_raw), int(cs_raw)
+            try:
+                rs, cs = int(rs_raw), int(cs_raw)
+            except (TypeError, ValueError):
+                continue
             if rs >= 1 and cs >= 1 and (rs > 1 or cs > 1):
                 spans.append({"row": r_idx, "col": c_idx, "rowspan": rs, "colspan": cs})
     return spans
@@ -816,7 +822,7 @@ def _convert_batch_dict(
         split_legacy = {
             k: u[k]
             for k in ("split_needed", "split_ratio", "split_ratios", "split_target_uid", "split_target_uids")
-            if k in u and u[k] not in (None, False, [])
+            if k in u and u[k] is not None and u[k] is not False and u[k] != []
         }
         if split_legacy:
             raw_extra["legacy_split"] = split_legacy
@@ -1461,7 +1467,7 @@ def _flatten_to_rgb_png(src_file: Path, dst_file: Path) -> bool:
         if im.mode == "RGB":
             return False
         dpi = im.info.get("dpi")
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
             canvas = Image.new("RGB", rgba.size, (255, 255, 255))
             canvas.paste(rgba, mask=rgba.getchannel("A"))

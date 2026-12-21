@@ -1456,3 +1456,12 @@ def test_reflow_and_epub_css_include_ol_overline_rule(tmp_path: Path):
         css = zf.read(css_name).decode("utf-8")
         assert '<span class="ol">P</span>' in xhtml
         assert ".ol, .overline { text-decoration: overline; }" in css
+
+
+def test_check_no_unsafe_path_tokens_rejects_mixed_slash_unc_and_device() -> None:
+    from booktranslate_core._render_common import _check_no_unsafe_path_tokens
+
+    for bad in (r"\/server\share", r"/\server\share", r"\\server\share", "//server/share"):
+        with pytest.raises(ValueError):
+            _check_no_unsafe_path_tokens(bad, "asset_path")
+    assert _check_no_unsafe_path_tokens("assets/fig_01_vi.png", "asset_path") == "assets/fig_01_vi.png"

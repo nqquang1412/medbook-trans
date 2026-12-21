@@ -366,12 +366,12 @@ def _resolve_requested_deliverables(
         if not isinstance(profile, dict):
             raise ValueError("profile must be a dictionary")
         eff_profile = profile
-    elif book_id in LEGACY_BOOK_DELIVERABLES:
-        eff_profile = build_legacy_book_profile(book_id, book_dir=new_dir)
     elif (new_dir / "book_profile.staged.json").is_file():
         eff_profile = load_profile(new_dir / "book_profile.staged.json")
     elif (new_dir / "book_profile.json").is_file():
         eff_profile = load_profile(new_dir / "book_profile.json")
+    elif book_id in LEGACY_BOOK_DELIVERABLES:
+        eff_profile = build_legacy_book_profile(book_id, book_dir=new_dir)
 
     if eff_profile is not None and eff_profile.get("deliverables") is not None:
         requested = validate_deliverables(eff_profile["deliverables"])
@@ -656,7 +656,8 @@ def _audit_deliverables(
                     old_fb is None
                     and new_fb is not None
                     and variant in ("pdf_reflow_a4", "epub3")
-                    and any(_find_unit_file(old_dir, sl, variant) is not None for sl in slugs)
+                    and bool(slugs)
+                    and all(_find_unit_file(old_dir, sl, variant) is not None for sl in slugs)
                 )
                 pairs.append(("fullbook", old_fb, new_fb, allow_missing))
 

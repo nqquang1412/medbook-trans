@@ -14,7 +14,7 @@ import pytest
 from booktranslate_core import golden_audit
 from booktranslate_core._render_common import FONT_TIMES, load_shared_epub_builder
 from booktranslate_core.migrate_legacy import BARASH_FROZEN_ASSETS
-from booktranslate_core.models import _get_validator
+from booktranslate_core.models import _get_validator, write_json_utf8
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -565,4 +565,67 @@ def test_fullbook_scope_allows_missing_legacy_fullbook_only_for_non_1to1_when_un
     rep_no_unit_base = golden_audit.verify_golden_diff("miller_10th", old_dir, new_dir)
     assert rep_no_unit_base["pass"] is False
     assert rep_no_unit_base["deliverables"]["pdf_reflow_a4"]["pass"] is False
+
+
+def test_fullbook_missing_legacy_non_1to1_requires_all_unit_baselines_and_prefers_disk_profiles(
+    tmp_path: Path,
+):
+    vi_txt = "Tiêm tĩnh mạch propofol 2 mg/kg cho bệnh nhân."
+    old_dir = tmp_path / "old_multi"
+    new_dir = tmp_path / "new_multi"
+    for slug in ("ch85", "ch86"):
+        _write_unit_batches(old_dir / slug, book_id="miller_10th", slug=slug, vi_text=vi_txt, schema_mode="legacy")
+        _write_unit_batches(new_dir / slug, book_id="miller_10th", slug=slug, vi_text=vi_txt, schema_mode="ir")
+
+    _make_vi_pdf(old_dir / "Miller10e_VI_FullBook_87Chapters_2B.pdf", [vi_txt])
+    # Only ch85 has legacy unit reflow baseline; ch86 is missing!
+    _make_vi_pdf(old_dir / "ch85" / "ch85_V1_1Col.pdf", [vi_txt])
+    _make_vi_epub(old_dir / "ch85" / "ch85_V1_Reader.epub", vi_txt)
+    _make_vi_epub(old_dir / "ch86" / "ch86_V1_Reader.epub", vi_txt)
+
+    _make_vi_pdf(new_dir / "miller_10th_VI_FullBook_1to1.pdf", [vi_txt])
+    _make_vi_pdf(new_dir / "miller_10th_VI_FullBook_Reflow.pdf", [vi_txt])
+    _make_vi_epub(new_dir / "miller_10th_VI_FullBook.epub", vi_txt)
+
+    rep_partial = golden_audit.verify_golden_diff("miller_10th", old_dir, new_dir)
+    assert rep_partial["deliverables"]["pdf_reflow_a4"]["pass"] is False
+    assert rep_partial["deliverables"]["epub3"]["pass"] is True
+
+    # Staged / live profile on disk must take precedence over LEGACY_BOOK_DELIVERABLES when profile=None
+    staged_prof = {
+        "schema_version": "1.0",
+        "book_id": "miller_10th",
+        "title_en": "Miller 10e",
+        "title_vi": "Miller 10",
+        "source_pdf": "miller.pdf",
+        "pdf_class": "vector_born_digital",
+        "publisher_preset": "elsevier",
+        "language_variant": "us",
+        "geometry": {
+            "page_size_pt": [612.0, 792.0],
+            "columns": 2,
+            "recto_verso_offset_pt": 0.0,
+            "page_number_offset": 0,
+        },
+        "deliverables": ["pdf_1to1"],
+        "tier1_policy": {
+            "vector_fill_false": True,
+            "raster_default_dpi": 300,
+            "force_srgb": True,
+            "transcode_jpx": True,
+        },
+    }
+    write_json_utf8(new_dir / "book_profile.staged.json", staged_prof)
+    resolved_staged = golden_audit._resolve_requested_deliverables(
+        "miller_10th", old_dir, new_dir, profile=None, slugs=["ch85", "ch86"]
+    )
+    assert resolved_staged == ["pdf_1to1"]
+
+    (new_dir / "book_profile.staged.json").unlink()
+    staged_prof["deliverables"] = ["epub3"]
+    write_json_utf8(new_dir / "book_profile.json", staged_prof)
+    resolved_live = golden_audit._resolve_requested_deliverables(
+        "miller_10th", old_dir, new_dir, profile=None, slugs=["ch85", "ch86"]
+    )
+    assert resolved_live == ["epub3"]
 

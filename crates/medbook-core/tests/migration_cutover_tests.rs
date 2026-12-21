@@ -110,6 +110,24 @@ fn build_passing_audit_report(book_id: &str, old_dir: &Path, new_dir: &Path) -> 
                 "bookmarks_count": 3,
                 "xml_ok": true,
                 "errors": []
+            },
+            "epub3": {
+                "pass": true,
+                "old_path": "old.epub",
+                "new_path": "new.epub",
+                "old_pages": null,
+                "new_pages": null,
+                "pages_ok": true,
+                "noto_fonts": 0,
+                "roundtrip_vi_ok": true,
+                "cmyk_images": 0,
+                "jpx_remaining": 0,
+                "split_leaks": 0,
+                "banned_leaks": 0,
+                "broken_links": 0,
+                "bookmarks_count": 3,
+                "xml_ok": true,
+                "errors": []
             }
         },
         "sample_previews": []
@@ -892,4 +910,167 @@ fn cutover_rolls_back_disk_and_leaves_db_unchanged_when_single_tx_commit_aborts(
     assert!(!barash.is_migrated);
     assert!(barash.profile_path.is_none());
     assert_eq!(db.list_units("barash_9th").unwrap(), prior_units);
+}
+
+#[test]
+fn cutover_and_rollback_move_profile_hooks_py_and_refuse_collisions_and_bad_gates() {
+    let tmp = TempDirGuard::new("medbook_cutover_hooks_file");
+    let ws = tmp.path();
+    let (book_dir, approval_hash) = setup_staged_book(ws, "oxford_5th", true, true);
+    let staged_dir = book_dir.join("output_migrated");
+    let hook_file_bytes = b"def apply_hooks():\n    return 'oxford'\n";
+    fs::write(staged_dir.join("profile_hooks.py"), hook_file_bytes).unwrap();
+    let mut db = StudioDb::open_in_memory().unwrap();
+
+    // Refuse cutover when live profile_hooks.py already exists (collision).
+    fs::write(book_dir.join("profile_hooks.py"), b"existing-live-hook").unwrap();
+    assert!(execute_book_cutover(ws, "oxford_5th", &approval_hash, true, &mut db).is_err());
+    fs::remove_file(book_dir.join("profile_hooks.py")).unwrap();
+
+    // Refuse cutover when staged profile_hooks.py is a directory (not a regular file).
+    let saved_hook = staged_dir.join("profile_hooks.py");
+    fs::remove_file(&saved_hook).unwrap();
+    fs::create_dir_all(&saved_hook).unwrap();
+    assert!(execute_book_cutover(ws, "oxford_5th", &approval_hash, true, &mut db).is_err());
+    fs::remove_dir_all(&saved_hook).unwrap();
+    fs::write(&saved_hook, hook_file_bytes).unwrap();
+
+    // Refuse cutover if a dangling symlink occupies an archive path (when OS allows symlinks).
+    #[cfg(unix)]
+    {
+        let dangling = book_dir.join("legacy_tools");
+        std::os::unix::fs::symlink(book_dir.join("does_not_exist_target"), &dangling).unwrap();
+        assert!(execute_book_cutover(ws, "oxford_5th", &approval_hash, true, &mut db).is_err());
+        fs::remove_file(&dangling).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let dangling = book_dir.join("legacy_tools");
+        if std::os::windows::fs::symlink_file(book_dir.join("does_not_exist_target"), &dangling)
+            .is_ok()
+        {
+            assert!(
+                execute_book_cutover(ws, "oxford_5th", &approval_hash, true, &mut db).is_err()
+            );
+            fs::remove_file(&dangling).unwrap();
+        }
+    }
+
+    // Valid cutover moves output/profile_hooks.py -> profile_hooks.py
+    let cut = execute_book_cutover(ws, "oxford_5th", &approval_hash, true, &mut db)
+        .expect("cutover with profile_hooks.py");
+    assert!(cut
+        .moved_paths
+        .iter()
+        .any(|m| m == "output/profile_hooks.py -> profile_hooks.py"));
+    assert_eq!(
+        fs::read(book_dir.join("profile_hooks.py")).unwrap(),
+        hook_file_bytes
+    );
+    assert!(!book_dir.join("output").join("profile_hooks.py").exists());
+
+    // Refuse rollback if output/profile_hooks.py collides with live profile_hooks.py
+    fs::write(
+        book_dir.join("output").join("profile_hooks.py"),
+        b"collision-copy",
+    )
+    .unwrap();
+    assert!(rollback_book_cutover(ws, "oxford_5th", true, &mut db).is_err());
+    fs::remove_file(book_dir.join("output").join("profile_hooks.py")).unwrap();
+
+    // Refuse rollback if live profile_hooks.py is replaced with a directory
+    fs::remove_file(book_dir.join("profile_hooks.py")).unwrap();
+    fs::create_dir_all(book_dir.join("profile_hooks.py")).unwrap();
+    assert!(rollback_book_cutover(ws, "oxford_5th", true, &mut db).is_err());
+    fs::remove_dir_all(book_dir.join("profile_hooks.py")).unwrap();
+    fs::write(book_dir.join("profile_hooks.py"), hook_file_bytes).unwrap();
+
+    // Valid rollback restores profile_hooks.py -> output_migrated/profile_hooks.py
+    let rb = rollback_book_cutover(ws, "oxford_5th", true, &mut db)
+        .expect("rollback with profile_hooks.py");
+    assert!(rb
+        .restored_paths
+        .iter()
+        .any(|m| m == "profile_hooks.py -> output_migrated/profile_hooks.py"));
+    assert!(!book_dir.join("profile_hooks.py").exists());
+    assert_eq!(
+        fs::read(staged_dir.join("profile_hooks.py")).unwrap(),
+        hook_file_bytes
+    );
+}
+
+#[test]
+fn verify_golden_approval_hash_rejects_tampered_unhashed_uid_parity_and_missing_profile_deliverable()
+{
+    let tmp = TempDirGuard::new("medbook_golden_deep_gates");
+    let ws = tmp.path();
+    let (book_dir, _good_hash) = setup_staged_book(ws, "mgh_10th", false, false);
+    let staged_dir = book_dir.join("output_migrated");
+    let report_path = staged_dir.join("golden_audit_report.json");
+    let orig_bytes = fs::read(&report_path).unwrap();
+
+    type ReportMutator = fn(&mut Value);
+
+    // Unhashed uid_parity mutations keep approval_hash mathematically valid — deep gate checks must reject them.
+    let tamper_cases: [(&str, ReportMutator); 4] = [
+        ("vi_text_diffs", |r| r["uid_parity"]["vi_text_diffs"] = json!(1)),
+        ("legacy_vi_hash_mismatch", |r| {
+            r["uid_parity"]["legacy_vi_hash"] = json!("c".repeat(64))
+        }),
+        ("missing_uids_non_empty", |r| {
+            r["uid_parity"]["missing_uids"] = json!(["p1_u01"])
+        }),
+        ("extra_uids_non_empty", |r| {
+            r["uid_parity"]["extra_uids"] = json!(["p1_u99"])
+        }),
+    ];
+    for (label, mutate) in tamper_cases {
+        let mut rep: Value = serde_json::from_slice(&orig_bytes).unwrap();
+        mutate(&mut rep);
+        let recomputed = compute_golden_approval_hash(&rep).unwrap();
+        rep["approval_hash"] = json!(recomputed);
+        fs::write(&report_path, serde_json::to_vec(&rep).unwrap()).unwrap();
+        assert!(
+            verify_golden_approval_hash(&staged_dir, &recomputed).is_err(),
+            "expected deep gate rejection for {label}"
+        );
+    }
+
+    // Profile deliverable missing from report.deliverables must be rejected even with valid hash.
+    let mut missing_deliv: Value = serde_json::from_slice(&orig_bytes).unwrap();
+    missing_deliv["deliverables"]
+        .as_object_mut()
+        .unwrap()
+        .remove("epub3");
+    let missing_hash = compute_golden_approval_hash(&missing_deliv).unwrap();
+    missing_deliv["approval_hash"] = json!(missing_hash);
+    fs::write(&report_path, serde_json::to_vec(&missing_deliv).unwrap()).unwrap();
+    assert!(
+        verify_golden_approval_hash(&staged_dir, &missing_hash).is_err(),
+        "expected rejection when profile deliverable epub3 is missing from report.deliverables"
+    );
+
+    // Non-zero qa_gate warning / assets_parity cmyk_assets / missing_assets must be rejected.
+    let extra_cases: [(&str, ReportMutator); 3] = [
+        ("qa_warnings", |r| {
+            r["qa_gate"]["warnings_count"] = json!(1)
+        }),
+        ("cmyk_assets", |r| {
+            r["assets_parity"]["cmyk_assets"] = json!(1)
+        }),
+        ("missing_assets", |r| {
+            r["assets_parity"]["missing_assets"] = json!(["ch01/assets/fig_vi.png"])
+        }),
+    ];
+    for (label, mutate) in extra_cases {
+        let mut rep: Value = serde_json::from_slice(&orig_bytes).unwrap();
+        mutate(&mut rep);
+        let recomputed = compute_golden_approval_hash(&rep).unwrap();
+        rep["approval_hash"] = json!(recomputed);
+        fs::write(&report_path, serde_json::to_vec(&rep).unwrap()).unwrap();
+        assert!(
+            verify_golden_approval_hash(&staged_dir, &recomputed).is_err(),
+            "expected deep gate rejection for {label}"
+        );
+    }
 }

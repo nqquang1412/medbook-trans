@@ -1825,6 +1825,7 @@ def test_worker_handles_migrate_legacy_book_and_verify_golden_diff(tmp_path: Pat
                 ("migrate_legacy_book", {"book_dir": str(book_dir), "out_migrated_dir": str(out_migrated), "profile_path": bad_ads}),
                 ("migrate_legacy_book", {"workspace_root": str(tmp_path), "book_id": "C:/elsewhere"}),
                 ("migrate_legacy_book", {"workspace_root": str(tmp_path), "book_id": "other/book"}),
+                ("migrate_legacy_book", {"book_id": "oxford_5th", "book_dir": str(book_dir)}),
             ]
         ):
             err_resp, _ = _rpc_roundtrip(proc, f"r_bad_{idx}", method, params)

@@ -139,6 +139,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      ignoredJobIdsRef.current.clear();
     };
   }, []);
 
@@ -182,6 +183,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
             `Thao tác đã hoàn tất nhưng không thể làm mới danh sách di trú: ${detail}`
           );
         } else {
+          setRefreshWarning(null);
           setActionError(detail);
         }
         return false;
@@ -272,7 +274,6 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
 
     return () => {
       active = false;
-      ignoredJobIdsRef.current.clear();
       if (unlisten) {
         unlisten();
       }
@@ -308,8 +309,9 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
 
   const handleSelectBook = (bookId: string) => {
     if (bookId === selectedBookId) return;
-    // Monotonic sequence guard invalidates any in-flight action for the previous book
+    // Monotonic sequence guards invalidate in-flight actions and silent refreshes for the previous book
     actionSeqRef.current += 1;
+    overviewSeqRef.current += 1;
     if (activeJobIdRef.current !== null) {
       ignoredJobIdsRef.current.add(activeJobIdRef.current);
     }
@@ -345,6 +347,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
       ) {
         return;
       }
+      ignoredJobIdsRef.current.add(jobId);
       activeJobIdRef.current = null;
       setActiveProgress(null);
       setActionMessage(`Đã gửi yêu cầu hủy tác vụ ${jobId}.`);
@@ -710,13 +713,17 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
     Boolean(selectedBook.golden_report.approval_hash) &&
     !isBusy;
   const cutoverApprovalHash = selectedBook?.golden_report?.approval_hash ?? "";
+  const matchingBuildSummary =
+    selectedBook && buildSummary && buildSummary.book_id === selectedBook.book_id
+      ? buildSummary
+      : null;
   const buildStatusText =
-    buildSummary && typeof buildSummary.status === "string"
-      ? buildSummary.status
+    matchingBuildSummary && typeof matchingBuildSummary.status === "string"
+      ? matchingBuildSummary.status
       : null;
   const builtUnitsList =
-    buildSummary && Array.isArray(buildSummary.units_built)
-      ? (buildSummary.units_built as string[])
+    matchingBuildSummary && Array.isArray(matchingBuildSummary.units_built)
+      ? (matchingBuildSummary.units_built as string[])
       : [];
 
   return (
@@ -735,7 +742,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
           </div>
         ) : (
           <ul className="book-list">
-            {books.map((book, idx) => {
+            {books.map((book) => {
               const isSelected = book.book_id === selectedBookId;
               const statusMeta = STATUS_META[book.status];
               return (
@@ -751,7 +758,7 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
                     <div className="book-item-top">
                       <span className="book-item-id">
                         <span className="migration-order-badge tabular-nums">
-                          #{idx + 1}
+                          #{book.migration_order}
                         </span>{" "}
                         {book.book_id}
                       </span>
@@ -1155,6 +1162,12 @@ export function MigrationScreen({ api, onBack }: MigrationScreenProps) {
                 </li>
                 <li>
                   <code>book_profile.staged.json → book_profile.json</code>
+                </li>
+                <li>
+                  <code>output/profile_hooks/ → profile_hooks/</code> (nếu có)
+                </li>
+                <li>
+                  <code>output/profile_hooks.py → profile_hooks.py</code> (nếu có)
                 </li>
               </ul>
               <p className="glossary-readonly-note">
