@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod commands_phase2;
+pub mod commands_phase3;
 
 use std::collections::HashMap;
 use std::fs;
@@ -745,6 +746,12 @@ pub fn run() {
             commands_phase2::publish_glossary,
             commands_phase2::estimate_external_api_job,
             commands_phase2::run_external_api_job,
+            commands_phase3::get_migration_overview,
+            commands_phase3::stage_legacy_migration,
+            commands_phase3::build_migrated_book,
+            commands_phase3::run_golden_parity_audit,
+            commands_phase3::cutover_legacy_book,
+            commands_phase3::rollback_legacy_book,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MedBook Studio Tauri application");
