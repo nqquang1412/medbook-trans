@@ -1,8 +1,33 @@
 # MedBook Studio
 
-Local-first desktop workbench and single-source medical textbook publishing engine for `D:\BookTranslate`.
+Local-first desktop workbench and **standalone, agent-ready** single-source medical textbook publishing engine.
 
-MedBook Studio unifies PDF inspection (born-digital vector and flattened-raster synthetic-font textbooks), visual BookProfile wizard authoring, dual-mode Tier-1 figure localization, 3-layer Glossary Master governance with `.bak`-backed publishing, automated Layer-1 medical translation QA, single-source multi-format rendering (`pdf_1to1`, `pdf_reflow_a4`, `epub3`, `epub3_lite`), full-book merging, lossless editing/rebuilding of unmigrated legacy books, zero-retranslation legacy-to-IR migration with Golden parity auditing and guarded cutover/rollback, strictly locked `Model="inherit"` Antigravity workflow orchestration, and an opt-in **Text-Only External API** execution engine with mandatory Dry-Run cost/token confirmation.
+MedBook Studio unifies PDF inspection (born-digital vector and flattened-raster synthetic-font textbooks), visual BookProfile wizard authoring, dual-mode Tier-1 figure localization, 3-layer Glossary Master governance with `.bak`-backed publishing, automated Layer-1 medical translation QA, single-source multi-format rendering (`pdf_1to1`, `pdf_reflow_a4`, `epub3`, `epub3_lite`), full-book merging, lossless editing/rebuilding of unmigrated legacy books, zero-retranslation legacy-to-IR migration with Golden parity auditing and guarded cutover/rollback, strictly locked `Model="inherit"` Antigravity workflow orchestration, an opt-in **Text-Only External API** execution engine with mandatory Dry-Run cost/token confirmation, and a redesigned **Liquid Glass ↔ Swiss Grid** desktop interface with `Ctrl+K` Command Palette.
+
+## Quick Start: Translate Any New Medical Book (Standalone Agent Workflow)
+
+Clone this repository on any machine — **no external `shared/` directory required** (built-in standalone QA & EPUB 3 engines and starter medical rules are bundled automatically, while an existing workspace `shared/` is still honored when present).
+
+1. **Install Python core & check runtime health:**
+   ```powershell
+   python -m pip install -e ".[dev]"
+   python -m booktranslate_core doctor
+   ```
+2. **Hand your PDF + this repository to an AI Agent** (Antigravity, Claude Code, Codex, Cursor). The agent reads [`AGENTS.md`](AGENTS.md) and [`.agents/skills/medbook-translator/SKILL.md`](.agents/skills/medbook-translator/SKILL.md) automatically and runs the zero-bespoke-script CLI pipeline:
+   ```powershell
+   # 1. Inspect PDF & generate validated book_profile.json
+   python -m booktranslate_core inspect "<source.pdf>" --book-id <book_id> --title-en "<EN>" --title-vi "<VI>" --out-profile books/<book_id>/book_profile.json
+
+   # 2. Split pilot chapters & extract Book IR v1
+   python -m booktranslate_core split "<source.pdf>" --profile books/<book_id>/book_profile.json --book-dir books/<book_id> --only-slugs ch01,ch02
+   python -m booktranslate_core analyze books/<book_id>/raw/ch01.pdf --slug ch01 --profile books/<book_id>/book_profile.json --out-unit books/<book_id>/output/ch01
+
+   # 3. After translating batch_XX_en.json -> batch_XX_vi.json: Layer-1 QA, Build & Merge
+   python -m booktranslate_core qa books/<book_id>/output/ch01/batches --strict-warnings
+   python -m booktranslate_core build books/<book_id>/output/ch01 --profile books/<book_id>/book_profile.json
+   python -m booktranslate_core merge books/<book_id> --profile books/<book_id>/book_profile.json
+   ```
+   Pass `--glossary-rules <custom_rules.json>` and `--specialty "<Specialty>"` (in `gen-workflow`) to translate textbooks in **any medical specialty** (Anesthesiology, Internal Medicine, Surgery, Pediatrics, Cardiology, ICU, etc.).
 
 ## Architecture Overview
 

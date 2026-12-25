@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 from types import ModuleType
@@ -34,6 +35,9 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[3]
 DEFAULT_QA_CHECK_PATH: Path = REPO_ROOT / "shared" / "engine" / "qa_check.py"
 DEFAULT_GLOSSARY_RULES_PATH: Path = (
     REPO_ROOT / "shared" / "glossary" / "glossary_rules.json"
+)
+BUNDLED_GLOSSARY_RULES_PATH: Path = (
+    Path(__file__).resolve().parent / "defaults" / "glossary_rules.default.json"
 )
 
 # Union of Book IR v1 prose kinds and legacy BookTranslate prose kinds
@@ -101,22 +105,27 @@ def _get_qa_report_validator() -> jsonschema.Draft202012Validator:
     return jsonschema.Draft202012Validator(schema)
 
 
-@lru_cache(maxsize=1)
-def _load_shared_qa_check() -> ModuleType:
-    """Dynamically loads ``shared/engine/qa_check.py`` read-only without sys.path pollution."""
-    if not DEFAULT_QA_CHECK_PATH.is_file():
-        raise FileNotFoundError(
-            f"Shared QA engine not found: {DEFAULT_QA_CHECK_PATH}"
+@lru_cache(maxsize=2)
+def _load_qa_check_cached(force_builtin: bool) -> ModuleType:
+    if (not force_builtin) and DEFAULT_QA_CHECK_PATH.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "_booktranslate_shared_qa_check",
+            str(DEFAULT_QA_CHECK_PATH),
         )
-    spec = importlib.util.spec_from_file_location(
-        "_booktranslate_shared_qa_check",
-        str(DEFAULT_QA_CHECK_PATH),
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create module spec for {DEFAULT_QA_CHECK_PATH}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not create module spec for {DEFAULT_QA_CHECK_PATH}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    from booktranslate_core import _builtin_qa_check
+
+    return _builtin_qa_check
+
+
+def _load_shared_qa_check() -> ModuleType:
+    """Loads workspace ``shared/engine/qa_check.py`` if present, else built-in standalone QA engine."""
+    force_builtin = os.environ.get("MEDBOOK_FORCE_BUILTIN_ENGINE", "").strip() == "1"
+    return _load_qa_check_cached(force_builtin)
 
 
 def _parse_base_traps(
@@ -189,8 +198,12 @@ def _load_traps_from_path(
 ) -> tuple[list[tuple[str, str]], list[tuple[str, list[str], str]]]:
     """Loads global & context-dependent glossary traps without mutating module globals."""
     if rules_path is None:
-        resolved = DEFAULT_GLOSSARY_RULES_PATH
-        if not resolved.is_file():
+        force_builtin = os.environ.get("MEDBOOK_FORCE_BUILTIN_ENGINE", "").strip() == "1"
+        if (not force_builtin) and DEFAULT_GLOSSARY_RULES_PATH.is_file():
+            resolved = DEFAULT_GLOSSARY_RULES_PATH
+        elif BUNDLED_GLOSSARY_RULES_PATH.is_file():
+            resolved = BUNDLED_GLOSSARY_RULES_PATH
+        else:
             return list(qa_mod.HARD_BANNED_PHRASES), []
     else:
         resolved = Path(rules_path)

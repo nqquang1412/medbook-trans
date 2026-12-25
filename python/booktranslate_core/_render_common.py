@@ -68,6 +68,11 @@ CHROME_CANDIDATES: tuple[str, ...] = (
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
 )
 
 LINK_URI_PREFIX: str = "https://medbook.local/goto/"
@@ -226,20 +231,27 @@ def extract_theme_colors(
     }
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
+def _load_epub_builder_cached(force_builtin: bool) -> ModuleType:
+    if (not force_builtin) and SHARED_EPUB_BUILDER_PATH.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "_booktranslate_shared_epub_builder",
+            str(SHARED_EPUB_BUILDER_PATH),
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not create module spec for {SHARED_EPUB_BUILDER_PATH}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    from booktranslate_core import _builtin_epub_builder
+
+    return _builtin_epub_builder
+
+
 def load_shared_epub_builder() -> ModuleType:
-    """Loads ``D:\\BookTranslate\\shared\\engine\\epub_builder.py`` read-only without sys.path edits."""
-    if not SHARED_EPUB_BUILDER_PATH.is_file():
-        raise FileNotFoundError(f"Shared EPUB builder not found: {SHARED_EPUB_BUILDER_PATH}")
-    spec = importlib.util.spec_from_file_location(
-        "_booktranslate_shared_epub_builder",
-        str(SHARED_EPUB_BUILDER_PATH),
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create module spec for {SHARED_EPUB_BUILDER_PATH}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    """Loads workspace ``shared/engine/epub_builder.py`` if present, else the built-in standalone builder."""
+    force_builtin = os.environ.get("MEDBOOK_FORCE_BUILTIN_ENGINE", "").strip() == "1"
+    return _load_epub_builder_cached(force_builtin)
 
 
 def plain_text(html_str: str | None) -> str:
@@ -1099,7 +1111,7 @@ def find_chrome() -> str:
     for cand in CHROME_CANDIDATES:
         if os.path.exists(cand):
             return cand
-    for cmd in ("chrome", "google-chrome", "msedge"):
+    for cmd in ("chrome", "google-chrome", "chromium", "chromium-browser", "msedge"):
         found = shutil.which(cmd)
         if found:
             return found

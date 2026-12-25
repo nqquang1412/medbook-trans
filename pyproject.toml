@@ -18,8 +18,14 @@ dev = [
     "pytest>=9.0",
 ]
 
+[project.scripts]
+medbook-cli = "booktranslate_core.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["python"]
+
+[tool.setuptools.package-data]
+booktranslate_core = ["defaults/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

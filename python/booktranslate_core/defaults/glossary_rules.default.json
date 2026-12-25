@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "source": "medbook-trans built-in starter medical translation rules",
+  "description": "Default Vietnamese medical textbook QA rules bundled for standalone clones when workspace shared/glossary/glossary_rules.json is absent. Override per specialty or per book via --glossary-rules or book_glossary_override.json.",
+  "locked_terms": [
+    {
+      "en": "patient",
+      "required": "bệnh nhân",
+      "forbidden": ["người bệnh"]
+    },
+    {
+      "en": "regional anesthesia",
+      "required": "gây tê vùng",
+      "forbidden": ["gây mê vùng", "vô cảm vùng"]
+    },
+    {
+      "en": "spinal anesthesia",
+      "required": "gây tê tủy sống",
+      "forbidden": ["gây mê tủy sống"]
+    },
+    {
+      "en": "neuromuscular blockade",
+      "required": "phong bế thần kinh–cơ",
+      "forbidden": ["ức chế thần kinh cơ", "ức chế thần kinh–cơ", "thần kinh-cơ"]
+    }
+  ],
+  "traps": [
+    {
+      "en": "clearance",
+      "required": "độ thanh thải",
+      "forbidden_raw": "sự dọn dẹp"
+    },
+    {
+      "en": "blood culture",
+      "required": "cấy máu",
+      "forbidden_raw": "văn hóa máu"
+    },
+    {
+      "en": "cardiac arrest",
+      "required": "ngừng tuần hoàn / ngừng tim",
+      "forbidden_raw": "bắt giữ tim"
+    },
+    {
+      "en": "morbid obesity",
+      "required": "béo phì bệnh lý",
+      "forbidden_raw": "béo phì bệnh hoạn"
+    },
+    {
+      "en": "urinary casts",
+      "required": "trụ niệu",
+      "forbidden_raw": "dàn diễn viên nước tiểu"
+    },
+    {
+      "en": "tender / tenderness",
+      "required": "ấn đau / đau khi ấn",
+      "forbidden_raw": "dịu dàng"
+    },
+    {
+      "en": "clinical presentation",
+      "required": "biểu hiện lâm sàng",
+      "forbidden_raw": "bài thuyết trình"
+    },
+    {
+      "en": "placebo",
+      "required": "giả dược",
+      "forbidden_raw": "thuốc an thần"
+    }
+  ]
+}

@@ -62,6 +62,8 @@ MODEL_LOCK = "inherit"  # Model="inherit"
 BOOK_ID = {book_id_json}
 TITLE_EN = {title_en_json}
 TITLE_VI = {title_vi_json}
+SPECIALTY = {specialty_json}
+GLOSSARY_GUIDE = {glossary_guide_json}
 DELIVERABLES = {deliverables_json}
 LANGUAGE_VARIANT = {language_variant_json}
 WORKSPACE_ROOT = Path({workspace_root_json})
@@ -251,12 +253,12 @@ QUY TẮC BẮT BUỘC:
 - **KHÓA CỨNG MODEL (`Model="inherit"`):** Mọi `invoke_subagent` (`self` dịch lô, `research` kiểm định mù Lớp 2, `research` soi thị giác) bắt buộc giữ `Model="inherit"`.
 - **CÔ LẬP SONG SONG:** Chỉ ghi tệp trong `{{BOOK_DIR}}/output/{{slug}}/`. Không chỉnh sửa `HANDOFF_WORKFLOW.md` hay `shared/`.
 - **RESUME-SAFE 2 TẦNG:** Giữ nguyên mọi `batches/batch_*_vi.json` đã PASS `booktranslate_core.qa_layer1.run_qa_layer1` (`0 errors`, `0 warnings`, `missing_vi = 0`).
-- **THUẬT NGỮ & VĂN PHONG:** Chuẩn `D:/BookTranslate/shared/glossary/GLOSSARY.md` + văn phong Bộ môn GMHS ĐHYK Phạm Ngọc Thạch (`bệnh nhân`, cấm `người bệnh`, dấu phẩy thập phân, en-dash `–`, đúng số `||SPLIT||`, giữ nguyên thẻ inline).
+- **THUẬT NGỮ & VĂN PHONG ({{SPECIALTY}}):** Chuẩn `{{GLOSSARY_GUIDE}}` (`bệnh nhân`, cấm `người bệnh`, dấu phẩy thập phân, en-dash `–`, đúng số `||SPLIT||`, giữ nguyên thẻ inline).
 
 QUY TRÌNH 4 BƯỚC:
 1. Dịch 100% UID còn thiếu trong `batches/batch_*_en.json` -> `batches/batch_*_vi.json` và nhãn Tier-1 trong `sidecars.json`.
 2. Chạy **Kiểm định Lớp 1** (`booktranslate_core.qa_layer1.run_qa_layer1`) đạt `PASS` (`0 errors`, `0 warnings`, `missing_vi = 0`).
-3. Chạy **Kiểm định mù Lớp 2** bằng subagent `research` (`Model="inherit"`) rà soát 4 trục (an toàn liều/đơn vị, độ chính xác lâm sàng, DrKun-Glossary/văn phong PNT, tính liên tục `||SPLIT||` & bảng), sửa 100% lỗi hợp lệ rồi chạy lại Lớp 1 PASS.
+3. Chạy **Kiểm định mù Lớp 2** bằng subagent `research` (`Model="inherit"`) rà soát 4 trục (an toàn liều/đơn vị, độ chính xác lâm sàng chuyên ngành {{SPECIALTY}}, thuật ngữ/văn phong chuẩn, tính liên tục `||SPLIT||` & bảng), sửa 100% lỗi hợp lệ rồi chạy lại Lớp 1 PASS.
 4. Dựng đồng bộ các định dạng `{{active}}` bằng `booktranslate_core` (`render_1to1` / `render_reflow` / `render_epub`), soi thị giác preview qua subagent `research` (`Model="inherit"`), và trả về đúng `UNIT_SCHEMA`.
 """
 
@@ -407,7 +409,13 @@ def _safe_comment(value: str) -> str:
     return value.replace('"""', "'''").replace("\r", " ").replace("\n", " ").strip()
 
 
-def generate_workflow_script(book_dir: Path | str, profile: dict[str, Any]) -> Path:
+def generate_workflow_script(
+    book_dir: Path | str,
+    profile: dict[str, Any],
+    *,
+    specialty: str | None = None,
+    glossary_guide: str | None = None,
+) -> Path:
     """Generates ``<book_dir>/tools/parallel_book_workflow.py`` from the unified template."""
     if not isinstance(profile, dict):
         raise ValueError("profile must be a dict")
@@ -435,6 +443,20 @@ def generate_workflow_script(book_dir: Path | str, profile: dict[str, Any]) -> P
         else REPO_ROOT
     )
 
+    resolved_specialty = (
+        specialty.strip()
+        if isinstance(specialty, str) and specialty.strip()
+        else "Bộ môn GMHS ĐHYK Phạm Ngọc Thạch"
+    )
+    if isinstance(glossary_guide, str) and glossary_guide.strip():
+        resolved_glossary = glossary_guide.strip()
+    elif (workspace_root / "shared" / "glossary" / "GLOSSARY.md").is_file():
+        resolved_glossary = str((workspace_root / "shared" / "glossary" / "GLOSSARY.md").as_posix())
+    elif profile.get("glossary_override_path"):
+        resolved_glossary = str(profile["glossary_override_path"])
+    else:
+        resolved_glossary = "booktranslate_core/defaults/glossary_rules.default.json"
+
     rendered = _WORKFLOW_TEMPLATE.format(
         book_id_comment=_safe_comment(book_id),
         title_vi_comment=_safe_comment(title_vi),
@@ -442,6 +464,8 @@ def generate_workflow_script(book_dir: Path | str, profile: dict[str, Any]) -> P
         book_id_json=json.dumps(book_id, ensure_ascii=False),
         title_en_json=json.dumps(title_en, ensure_ascii=False),
         title_vi_json=json.dumps(title_vi, ensure_ascii=False),
+        specialty_json=json.dumps(resolved_specialty, ensure_ascii=False),
+        glossary_guide_json=json.dumps(resolved_glossary, ensure_ascii=False),
         deliverables_json=json.dumps(deliverables, ensure_ascii=False),
         language_variant_json=json.dumps(language_variant, ensure_ascii=False),
         publisher_preset_json=json.dumps(publisher_preset, ensure_ascii=False),

@@ -19,6 +19,7 @@ __pycache__/
 *.egg-info/
 
 # Never commit multi-GB books, built deliverables, or SQLite DBs
+books/
 *.pdf
 *.epub
 *.db
