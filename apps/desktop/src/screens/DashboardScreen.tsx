@@ -32,6 +32,22 @@ interface LiveLogEntry {
 
 const MAX_LOG_ENTRIES = 200;
 
+const PUBLISHER_SPINE_COLORS: Record<string, string> = {
+  basics_8e: "#005A8B",
+  miller_basics_8e: "#005A8B",
+  miller_10th: "#005A8B",
+  mgh_10th: "#2F8F7D",
+  oxford_5th: "#003B71",
+  morgan_7th: "#5B2C6F",
+  barash_9th: "#1D8CA3",
+  jaffe_6th: "#007087",
+  hadzic_3rd: "#7D3C98",
+};
+
+function getBookSpineColor(bookId: string): string {
+  return PUBLISHER_SPINE_COLORS[bookId] ?? "#0D6E68";
+}
+
 function formatTimeNow(): string {
   const now = new Date();
   return now.toTimeString().slice(0, 8);
@@ -529,17 +545,24 @@ export function DashboardScreen({
                     aria-current={isSelected ? "true" : undefined}
                     onClick={() => handleSelectBook(book.book_id)}
                   >
-                    <div className="book-item-top">
-                      <span className="book-item-id">{book.book_id}</span>
-                      <span
-                        className={`mode-badge ${
-                          book.is_migrated ? "mode-badge--core" : "mode-badge--legacy"
-                        }`}
-                      >
-                        {book.is_migrated ? "Core" : "Legacy"}
-                      </span>
+                    <span
+                      className="book-spine-accent"
+                      style={{ backgroundColor: getBookSpineColor(book.book_id) }}
+                      aria-hidden="true"
+                    />
+                    <div className="book-item-body">
+                      <div className="book-item-top">
+                        <span className="book-item-id">{book.book_id}</span>
+                        <span
+                          className={`mode-badge ${
+                            book.is_migrated ? "mode-badge--core" : "mode-badge--legacy"
+                          }`}
+                        >
+                          {book.is_migrated ? "Core" : "Legacy"}
+                        </span>
+                      </div>
+                      <span className="book-item-title">{book.title_vi}</span>
                     </div>
-                    <span className="book-item-title">{book.title_vi}</span>
                   </button>
                 </li>
               );
@@ -554,6 +577,11 @@ export function DashboardScreen({
             {selectedBook ? (
               <>
                 <div className="dashboard-book-title-row">
+                  <span
+                    className="dashboard-book-spine"
+                    style={{ backgroundColor: getBookSpineColor(selectedBook.book_id) }}
+                    aria-hidden="true"
+                  />
                   <h2 className="dashboard-book-title">{selectedBook.title_vi}</h2>
                   <span
                     className={`mode-badge ${
@@ -586,7 +614,7 @@ export function DashboardScreen({
           <div className="dashboard-actions">
             <button
               type="button"
-              className="btn-primary"
+              className="btn-secondary"
               onClick={() => onOpenWizard?.()}
             >
               + Thêm PDF mới
